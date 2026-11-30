@@ -64,6 +64,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
     stale_minutes = 30                   # 0 disables wakes for a `ding launch --progress` job whose progress stopped moving
     overrun_factor = 1.5                 # wake once a `ding launch --expect-hours H` job runs past factor x H; 0 disables
     handoff = ["hand to "]               # written right before a role name to hand it work, e.g. ["交"]
+    design_line = "Design:"              # a ticket body line naming the designer that owns it, e.g. "设计："
 
     [merge]
     required_checks = []                # e.g. ["ci"]; only success permits merging
@@ -245,6 +246,7 @@ class Watch:
     stale_minutes: float = 30
     overrun_factor: float = 1.5
     handoff: tuple[str, ...] = ("hand to ",)
+    design_line: str = "Design:"
 
 
 @dataclass(frozen=True)
@@ -469,6 +471,9 @@ def section(cls, values: object, name: str):
             if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
                 raise ValueError(f"{FILE}: [watch] handoff must be a nonempty list of nonempty words")
             value = tuple(value)
+        elif key == "design_line":
+            if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [watch] design_line must be one nonempty line")
         elif key in {"review_pass", "review_changes"}:
             if (not isinstance(value, str) or value.count("{sha}") != 1 or "\n" in value or "\r" in value
                     or not value.replace("{sha}", "").strip()):
