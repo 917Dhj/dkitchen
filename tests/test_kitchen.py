@@ -2253,6 +2253,67 @@ def test_issue32_mention_replays(routed_settings, body, training, general):
     assert watch.role_wakes(body, "总设计", routed_settings) is general
 
 
+@pytest.fixture
+def owner_settings(tmp_path):
+    return settings(tmp_path, RULING.replace('[status]\n', '[status]\npaused = "暂停"\n') + '''
+signatures = ["总设计：", "总设计（训练）：", "总工程师："]
+[roles.aliases]
+"总设计（训练）" = ["训练设计"]
+[watch]
+handoff = ["交"]
+design_line = "设计："
+''')
+
+
+DESIGNERS = ("总设计", "总设计（训练）", "总工程师")
+
+
+@pytest.mark.parametrize("waiting, ticket, woken", [
+    ("总编排", "母票：#2118\n设计：训练设计；PR 由核查审", "总编排"),
+    ("核查", "", "核查"),
+    ("", "母票：#2118\n设计：训练设计；PR 由核查审\n相关：#2119", "总设计（训练）"),
+    ("无", "设计: 总工程师", "总工程师"),
+    ("", "", "总设计"),
+    ("裁定 X", "设计：外部团队", "总设计"),
+])
+def test_waiting_on_design_fallback_follows_named_role_then_ticket_owner(owner_settings, waiting, ticket, woken):
+    body = executor(f"状态: 等设计\n在等: {waiting}\n关键数字: 1\n下一步: 等")
+    reads = []
+    def read():
+        reads.append(1)
+        return ticket
+    for role in (*DESIGNERS, "总编排", "核查"):
+        assert watch.role_wakes(body, role, owner_settings, read) is (role == woken), role
+    assert watch.design_request(body, owner_settings, ticket) == ([woken] if woken in DESIGNERS else [])
+    if woken not in DESIGNERS:
+        assert reads == []
+
+
+def test_role_watch_reads_ticket_body_once_per_poll_for_the_fallback(owner_settings, monkeypatch):
+    body = executor("状态: 等设计\n在等: \n关键数字: 1\n下一步: 等")
+    calls = []
+    def gh(path):
+        calls.append(path)
+        if path == "repos/o/r/issues/30":
+            return {"body": "设计：训练设计"}
+        return [comment(30, body)] if "/comments?" in path else []
+    monkeypatch.setattr(watch, "gh", gh)
+    token = watch.RECENT.set({})
+    try:
+        for role, wakes in (("总设计（训练）", True), ("训练设计", True), ("总设计", False)):
+            found = watch.collect(owner_settings, "o/r", "2026-10-14T08:00:00Z", "2026-10-14T08:00:00Z",
+                                  set(), set(), role=role)
+            assert bool(found) is wakes
+    finally:
+        watch.RECENT.reset(token)
+    assert calls.count("repos/o/r/issues/30") == 1
+
+
+def test_design_line_must_be_one_nonempty_line(tmp_path):
+    with pytest.raises(ValueError, match=r"\[watch\] design_line must be one nonempty line"):
+        settings(tmp_path, '[watch]\ndesign_line = "  "\n')
+
+
 def test_alias_matching_is_shared_with_orchestrator_and_normalizes_width(routed_settings):
     body = executor("状态: 进行中\n在等: 训练设计师\n关键数字: 1\n下一步: 等")
     assert watch.waiting_for(body, "总设计（训练）", routed_settings)

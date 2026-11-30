@@ -30,6 +30,7 @@ session refuses to start, and a running one exits once another session takes the
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -53,8 +54,8 @@ VIEWER: list[str] = []  # the gh login, read once: in a split kitchen, the user'
 STALLED_EVERY_HOURS = 24  # the orchestrator's watch reports each stalled item at most once a day
 WAITER_LOOKBACK_DAYS = 7  # older inbox records are not rechecked; a silent executor was reported long before
 TICKET_NAMED = re.compile(r"(?<![A-Za-z0-9_/#])#([1-9]\d*)(?!\d)")
-RECENT: ContextVar[dict[tuple, list[dict]] | None] = ContextVar("RECENT", default=None)
-# newer() results shared by the checks of one poll; set only while a watch runs
+RECENT: ContextVar[dict[tuple, list[dict] | str] | None] = ContextVar("RECENT", default=None)
+# newer() results and ticket bodies shared by the checks of one poll; set only while a watch runs
 
 
 def gh(path: str) -> list[dict]:
@@ -79,6 +80,18 @@ def newer(path: str, field: str, since: str, pages: int = 3) -> list[dict]:
     if shared is not None:
         shared[key] = items
     return items
+
+
+def ticket_body(repo: str, number: int) -> str:
+    """The ticket's body, read once per poll."""
+    key = ("body", repo, number)
+    shared = RECENT.get()
+    if shared is not None and key in shared:
+        return shared[key]
+    body = gh(f"repos/{repo}/issues/{number}").get("body") or ""
+    if shared is not None:
+        shared[key] = body
+    return body
 
 
 def recent_comments(repo: str, since: str) -> list[dict]:
@@ -253,15 +266,36 @@ def waiting_for(body: str, role: str, config: Config) -> bool:
     return named(waiting, role, config)
 
 
-def design_request(body: str, config: Config) -> list[str]:
+def names_role(body: str, config: Config) -> bool:
+    return any(waiting_for(body, name, config) for name in role_names(config))
+
+
+def design_owner(ticket: str, config: Config) -> str:
+    """The designer named by the ticket body's first `[watch] design_line` line, up to a `;`; else `[roles] designer`."""
+    prefix = normalized(config.watch.design_line).strip()
+    for line in normalized(ticket).splitlines():
+        line = line.strip()
+        if line.startswith(prefix):
+            value = line[len(prefix):].split(";", 1)[0]
+            return next((name for name in designer_roles(config) if named(value, name, config)),
+                        config.roles.designer)
+    return config.roles.designer
+
+
+def design_request(body: str, config: Config, ticket: str = "") -> list[str]:
+    """The designers an executor comment asks for: those its waiting field names; else, when it waits on design
+    naming no role at all, the ticket's design owner."""
     state, _ = state_and_waiting(body, config)
     if state == config.status.paused:
         return []
     designers = [name for name in designer_roles(config) if waiting_for(body, name, config)]
-    return designers or ([config.roles.designer] if state == config.status.waiting_on_design else [])
+    if designers or state != config.status.waiting_on_design or names_role(body, config):
+        return designers
+    return [design_owner(ticket, config)]
 
 
-def role_wakes(body: str, role: str, config: Config) -> bool:
+def role_wakes(body: str, role: str, config: Config, ticket: Callable[[], str] = lambda: "") -> bool:
+    """Whether a comment wakes `role`'s watch; `ticket` reads the ticket body, only when the design fallback needs it."""
     who = signer(body, config)
     if who == config.roles.designer:
         return False
@@ -271,9 +305,10 @@ def role_wakes(body: str, role: str, config: Config) -> bool:
             return False
         if waiting_for(body, role, config):
             return True
-        if (state == config.status.waiting_on_design
-                and not any(waiting_for(body, name, config) for name in designer_roles(config))
-                and role_variants(role, config) & role_variants(config.roles.designer, config)):
+        variants = role_variants(role, config)
+        if (state == config.status.waiting_on_design and not names_role(body, config)
+                and any(variants & role_variants(name, config) for name in designer_roles(config))
+                and variants & role_variants(design_owner(ticket(), config), config)):
             return True
         next_step = fields(body, config).get(config.status.fields[3], "") if len(config.status.fields) > 3 else ""
         return named(next_step, role, config, markers=handoff(config))
@@ -311,7 +346,7 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
                 found.append((comment["updated_at"], f"PR {code}#{pull} opened, recorded on #{number} "
                               f"{comment['html_url']}", True))
         if role is not None:
-            if not role_wakes(body, role, config):
+            if not role_wakes(body, role, config, lambda: ticket_body(repo, number)):
                 continue
         elif not (who in {verifier, user} or (who == executor and executor_wakes(body, number in waiting, config))):
             continue
@@ -569,7 +604,7 @@ def unanswered_waits(config: Config, repo: str, minutes: float, skip: set[int], 
                 continue
             if state_and_waiting(comment["body"], config)[0] == config.status.paused:
                 break
-            implicit = design_request(comment["body"], config) if design_fallback else []
+            implicit = design_request(comment["body"], config, issue.get("body") or "") if design_fallback else []
             elapsed = (moment - datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))).total_seconds() / 60
             if elapsed > minutes:
                 waiting = [name for name in names

@@ -38,7 +38,7 @@ It skips the orchestrator log ticket set in `.dkitchen.toml`. One watch runs per
 ## What wakes a designer or the verifier
 
 - An executor comment whose *Waiting on* names the role or one of its aliases, or whose *Next* says "hand to <role>".
-- An executor in `waiting on design` that names no designer, which wakes the main designer.
+- An executor in `waiting on design` whose *Waiting on* names no role, which wakes the designer on the ticket's `Design:` line, or the main designer when the ticket has none.
 - A comment from the verifier, the orchestrator, or the user that writes `@<role>` or "hand to <role>", or has a line starting with the role's signature. A `changes` verdict on a run stage hands the ticket to its design line this way.
 - For the reviewer of a PR: a non-draft PR whose current HEAD has no review yet ([reviewing.md](reviewing.md)).<!-- module:shared --> Not in this shared code repo, where the executor's hand-over comment wakes the reviewer.<!-- /module:shared -->
 
