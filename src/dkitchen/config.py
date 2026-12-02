@@ -23,6 +23,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
     in_progress = "in progress"
     waiting_on_design = "waiting on design"
     # paused = "paused"                 # optional; absent means no paused status word
+    # close_ok = "OK to close"          # optional; a designer comment holding it clears its ticket for closing
     blocked = "blocked"
     done = "done"
     none = "none"                        # a Waiting on value naming nobody
@@ -146,6 +147,7 @@ class Status:
     in_progress: str = "in progress"
     waiting_on_design: str = "waiting on design"
     paused: str | None = None
+    close_ok: str | None = None
     blocked: str = "blocked"
     done: str = "done"
     none: str = "none"
@@ -471,6 +473,10 @@ def section(cls, values: object, name: str):
             if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
                 raise ValueError(f"{FILE}: [watch] handoff must be a nonempty list of nonempty words")
             value = tuple(value)
+        elif key == "close_ok":
+            if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [status] close_ok must be one nonempty line")
+            value = value.strip()
         elif key == "design_line":
             if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
                 raise ValueError(f"{FILE}: [watch] design_line must be one nonempty line")

@@ -34,6 +34,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
@@ -282,20 +283,48 @@ def design_owner(ticket: str, config: Config) -> str:
     return config.roles.designer
 
 
-def design_request(body: str, config: Config, ticket: str = "") -> list[str]:
+def clears_ticket(body: str, config: Config) -> bool:
+    """Whether a comment is the designer's and holds `[status] close_ok`: the designer cleared the ticket for closing."""
+    phrase = config.status.close_ok
+    return (bool(phrase) and signer(body, config) == config.roles.designer
+            and normalized(phrase).strip() in normalized(body))
+
+
+def designer_cleared(config: Config, repo: str, number: int) -> bool:
+    """Whether the ticket's latest designer comment clears it for closing. Reads the ticket's comments, once per
+    poll, and only when asked: the checks that ask are about to report the ticket."""
+    if not config.status.close_ok:
+        return False
+    key = ("cleared", repo, number)
+    shared = RECENT.get()
+    if shared is not None and key in shared:
+        return shared[key]
+    issue = gh(f"repos/{repo}/issues/{number}")
+    latest = next((comment for comment in comments_backwards(repo, issue)
+                   if signer(comment["body"], config) == config.roles.designer), None)
+    cleared = latest is not None and clears_ticket(latest["body"], config)
+    if shared is not None:
+        shared[key] = cleared
+    return cleared
+
+
+def design_request(body: str, config: Config, ticket: str = "",
+                   cleared: Callable[[], bool] = lambda: False) -> list[str]:
     """The designers an executor comment asks for: those its waiting field names; else, when it waits on design
-    naming no role at all, the ticket's design owner."""
+    naming no role at all, the ticket's design owner, unless `cleared()` says the designer cleared the ticket."""
     state, _ = state_and_waiting(body, config)
     if state == config.status.paused:
         return []
     designers = [name for name in designer_roles(config) if waiting_for(body, name, config)]
-    if designers or state != config.status.waiting_on_design or names_role(body, config):
+    if designers or state != config.status.waiting_on_design or names_role(body, config) or cleared():
         return designers
     return [design_owner(ticket, config)]
 
 
-def role_wakes(body: str, role: str, config: Config, ticket: Callable[[], str] = lambda: "") -> bool:
-    """Whether a comment wakes `role`'s watch; `ticket` reads the ticket body, only when the design fallback needs it."""
+def role_wakes(body: str, role: str, config: Config, ticket: Callable[[], str] = lambda: "",
+               cleared: Callable[[], bool] = lambda: False) -> bool:
+    """Whether a comment wakes `role`'s watch; `ticket` reads the ticket body and `cleared` tells whether the designer
+    cleared the ticket for closing, each only when the design fallback needs it."""
     who = signer(body, config)
     if who == config.roles.designer:
         return False
@@ -308,7 +337,8 @@ def role_wakes(body: str, role: str, config: Config, ticket: Callable[[], str] =
         variants = role_variants(role, config)
         if (state == config.status.waiting_on_design and not names_role(body, config)
                 and any(variants & role_variants(name, config) for name in designer_roles(config))
-                and variants & role_variants(design_owner(ticket(), config), config)):
+                and variants & role_variants(design_owner(ticket(), config), config)
+                and not cleared()):
             return True
         next_step = fields(body, config).get(config.status.fields[3], "") if len(config.status.fields) > 3 else ""
         return named(next_step, role, config, markers=handoff(config))
@@ -346,7 +376,8 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
                 found.append((comment["updated_at"], f"PR {code}#{pull} opened, recorded on #{number} "
                               f"{comment['html_url']}", True))
         if role is not None:
-            if not role_wakes(body, role, config, lambda: ticket_body(repo, number)):
+            if not role_wakes(body, role, config, lambda: ticket_body(repo, number),
+                              lambda: designer_cleared(config, repo, number)):
                 continue
         elif not (who in {verifier, user} or (who == executor and executor_wakes(body, number in waiting, config))):
             continue
@@ -591,9 +622,23 @@ def unanswered_waits(config: Config, repo: str, minutes: float, skip: set[int], 
     for issue in open_issues(repo):
         if "pull_request" in issue or issue["number"] in skip or not issue["comments"]:
             continue
-        answered = set()
-        for comment in comments_backwards(repo, issue):
+        answered, designer_seen = set(), []
+        comments = comments_backwards(repo, issue)
+
+        def cleared() -> bool:
+            """Whether the ticket's latest designer comment clears it for closing; reads on past the executor comment
+            the walk stopped at, within the page already fetched."""
+            if not config.status.close_ok:
+                return False
+            if not designer_seen:
+                designer_seen.extend(itertools.islice(
+                    (c for c in comments if signer(c["body"], config) == config.roles.designer), 1))
+            return bool(designer_seen) and clears_ticket(designer_seen[0]["body"], config)
+
+        for comment in comments:
             who = signer(comment["body"], config)
+            if who == config.roles.designer and not designer_seen:
+                designer_seen.append(comment)
             if who != config.roles.executor:
                 answered.update(name for name in names if answered_by(comment["body"], name, config))
                 if design_fallback and who == config.roles.designer:
@@ -604,7 +649,8 @@ def unanswered_waits(config: Config, repo: str, minutes: float, skip: set[int], 
                 continue
             if state_and_waiting(comment["body"], config)[0] == config.status.paused:
                 break
-            implicit = design_request(comment["body"], config, issue.get("body") or "") if design_fallback else []
+            implicit = (design_request(comment["body"], config, issue.get("body") or "", cleared)
+                        if design_fallback else [])
             elapsed = (moment - datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))).total_seconds() / 60
             if elapsed > minutes:
                 waiting = [name for name in names
@@ -1033,6 +1079,35 @@ def finished_waits(config: Config, repo: str, since: str, reported: set[str], ch
     return found
 
 
+def closable_tickets(config: Config, repo: str, since: str, reported: set[str], checked: set[str],
+                     skip: set[int]) -> list[tuple[str, str, str]]:
+    """(time, line, comment id) for each open ticket whose latest designer comment holds `[status] close_ok`, once.
+
+    Reads the comment listing the poll's `collect` already fetched, so a poll with no such comment costs no GitHub
+    call. The ticket's state is read only for a comment not yet in `reported` or `checked`; a comment on a closed
+    ticket or a PR is added to `checked`, so it is not read again."""
+    if not config.status.close_ok:
+        return []
+    latest = {}
+    for comment in recent_comments(repo, since):
+        number = issue_number(comment["issue_url"])
+        if (number not in skip and signer(comment["body"], config) == config.roles.designer
+                and (number not in latest or comment["created_at"] >= latest[number]["created_at"])):
+            latest[number] = comment
+    found = []
+    for number, comment in sorted(latest.items()):
+        key = str(comment["id"])
+        if key in reported or key in checked or not clears_ticket(comment["body"], config):
+            continue
+        issue = gh(f"repos/{repo}/issues/{number}")
+        if issue.get("state") != "open" or "pull_request" in issue:
+            checked.add(key)
+            continue
+        found.append((comment["updated_at"], f"#{number} is ready to close: the designer wrote "
+                      f"{config.status.close_ok!r} {comment['html_url']}", key))
+    return found
+
+
 def job_label(run: dict) -> str:
     return f"{Path(run['progress']).parent.name}/{Path(run['progress']).name}" if "progress" in run else f"run {run['run_id'][:8]}"
 
@@ -1241,6 +1316,7 @@ def watch_until_wake(args, config: Config) -> int:
     unrouted_reported = set(state.get("unrouted_reported", []))
     waiter_reported = set(state.get("waiter_reported", []))
     wait_reported, wait_checked = set(state.get("wait_reported", [])), set()
+    close_reported, close_checked = set(state.get("close_reported", [])), set()
     pr_reported, pr_observed = set(state.get("pr_reported", [])), state.get("pr_observed", {})
     stalled_reported = state.get("stalled_reported", {})
     job_stall_reported, job_overrun_reported = set(state.get("job_stall_reported", [])), set(state.get("job_overrun_reported", []))
@@ -1268,6 +1344,7 @@ def watch_until_wake(args, config: Config) -> int:
                                             set() if config.split else skip)
             quiet, idle_found, design_found, pending, stale_ids = [], [], [], observed, set()
             wait_found = finished_waits(config, repo, since, wait_reported, wait_checked, skip) if role is None else []
+            close_found = closable_tickets(config, repo, since, close_reported, close_checked, skip) if role is None else []
             moment = time.time()
             job_stall_found, job_overrun_found = [], []
             if role is None:
@@ -1292,7 +1369,7 @@ def watch_until_wake(args, config: Config) -> int:
                 quiet += unrouted_found
                 waiter_found = missing_waiters(config, repo, waiter_reported, skip)
                 quiet += waiter_found
-            quiet += pr_found + wait_found + job_stall_found + job_overrun_found
+            quiet += pr_found + wait_found + close_found + job_stall_found + job_overrun_found
             if any(wakes for _, _, wakes in found) or quiet:
                 if found:
                     time.sleep(args.settle)
@@ -1338,6 +1415,7 @@ def watch_until_wake(args, config: Config) -> int:
                          unrouted_reported=sorted(unrouted_reported | {id_ for _, _, id_ in unrouted_found}),
                          waiter_reported=sorted(waiter_reported | {id_ for _, _, id_ in waiter_found}),
                          wait_reported=sorted(wait_reported | {key for _, _, key in wait_found}),
+                         close_reported=sorted(close_reported | {key for _, _, key in close_found}),
                          pr_reported=sorted(pr_reported | {key for _, _, key in pr_found}),
                          job_stall_reported=sorted(job_stall_reported | {key for _, _, key in job_stall_found}),
                          job_overrun_reported=sorted(job_overrun_reported | {key for _, _, key in job_overrun_found}))

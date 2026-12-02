@@ -4720,3 +4720,202 @@ def test_the_estimate_is_recorded_in_the_registry_and_must_be_positive(jobs):
     assert [run["expect_hours"] for run in ding.registered_runs()] == [1.5]
     with pytest.raises(SystemExit):
         ding.main(["launch", "x", "--expect-hours", "0", "--", "true"])
+
+
+CLOSE_OK = "OK to close"
+
+
+@pytest.fixture
+def closing(tmp_path, monkeypatch):
+    """A kitchen repo o/r with `[status] close_ok` set and open tickets #40 and #41; comments are posted by hand."""
+    loaded = config.Config(root=tmp_path, repo="o/r", status=config.Status(close_ok=CLOSE_OK))
+    state = SimpleNamespace(config=loaded, comments={40: [], 41: []}, open=[40, 41], recent=[], calls=[], pulls=set())
+
+    def post(number, body, at="2026-10-14T09:00:00Z"):
+        item = {"id": 5000 + sum(map(len, state.comments.values())), "body": body, "created_at": at, "updated_at": at,
+                "issue_url": f"https://api.github.com/repos/o/r/issues/{number}"}
+        item["html_url"] = f"https://github.com/o/r/issues/{number}#issuecomment-{item['id']}"
+        state.comments[number].append(item)
+        state.recent.append(item)
+        return item
+
+    def gh(path):
+        state.calls.append(path)
+        if "/issues/comments?since" in path:
+            return state.recent if "page=1" in path else []
+        if "/issues/events?" in path:
+            return []
+        if "/issues?state=open" in path:
+            return [{"number": n, "comments": len(state.comments[n]), "labels": [], "updated_at": "2026-10-14T09:00:00Z"}
+                    for n in state.open]
+        if match := re.search(r"/issues/(\d+)/comments\?", path):
+            return list(state.comments[int(match[1])])
+        if match := re.fullmatch(r"repos/o/r/issues/(\d+)", path):
+            number = int(match[1])
+            return {"number": number, "state": "open" if number in state.open else "closed",
+                    "comments": len(state.comments[number]), "body": "",
+                    **({"pull_request": {}} if number in state.pulls else {})}
+        return []
+
+    monkeypatch.setattr(watch, "gh", gh)
+    state.post = post
+    return state
+
+
+def closable(state, reported=(), checked=None):
+    return watch.closable_tickets(state.config, "o/r", SINCE, set(reported), set() if checked is None else checked, set())
+
+
+def test_close_ok_is_off_by_default_and_must_be_one_line(tmp_path):
+    assert settings(tmp_path).status.close_ok is None
+    assert settings(tmp_path, f'[status]\nclose_ok = " {CLOSE_OK} "\n').status.close_ok == CLOSE_OK
+    for value in ('""', '"a\\nb"', "3"):
+        with pytest.raises(ValueError, match=r"\[status\] close_ok must be one nonempty line"):
+            settings(tmp_path, f"[status]\nclose_ok = {value}\n")
+
+
+def test_a_designer_comment_with_the_phrase_wakes_once_with_its_link(closing):
+    item = closing.post(40, f"Designer: accepted. {CLOSE_OK}.")
+    [(_, line, key)] = closable(closing)
+    assert line == f"#40 is ready to close: the designer wrote {CLOSE_OK!r} {item['html_url']}"
+    assert key == str(item["id"])
+    calls = len(closing.calls)
+    assert closable(closing, reported={key}) == []
+    assert len(closing.calls) == calls + 1  # the comment listing is shared with the poll; no ticket read for a reported one
+
+
+def test_only_the_designers_comments_count(closing):
+    closing.post(40, executor(f"Status: done\nWaiting on: none\nKey numbers: 1\nNext: {CLOSE_OK}"))
+    closing.post(40, f"User: {CLOSE_OK}")
+    closing.post(41, f"Verifier: {CLOSE_OK}")
+    closing.post(41, f"I think we can say: {CLOSE_OK}")
+    assert closable(closing) == []
+    assert [call for call in closing.calls if re.fullmatch(r"repos/o/r/issues/\d+", call)] == []
+
+
+def test_a_later_designer_comment_without_the_phrase_withdraws_it(closing):
+    closing.post(40, f"Designer: {CLOSE_OK}", at="2026-10-14T09:00:00Z")
+    closing.post(40, "Designer: one more check first", at="2026-10-14T10:00:00Z")
+    assert closable(closing) == []
+
+
+def test_a_closed_ticket_or_a_pr_is_not_reported_and_not_read_again(closing):
+    closing.open.remove(40)
+    closing.pulls.add(41)
+    closing.post(40, f"Designer: {CLOSE_OK}")
+    closing.post(41, f"Designer: {CLOSE_OK}")
+    checked = set()
+    assert closable(closing, checked=checked) == []
+    assert len(checked) == 2
+    before = len(closing.calls)
+    assert closable(closing, checked=checked) == []
+    assert not any(re.fullmatch(r"repos/o/r/issues/\d+", call) for call in closing.calls[before:])
+
+
+def test_without_the_setting_nothing_is_read(closing):
+    from dataclasses import replace
+    closing.post(40, f"Designer: {CLOSE_OK}")
+    closing.config = replace(closing.config, status=config.Status())
+    assert closable(closing) == [] and closing.calls == []
+
+
+def test_the_phrase_matches_in_the_designers_own_words_and_width(tmp_path, monkeypatch):
+    loaded = settings(tmp_path, CHINESE.replace('none = "无"', 'none = "无"\nclose_ok = "总编排可以关票"'))
+    assert watch.clears_ticket("总设计：验收通过，总编排可以关票。", loaded)
+    assert not watch.clears_ticket("总编排：总编排可以关票", loaded)
+    assert not watch.clears_ticket("总设计：验收通过", loaded)
+
+
+def test_the_orchestrator_watch_reports_a_cleared_ticket_once_across_restarts(closing, tmp_path, monkeypatch, capsys):
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}")
+    closing.post(41, executor("Status: blocked\nWaiting on: User\nKey numbers: 1\nNext: wait"))  # wakes every run
+    state = tmp_path / "watch.json"
+    out = run_watch(closing, state, monkeypatch, capsys)
+    assert out.count("#40 is ready to close") == 1
+    saved = json.loads(state.read_text())
+    assert len(saved["close_reported"]) == 1
+    state.write_text(json.dumps({**saved, "since": SINCE, "seen": []}))
+    assert "ready to close" not in run_watch(closing, state, monkeypatch, capsys)
+
+
+def test_a_role_watch_never_checks_for_cleared_tickets(closing, monkeypatch, tmp_path):
+    closing.post(40, f"Designer: {CLOSE_OK}")
+    monkeypatch.setattr(config, "load", lambda: closing.config)
+    monkeypatch.setattr(watch, "closable_tickets", lambda *args: pytest.fail("--for must not check"))
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: [(watch.now(), "fixture", True)])
+    assert ding.main(["watch", "--for", "Designer", "--state", str(tmp_path / "role.json"),
+                      "--since", SINCE, "--settle", "0"]) == 0
+
+
+WAITING_BARE = executor("Status: waiting on design\nWaiting on: a ruling\nKey numbers: 1\nNext: wait")
+
+
+def test_the_backstop_skips_a_ticket_the_designer_cleared_before_the_executor_asked(closing):
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}", at="2026-10-14T08:00:00Z")
+    closing.post(40, WAITING_BARE, at="2026-10-14T09:00:00Z")
+    closing.post(41, "Designer: accepted", at="2026-10-14T08:00:00Z")
+    closing.post(41, WAITING_BARE, at="2026-10-14T09:00:00Z")
+    assert [item[1].split()[0] for item in watch.unanswered_design(closing.config, "o/r", set(), set())] == ["#41"]
+
+
+def test_the_backstop_still_reports_a_ticket_that_names_the_designer_after_clearing(closing):
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}", at="2026-10-14T08:00:00Z")
+    closing.post(40, executor("Status: waiting on design\nWaiting on: Designer\nKey numbers: 1\nNext: wait"))
+    assert len(watch.unanswered_design(closing.config, "o/r", set(), set())) == 1
+
+
+def test_the_backstop_without_the_setting_reports_it_and_reads_no_extra(closing):
+    from dataclasses import replace
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}", at="2026-10-14T08:00:00Z")
+    closing.post(40, WAITING_BARE, at="2026-10-14T09:00:00Z")
+    config_off = replace(closing.config, status=config.Status())
+    assert len(watch.unanswered_design(config_off, "o/r", set(), set())) == 1
+
+
+def test_a_cleared_ticket_does_not_wake_the_designers_watch_for_a_bare_waiting_on_design(closing):
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}", at="2026-10-14T08:00:00Z")
+    closing.post(41, "Designer: accepted", at="2026-10-14T08:00:00Z")
+    token = watch.RECENT.set({})
+    try:
+        for number, wakes in ((40, False), (41, True)):
+            assert watch.role_wakes(WAITING_BARE, "Designer", closing.config, lambda: "",
+                                    lambda: watch.designer_cleared(closing.config, "o/r", number)) is wakes
+    finally:
+        watch.RECENT.reset(token)
+
+
+def test_design_request_asks_for_the_cleared_check_only_for_the_fallback(closing):
+    asked = []
+    def cleared():
+        asked.append(1)
+        return False
+    named = executor("Status: waiting on design\nWaiting on: Designer\nKey numbers: 1\nNext: wait")
+    assert watch.design_request(named, closing.config, "", cleared) == ["Designer"]
+    assert asked == []
+    assert watch.design_request(WAITING_BARE, closing.config, "", cleared) == ["Designer"]
+    assert asked == [1]
+
+
+def test_the_board_marks_open_tickets_the_designer_cleared(closing, tmp_path, monkeypatch, capsys):
+    thread = "00000000-0000-4000-8000-000000000042"
+    with ding.registered_run(thread, tmp_path / "missing.jsonl"):
+        pass
+    views = {40: {"state": "OPEN", "comments": [{"body": f"Designer: {CLOSE_OK}"}, {"body": "Executor: noted"}]},
+             41: {"state": "CLOSED", "comments": [{"body": f"Designer: {CLOSE_OK}"}]},
+             42: {"state": "OPEN", "comments": [{"body": f"Designer: {CLOSE_OK}"}, {"body": "Designer: wait"}]}}
+    asked = []
+    def gh_json(arguments):
+        asked.append(int(arguments[2]))
+        return views[int(arguments[2])]
+    monkeypatch.setattr(ding, "app_server", lambda path: (_ for _ in ()).throw(OSError("offline")))
+    monkeypatch.setattr(ding, "repository_roots", lambda: [tmp_path, Path.cwd()])
+    monkeypatch.setattr(ding, "issue_map", lambda: {thread: {40, 41, 42}})
+    monkeypatch.setattr(ding, "gh_json", gh_json)
+    monkeypatch.setattr(config, "load", lambda: closing.config)
+    assert ding.main(["board", "--socket", "/fake.sock"]) == 0
+    row = capsys.readouterr().out.splitlines()[1].split("\t")
+    assert row[3] == "#40 (ready to close),#41,#42" and sorted(asked) == [40, 41, 42]
+    asked.clear()
+    assert ding.main(["board", "--socket", "/fake.sock", "--no-issue-lookup"]) == 0
+    assert "ready to close" not in capsys.readouterr().out and asked == []
