@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (develop, 0.6.5.dev1)
+
+- **`improve-kitchen` reads current Codex sessions correctly.** Source 8 assumed one command per `custom_tool_call` and paired exit codes by position. A Codex `exec` call now holds a JavaScript program that may run several commands, and its output is their printout, so counts taken by pattern over that text were mostly printed text: one pass counted 1,060 "truncated" outputs and 428 "missing paths" that were not failures. Source 8 now takes exit codes and sizes from the JSON objects each `exec_command` result prints, pairs them by `call_id` and order, and counts a call with no such object as unknown.
+
 ## 0.6.4
 
 - **`ding watch` sends a bare `waiting on design` to the ticket's own designer.** The fallback used to wake `[roles] designer` whenever an executor wrote `waiting on design` without naming a designer, even when its waiting field named the orchestrator or the verifier, and even on tickets another design line owns. It now applies only when the waiting field names no role at all, and wakes the designer named on the ticket body's design line, found by the new `[watch] design_line` (default `Design:`, as in the ticket template; a Chinese kitchen sets `"设计："`), falling back to `[roles] designer` when the line is missing. The unanswered-request backstop follows the same rule. Set `design_line` in `.dkitchen.toml` if your tickets label that line in another language.
