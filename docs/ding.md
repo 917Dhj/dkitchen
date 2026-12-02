@@ -557,6 +557,8 @@ The default state file is `OWNER-REPO.for-NAME.json` under the watch state direc
 
 Terminal comment hints keep the first 100 characters and add `…` when shortened. Watch summaries keep the first 160 characters and PR titles the first 80, also adding `…` when shortened. Notification text, including `{first_line}`, carries the complete stripped first nonempty line.
 
+**Waking on a command.** Some wake conditions belong to one kitchen, such as an idle GPU card while a ticket waits. `[watch] commands` lists commands the kitchen writes for them. A watch runs each command whose `for` names the watched role (`ding watch` is the orchestrator; `--for NAME` matches names and aliases the same way) from the kitchen's checkout, once at start and then every `every_minutes`, with a 120-second timeout and no stdin. A command that prints anything on stdout ends the watch: the batch is that text, with no prefix, so make the script say what it found and what to do. The command's last output is kept in the state file as `command_output`, so the same output does not wake twice in a row, across restarts too; empty output clears it, and the same text after that wakes again. A command that exits nonzero, cannot start, or times out is reported once on stderr (`watch command ... failed: ...`) and retried on its interval; it never ends the watch, and the report repeats only after a run that succeeded. Output printed by a failing command is ignored.
+
 Run `ding watch --help` for the timing options.
 
 ### Role holders: `role`
@@ -757,6 +759,7 @@ stale_minutes = 30                   # 0 disables wakes for a `ding launch --pro
 overrun_factor = 1.5                 # wake once a `ding launch --expect-hours H` job runs past factor x H; 0 disables
 handoff = ["hand to "]               # written right before a role name to hand it work, e.g. ["交"]
 design_line = "Design:"              # a ticket body line naming the designer that owns it, e.g. "设计："
+# commands = [{ run = "python scripts/idle_cards.py --minutes 20", every_minutes = 10, for = "Orchestrator" }]   # kitchen-specific wakes; see Watches
 
 [check]                              # repo checks for `ding check` and `ding map`; see Repo checks. Absent by default; a code repo's pyproject.toml [tool.dkitchen.check] wins over it.
 
@@ -767,7 +770,7 @@ Earlier versions named `[roles]` `[stations]`. A file with only `[stations]` sti
 
 `[sessions] name` may use `{issue}`, `{name}` (the `--name` text), and `{repo}` (`OWNER/REPO`), with an optional format spec such as `{issue:04d}`. Any other field is an error when the file is read. The `--name` text is filled in as is, so braces in it are kept. `ding new` without `--issue` and `ding rename` use `--name` unchanged.
 
-`[watch] idle_minutes`, `design_answer_minutes`, `unrouted_wait_minutes`, `executor_listener_minutes`, and `stale_minutes` must be nonnegative finite numbers of minutes, and `overrun_factor` 0 (off) or a finite number of at least 1; `design_line` must be one nonempty line, matched width-normalized; unknown `[watch]` keys are errors.
+`[watch] idle_minutes`, `design_answer_minutes`, `unrouted_wait_minutes`, `executor_listener_minutes`, and `stale_minutes` must be nonnegative finite numbers of minutes, and `overrun_factor` 0 (off) or a finite number of at least 1; `design_line` must be one nonempty line, matched width-normalized; unknown `[watch]` keys are errors. `commands` is a list of tables; each needs `run` (one command line, split like a shell would but run without one) and `every_minutes` (a positive finite number), and may name the role it wakes in `for` (default the orchestrator); no other keys.
 
 `[rule] signatures` lists the full first-line prefixes accepted as designer signatures by both `ding rule` and `ding watch`. It must be a nonempty list of nonempty strings. `ding rule` matches prefixes verbatim, including spaces; `ding watch` also recognizes width-normalized forms and configured aliases. When omitted, it defaults to `[roles] designer` plus `[roles] separator`.
 

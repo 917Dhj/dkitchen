@@ -68,6 +68,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
     overrun_factor = 1.5                 # wake once a `ding launch --expect-hours H` job runs past factor x H; 0 disables
     handoff = ["hand to "]               # written right before a role name to hand it work, e.g. ["交"]
     design_line = "Design:"              # a ticket body line naming the designer that owns it, e.g. "设计："
+    # commands = [{ run = "python scripts/idle_cards.py", every_minutes = 10, for = "Orchestrator" }]
 
     [merge]
     required_checks = []                # e.g. ["ci"]; only success permits merging
@@ -245,6 +246,13 @@ EXECUTOR_KINDS = ("codex", "claude")
 
 
 @dataclass(frozen=True)
+class WatchCommand:
+    run: str
+    every_minutes: float
+    role: str | None = None              # the role it wakes (`for`); None: the orchestrator
+
+
+@dataclass(frozen=True)
 class Watch:
     idle_minutes: float = 45
     design_answer_minutes: float = 30
@@ -254,6 +262,7 @@ class Watch:
     overrun_factor: float = 1.5
     handoff: tuple[str, ...] = ("hand to ",)
     design_line: str = "Design:"
+    commands: tuple[WatchCommand, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -478,6 +487,8 @@ def section(cls, values: object, name: str):
             if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
                 raise ValueError(f"{FILE}: [watch] handoff must be a nonempty list of nonempty words")
             value = tuple(value)
+        elif key == "commands":
+            value = watch_commands(value)
         elif key == "design_line":
             if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
                 raise ValueError(f"{FILE}: [watch] design_line must be one nonempty line")
@@ -564,6 +575,33 @@ def section(cls, values: object, name: str):
             raise ValueError(f"{FILE}: [rule] notify_types {', '.join(unknown)} must be among types: "
                              f"{', '.join(result.types)}")
     return result
+
+
+def watch_commands(value: object) -> tuple[WatchCommand, ...]:
+    """The [watch] commands list, each entry a table of run, every_minutes and optionally for."""
+    where = f"{FILE}: [watch] commands"
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list of tables")
+    commands = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where} must be a list of tables")
+        unknown = sorted(set(entry) - {"run", "every_minutes", "for"})
+        if unknown:
+            raise ValueError(f"{where}: unknown keys: {', '.join(unknown)}")
+        run, every, role = entry.get("run"), entry.get("every_minutes"), entry.get("for")
+        try:
+            words = shlex.split(run) if isinstance(run, str) and "\n" not in run and "\r" not in run else []
+        except ValueError:
+            words = []
+        if not words:
+            raise ValueError(f"{where}: run must be one command line")
+        if isinstance(every, bool) or not isinstance(every, (int, float)) or not math.isfinite(every) or every <= 0:
+            raise ValueError(f"{where}: every_minutes must be a positive finite number of minutes")
+        if role is not None and (not isinstance(role, str) or not role.strip()):
+            raise ValueError(f"{where}: for must be a nonempty role name")
+        commands.append(WatchCommand(run.strip(), every, role.strip() if role is not None else None))
+    return tuple(commands)
 
 
 def normalized_line(text: str) -> str:
