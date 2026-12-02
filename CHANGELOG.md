@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (develop, 0.6.5.dev1)
+
+- **`ding watch` wakes on a configured command's output.** A condition only the kitchen can read, such as an idle GPU card while a ticket waits, had no way to wake the orchestrator: the heartbeat kitchen lost 5 to 46 hours of card time to it several times. `[watch] commands` now lists tables `{ run = "...", every_minutes = N, for = "<role>" }`. A watch for that role (default the orchestrator; `for` names a role as `--for` does) runs each command from the kitchen's checkout on its interval, with a 120-second timeout. Nonempty stdout ends the watch with that text as the event. The same output does not wake twice in a row, kept as `command_output` in the state file; empty output clears it. A command that fails or times out is reported once on stderr and retried on its interval, and does not end the watch. To use it, write the script and add the entry to `.dkitchen.toml`; run `build-team` again to pick up the watch rule text in `kitchen/team/watch.md`.
+
 ## 0.6.4
 
 - **`ding watch` sends a bare `waiting on design` to the ticket's own designer.** The fallback used to wake `[roles] designer` whenever an executor wrote `waiting on design` without naming a designer, even when its waiting field named the orchestrator or the verifier, and even on tickets another design line owns. It now applies only when the waiting field names no role at all, and wakes the designer named on the ticket body's design line, found by the new `[watch] design_line` (default `Design:`, as in the ticket template; a Chinese kitchen sets `"设计："`), falling back to `[roles] designer` when the line is missing. The unanswered-request backstop follows the same rule. Set `design_line` in `.dkitchen.toml` if your tickets label that line in another language.

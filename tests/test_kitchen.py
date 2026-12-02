@@ -6,6 +6,8 @@ import json
 import re
 import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -4720,3 +4722,157 @@ def test_the_estimate_is_recorded_in_the_registry_and_must_be_positive(jobs):
     assert [run["expect_hours"] for run in ding.registered_runs()] == [1.5]
     with pytest.raises(SystemExit):
         ding.main(["launch", "x", "--expect-hours", "0", "--", "true"])
+
+
+def test_watch_commands_config(tmp_path):
+    assert settings(tmp_path).watch.commands == ()
+    loaded = settings(tmp_path, '[watch]\ncommands = [{ run = "python scripts/idle.py --minutes 20", every_minutes = 10 },'
+                                ' { run = "true", every_minutes = 0.5, for = "Designer" }]')
+    assert loaded.watch.commands == (config.WatchCommand("python scripts/idle.py --minutes 20", 10),
+                                     config.WatchCommand("true", 0.5, "Designer"))
+    for entry, message in [("1", "list of tables"), ('{ every_minutes = 1 }', "run must be one command line"),
+                           ('{ run = "  ", every_minutes = 1 }', "run must be one command line"),
+                           ('{ run = "a\\nb", every_minutes = 1 }', "run must be one command line"),
+                           ('{ run = "echo \\"x", every_minutes = 1 }', "run must be one command line"),
+                           ('{ run = "true" }', "every_minutes must be a positive"),
+                           ('{ run = "true", every_minutes = 0 }', "every_minutes must be a positive"),
+                           ('{ run = "true", every_minutes = true }', "every_minutes must be a positive"),
+                           ('{ run = "true", every_minutes = 1, for = "" }', "for must be a nonempty"),
+                           ('{ run = "true", every_minutes = 1, role = "x" }', "unknown keys: role")]:
+        with pytest.raises(ValueError, match=message):
+            settings(tmp_path, f"[watch]\ncommands = [{entry}]")
+    with pytest.raises(ValueError, match="must be a list of tables"):
+        settings(tmp_path, '[watch]\ncommands = "true"')
+
+
+def due_commands(tmp_path, *runs, every=10):
+    return [config.WatchCommand(run, every) for run in runs]
+
+
+def test_a_command_wakes_once_per_output_and_again_after_it_changes_or_clears(tmp_path):
+    out = tmp_path / "out.txt"
+    commands = due_commands(tmp_path, "cat out.txt")
+    last, failed = {}, set()
+    def poll(text):
+        out.write_text(text)
+        found, pending = watch.command_wakes(commands, tmp_path, last, {}, failed)
+        last.clear()
+        last.update(pending)
+        return [line for _, line, _ in found]
+    assert poll("card 3 idle\n") == ["card 3 idle"]
+    assert poll("card 3 idle\n") == []
+    assert poll("card 3 idle, card 4 idle\n") == ["card 3 idle, card 4 idle"]
+    assert poll("") == [] and last == {"cat out.txt": ""}
+    assert poll("card 3 idle, card 4 idle\n") == ["card 3 idle, card 4 idle"]
+
+
+def test_a_command_runs_only_when_due_and_from_the_checkout(tmp_path, monkeypatch):
+    (tmp_path / "out.txt").write_text("here")
+    commands = due_commands(tmp_path, "cat out.txt", every=1)
+    due, clock = {}, [1000.0]
+    monkeypatch.setattr(watch.time, "monotonic", lambda: clock[0])
+    assert [line for _, line, _ in watch.command_wakes(commands, tmp_path, {}, due, set())[0]] == ["here"]
+    clock[0] += 59
+    assert watch.command_wakes(commands, tmp_path, {}, due, set())[0] == []
+    clock[0] += 1
+    assert len(watch.command_wakes(commands, tmp_path, {}, due, set())[0]) == 1
+
+
+@pytest.mark.parametrize("run, reason", [("sh -c 'echo no route >&2; echo partial; exit 3'", "exit 3: no route"),
+                                         ("definitely-not-a-command-here", "No such file"),
+                                         ("sleep 5", "timed out after 0.2s")])
+def test_a_failing_or_timed_out_command_is_reported_once_then_retried(tmp_path, monkeypatch, capsys, run, reason):
+    monkeypatch.setattr(watch, "COMMAND_TIMEOUT", 0.2)
+    commands = due_commands(tmp_path, run)
+    failed, last = set(), {}
+    for _ in range(3):
+        found, pending = watch.command_wakes(commands, tmp_path, last, {}, failed)
+        assert found == [] and pending == {}
+    err = capsys.readouterr().err
+    assert err.count("failed") == 1 and reason in err
+    assert capsys.readouterr().out == "" and failed == {run}
+
+
+def test_a_failure_keeps_the_last_output_and_a_success_rearms_the_report(tmp_path, capsys):
+    out, state = tmp_path / "out.txt", tmp_path / "ok"
+    state.write_text("")
+    commands = due_commands(tmp_path, "sh -c 'test -e ok && cat out.txt'")
+    last, failed = {}, set()
+    out.write_text("busy")
+    found, last = watch.command_wakes(commands, tmp_path, last, {}, failed)
+    assert len(found) == 1
+    state.unlink()
+    for _ in range(2):
+        assert watch.command_wakes(commands, tmp_path, last, {}, failed) == ([], last)
+    state.write_text("")
+    assert watch.command_wakes(commands, tmp_path, last, {}, failed)[0] == []   # same output as before the outage
+    assert failed == set()
+    state.unlink()
+    watch.command_wakes(commands, tmp_path, last, {}, failed)
+    assert capsys.readouterr().err.count("failed") == 2
+
+
+@pytest.fixture
+def command_watch(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: [])
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    for name in ("stale", "unanswered_design", "unrouted_waits", "missing_waiters", "stalled", "finished_waits"):
+        monkeypatch.setattr(watch, name, lambda *args: [])
+    sleep = time.sleep
+
+    def stop_in_watch(seconds):   # subprocess.run with a timeout also sleeps, through the same module
+        if sys._getframe(1).f_globals["__name__"] == watch.__name__:
+            raise Stop
+        sleep(seconds)
+    monkeypatch.setattr(watch.time, "sleep", stop_in_watch)
+
+    def run(*commands, extra=()):
+        loaded = config.Config(root=tmp_path, repo="o/r", watch=config.Watch(commands=tuple(commands)))
+        monkeypatch.setattr(config, "load", lambda: loaded)
+        return ding.main(["watch", "--state", str(tmp_path / "watch.json"), "--interval", "0", "--settle", "0", *extra])
+    return run
+
+
+def test_the_watch_ends_with_a_commands_output_and_does_not_repeat_it_after_a_restart(command_watch, tmp_path, capsys):
+    command = config.WatchCommand("printf 'card 3 idle\\n'", 10)
+    assert command_watch(command) == 0
+    assert capsys.readouterr().out.startswith("card 3 idle\n1 items (")
+    assert json.loads((tmp_path / "watch.json").read_text())["command_output"] == {command.run: "card 3 idle"}
+    with pytest.raises(Stop):
+        command_watch(command)
+    assert "card 3 idle" not in capsys.readouterr().out
+
+
+def test_a_clear_output_is_saved_so_a_restart_wakes_on_the_same_text_again(command_watch, tmp_path, capsys):
+    (tmp_path / "out.txt").write_text("busy")
+    command = config.WatchCommand("cat out.txt", 10)
+    assert command_watch(command) == 0
+    (tmp_path / "out.txt").write_text("")
+    with pytest.raises(Stop):
+        command_watch(command)
+    assert json.loads((tmp_path / "watch.json").read_text())["command_output"] == {command.run: ""}
+    (tmp_path / "out.txt").write_text("busy")
+    capsys.readouterr()
+    assert command_watch(command) == 0
+    assert "busy" in capsys.readouterr().out
+
+
+def test_a_failing_command_does_not_end_the_watch(command_watch, capsys):
+    with pytest.raises(Stop):
+        command_watch(config.WatchCommand("sh -c 'exit 1'", 10))
+    captured = capsys.readouterr()
+    assert captured.out == "" and "watch command" in captured.err and "exit 1" in captured.err
+
+
+def test_a_command_wakes_only_the_watch_of_its_role(command_watch, capsys):
+    orchestrator = config.WatchCommand("printf orchestrator-text", 10)
+    named = config.WatchCommand("printf orchestrator-named", 10, "Orchestrator")
+    designer = config.WatchCommand("printf designer-text", 10, "Designer")
+    assert command_watch(orchestrator, named, designer) == 0
+    out = capsys.readouterr().out
+    assert "orchestrator-text" in out and "orchestrator-named" in out and "designer-text" not in out
+    assert command_watch(orchestrator, named, designer, extra=["--for", "Designer"]) == 0
+    out = capsys.readouterr().out
+    assert "designer-text" in out and "orchestrator" not in out
