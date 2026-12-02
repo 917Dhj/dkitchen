@@ -870,6 +870,34 @@ def executor_comment_heads(mapping: dict[str, set[int]], fields: tuple[str, ...]
     return heads
 
 
+def ready_to_close(mapping: dict[str, set[int]], settings) -> set[int]:
+    """The open tickets among those the board shows whose latest designer comment holds `[status] close_ok`."""
+    from dkitchen import watch
+    numbers = sorted({number for issues in mapping.values() for number in issues})
+    if not settings.status.close_ok or not numbers:
+        return set()
+    try:
+        repo = settings.repository()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"ding: ready-to-close lookup failed: {exc}", file=sys.stderr)
+        return set()
+
+    def cleared(number):
+        try:
+            issue = gh_json(["issue", "view", str(number), "--repo", repo, "--json", "state,comments"])
+            if issue["state"] != "OPEN":
+                return False
+            latest = next((comment for comment in reversed(issue["comments"])
+                           if watch.signer(comment["body"], settings) == settings.roles.designer), None)
+            return latest is not None and watch.clears_ticket(latest["body"], settings)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            print(f"ding: ready-to-close lookup failed for #{number}: {exc}", file=sys.stderr)
+            return False
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return {number for number, ready in zip(numbers, pool.map(cleared, numbers)) if ready}
+
+
 def process_snapshot(proc: Path = Path("/proc")) -> dict[int, dict]:
     try:
         uptime = float((proc / "uptime").read_text().split()[0])
@@ -1262,10 +1290,12 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
         fallback = issue_map()
         mapping.update({thread_id: fallback.get(thread_id, set()) for thread_id in unmatched})
     heads = executor_comment_heads({row[3]: mapping.get(row[3], set()) for row in rows}, status) if status else {}
+    ready = ready_to_close({row[3]: mapping.get(row[3], set()) for row in rows}, settings) if not no_issue_lookup else set()
     shown = any("progress" in run for run in runs.values())
     print("NAME\tCWD\tSTATUS\tISSUE\tHEAD\tRUN" + ("\tPROGRESS" if shown else ""))
     for name, cwd, status, thread_id, head in rows:
-        issue = ",".join(f"#{number}" for number in sorted(mapping.get(thread_id, set())))
+        issue = ",".join(f"#{number}" + (" (ready to close)" if number in ready else "")
+                         for number in sorted(mapping.get(thread_id, set())))
         state = run_state(runs[thread_id]) if thread_id in runs else ""
         cells = [name, cwd, status, issue, heads.get(thread_id, head), state]
         if shown:
@@ -2038,7 +2068,7 @@ def main(argv=None) -> int:
     board.add_argument("--all", action="store_true", help="Include all non-archived sessions")
     board.add_argument("--status", action="store_true", help="Show the latest executor comment status block")
     board.add_argument("--no-issue-lookup", action="store_true",
-                       help="Attribute tickets only from [sessions] name; skip GitHub ownership lookup")
+                       help="Attribute tickets only from [sessions] name; skip GitHub ownership and ready-to-close lookups")
     board.add_argument("--status-fields", type=status_fields,
                        help="Comma-separated field names that open a status block (default: $DING_STATUS_FIELDS, "
                             f"then [status] fields in .dkitchen.toml, then '{STATUS_FIELDS}')")
