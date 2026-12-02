@@ -714,7 +714,7 @@ def run_state(run: dict) -> str:
                     print(f"ding: ignoring incomplete run record tail ({run['record']})", file=sys.stderr)
                     break
                 raise
-            if isinstance(event, dict) and event.get("event") == "preflight":
+            if isinstance(event, dict) and event.get("event") in {"preflight", "no_progress"}:
                 continue
             if (not isinstance(event, dict) or not isinstance(event.get("run_id"), str)
                     or not event["run_id"] or not isinstance(event.get("event"), str)):
@@ -1795,6 +1795,25 @@ def launch_preflight(args, command: list[str], record: Path, launch_id: str, set
     return True
 
 
+def launch_requirements(args, settings) -> None:
+    """Refuse a launch that lacks a flag `[launch] require` lists; --no-progress REASON exempts --progress."""
+    missing = []
+    if "progress" in settings.require and not args.progress and args.no_progress is None:
+        missing.append("--progress PATH (or --no-progress REASON for a task with no progress file)")
+    if "expect_hours" in settings.require and args.expect_hours is None:
+        missing.append("--expect-hours H")
+    if missing:
+        raise ValueError("[launch] require in .dkitchen.toml needs " + " and ".join(missing) + "; nothing was started")
+
+
+def record_no_progress(args, record: Path, launch_id: str) -> None:
+    if args.no_progress is None:
+        return
+    with writer(record):
+        append_jsonl(record, {"event": "no_progress", "launch_id": launch_id, "name": args.name,
+                              "reason": args.no_progress, "timestamp_ns": time.time_ns()})
+
+
 LAUNCH_LOG = re.compile(r"(?P<name>[A-Za-z0-9][A-Za-z0-9_-]{0,63})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.log")
 
 
@@ -1848,6 +1867,7 @@ def launch_task(args, command: list[str]) -> int:
         raise ValueError("tmux executable not found in the caller's PATH")
     from dkitchen import config
     settings = config.load().launch
+    launch_requirements(args, settings)
     launch_id = str(uuid4())
     launch_records = (run_registry().parent / "launch-records").resolve()
     record = (Path(args.record) if args.record else launch_records / f"{launch_id}.jsonl").resolve()
@@ -1863,6 +1883,7 @@ def launch_task(args, command: list[str]) -> int:
     launch_records.mkdir(parents=True, exist_ok=True, mode=0o700)
     launch_records.chmod(0o700)
     prune_launch_logs(launch_records, settings.keep_days, tmux)
+    record_no_progress(args, record, launch_id)
     if not launch_preflight(args, command, record, launch_id, settings):
         return 1
     message_path = launch_records / f"{launch_id}.message.txt"
@@ -2036,6 +2057,8 @@ def main(argv=None) -> int:
         sub = commands.add_parser(action, help=summary)
         if action == "launch":
             sub.add_argument("--skip-preflight", metavar="REASON", help="Skip the repository preflight and record why")
+            sub.add_argument("--no-progress", metavar="REASON",
+                             help="The task has no progress file; exempts [launch] require's progress and records why")
             sub.add_argument("name", help="Name of the dedicated ding-NAME tmux session and its first window")
         else:
             target = sub.add_mutually_exclusive_group(required=True)
@@ -2346,6 +2369,8 @@ def main(argv=None) -> int:
         parser.error("--minutes must be a nonnegative finite number")
     if args.action == "launch" and args.skip_preflight is not None and not args.skip_preflight.strip():
         parser.error("--skip-preflight requires a nonempty reason")
+    if args.action == "launch" and args.no_progress is not None and (not args.no_progress.strip() or args.progress):
+        parser.error("--no-progress requires a nonempty reason and excludes --progress")
     if args.action in {"run", "launch"} and not command:
         parser.error(f"{args.action} requires a task command after --")
     try:

@@ -322,6 +322,7 @@ Options:
 - `--message TEXT`, `--message-file PATH`, or `--message -` set your own wake-up text. `--from NAME` works as in `send`.
 - `--progress PATH` names the task's `progress.json` (schema `progress-v1`: `current` stage with `done`/`total`, `rate_per_hour`, `eta`, `updated`). `ding board` then adds a PROGRESS column, such as `answer 120/500 34/h ETA 10-20 05:10`, and marks a running task whose file has not been updated for 10 minutes `STALE 14m`. `ding` only reads the file; the task writes it. The orchestrator's `ding watch` also wakes on a task whose running file has not changed for `[watch] stale_minutes`.
 - `--expect-hours H` records how long you expect the task to take, in the run registry. The orchestrator's `ding watch` wakes once when the task has run longer than `[watch] overrun_factor` (default 1.5) times H, so a job far past its estimate is not left unnoticed. `run` takes the same option.
+- `--no-progress REASON` says the task has no progress file (a download, a one-shot copy). It exempts the `--progress` requirement of `[launch] require` (below) and records the reason in the launch record; it needs a nonempty reason and excludes `--progress`. `launch` only.
 - `--record PATH` writes the job's record somewhere you choose.
 - `--socket PATH` picks the App Server.
 
@@ -340,6 +341,17 @@ Things to know:
 - **If `launch` times out,** creation is unconfirmed. Check `tmux ls` and the record before trying again.
 - `launch` needs `CODEX_THREAD_ID`, which Codex sets in its shells. From anywhere else, use `run`.
 
+### Requiring `--progress` and `--expect-hours`
+
+The stall and overrun wakes of `ding watch` only cover a launch that passed `--progress` or `--expect-hours`. To make a kitchen pass them, list them in `.dkitchen.toml`:
+
+```toml
+[launch]
+require = ["progress", "expect_hours"]
+```
+
+`ding launch` then exits 1 with a message naming the missing flags and starts nothing (no tmux session, no registry row) when a listed flag is absent. A task with no progress file passes `--no-progress REASON` instead of `--progress`; `ding` appends a `no_progress` event with the `reason`, the launch name and the `launch_id` to the launch record, so a later review can count the exemptions. `--expect-hours` has no exemption. The default is an empty list, which requires nothing. `ding run` does not read this key: `launch` is the command a kitchen's executors use to start jobs, and it wraps `run` itself.
+
 ### Optional repository preflight
 
 Configure a command in the repository root's `.dkitchen.toml` to check a launch before its tmux session is created:
@@ -349,6 +361,7 @@ Configure a command in the repository root's `.dkitchen.toml` to check a launch 
 preflight = ["python", "/abs/path/check.py"]
 preflight_timeout = 300  # seconds; default 300
 keep_days = 14           # days a launch log is kept; 0 keeps every log; default 14
+require = []             # flags every launch must carry: "progress", "expect_hours"; default none
 ```
 
 `preflight` is an argv list, executed without a shell in the launch working directory. Its stdout and stderr pass through. It inherits the caller's environment plus:
@@ -730,6 +743,9 @@ notify = "#{ticket} {verdict}, see the ticket {url}"   # message to the executor
 
 [executor]
 default = "codex"                    # what `ding new` dispatches to: "codex" or "claude"; --executor overrides
+
+[launch]                             # `ding launch`
+require = []                         # flags it must be given: "progress", "expect_hours"; [] requires none
 
 [watch]
 idle_minutes = 45                    # 0 disables idle-executor wakes
