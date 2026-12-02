@@ -115,6 +115,9 @@ BAD_CONFIGS = [
         ('keep_days = true', "nonnegative finite"),
         ('keep_days = "14"', "nonnegative finite"),
         ('keep_days = inf', "nonnegative finite"),
+        ('require = "progress"', "require must be a list"),
+        ('require = ["expect-hours"]', "require must be a list"),
+        ('require = ["progress", 1]', "require must be a list"),
         ('prefligth = ["python"]', "unknown keys"),
     ]),
     *((f"[watch]\nidle_minutes = {value}", r"\[watch\] idle_minutes must be a nonnegative finite number")
@@ -1439,6 +1442,9 @@ def test_launch_config_preserves_argv_and_defaults(tmp_path):
     assert loaded.launch.preflight_timeout == 300
     assert loaded.launch.keep_days == 14
     assert settings(tmp_path, "[launch]\nkeep_days = 0").launch.keep_days == 0
+    assert loaded.launch.require == ()
+    assert settings(tmp_path, '[launch]\nrequire = ["progress", "expect_hours"]').launch.require == (
+        "progress", "expect_hours")
 
 
 @pytest.mark.parametrize("text", [None, CHINESE])
