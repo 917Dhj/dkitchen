@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dkitchen import config, ding, night, orchestrate, refs, rule, watch
+from dkitchen import config, ding, night, orchestrate, refs, rule, ticket, watch
 
 
 CHINESE = """
@@ -1033,6 +1033,57 @@ def test_check_refs_command_reports_and_exits_nonzero_on_findings(tree, capsys):
         "checked": 1, "findings": 1, "unchecked": 0, "by_kind": {"file:line": 1}}
     assert report["wrong"][0].startswith("line 1 `pkg/work.py:6`")
     assert "checked 1 references (1 file:line): 1 wrong, 0 not checked" in captured.err
+
+
+@pytest.fixture
+def ticket_draft(tree, tmp_path, monkeypatch):
+    """`ding ticket` run offline from a repo whose gh calls are doubles."""
+    (tmp_path / config.FILE).write_text('repo = "o/r"\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    state = SimpleNamespace(calls=[], gh=[], draft=tmp_path / "ticket.md")
+
+    def run(text, *options, responses=((0, "https://github.com/o/r/issues/7\n"),)):
+        state.draft.write_text(text, encoding="utf-8")
+        monkeypatch.setattr(ticket, "call", fake_call(list(responses), state.calls))
+        monkeypatch.setattr(ding, "gh_json", lambda arguments: state.gh.append(arguments) or (
+            {"number": 8, "id": 800} if arguments[1] == "repos/o/r/issues" else {}))
+        return ding.main(["ticket", str(state.draft), "--title", "Add it", "--root", str(tree), "--offline", *options])
+
+    return state, run
+
+
+def test_ticket_posts_a_draft_whose_references_hold(ticket_draft, capsys):
+    state, run = ticket_draft
+    assert run("Do it in `pkg/work.py:9` holds `Ledger`\n") == 0
+    assert state.calls == [("gh", "issue", "create", "--repo", "o/r", "--title", "Add it", "--body-file",
+                            str(state.draft))]
+    assert capsys.readouterr().out == "https://github.com/o/r/issues/7\n"
+
+
+def test_ticket_refuses_a_wrong_reference_and_creates_nothing(ticket_draft, capsys):
+    state, run = ticket_draft
+    assert run("`pkg/work.py:6` holds `Ledger`\n") == 1
+    err = capsys.readouterr().err
+    assert "wrong: line 1 `pkg/work.py:6`" in err and "Nothing posted" in err
+    assert state.calls == [] and state.gh == []
+    assert run("`pkg/work.py:6` holds `Ledger`\n", "--parent", "5") == 1
+    assert state.calls == [] and state.gh == []
+
+
+def test_ticket_refuses_an_empty_draft_and_reports_a_gh_failure(ticket_draft, capsys):
+    state, run = ticket_draft
+    assert run("\n") == 1 and "is empty" in capsys.readouterr().err and state.calls == []
+    assert run("plain text\n", responses=((1, ""),)) == 1
+    assert "gh issue create failed: boom" in capsys.readouterr().err
+
+
+def test_ticket_parent_opens_a_sub_ticket_with_the_parent_line(ticket_draft, capsys):
+    state, run = ticket_draft
+    assert run("Do it in `pkg/work.py:9` holds `Ledger`\n", "--parent", "5") == 0
+    assert state.calls == []
+    assert state.gh[0][-4:] == ["-f", "title=Add it", "-f", "body=Parent: #5\n\nDo it in `pkg/work.py:9` holds `Ledger`\n"]
+    assert state.gh[1] == ["api", "repos/o/r/issues/5/sub_issues", "-X", "POST", "-F", "sub_issue_id=800"]
+    assert capsys.readouterr().out == "https://github.com/o/r/issues/8\n"
 
 
 GITHUB = {
