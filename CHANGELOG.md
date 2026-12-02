@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (develop, 0.6.5.dev1)
+
+- **`ding launch` can require `--progress` and `--expect-hours`.** The stall and overrun wakes only cover a launch that passed one of them, and in the heartbeat kitchen 55 of 349 launches passed neither; one training run hung for 6.6 GPU-hours unnoticed. The new `[launch] require` in `.dkitchen.toml` (a list of `"progress"` and `"expect_hours"`, default empty) makes `ding launch` exit 1 and start nothing when a listed flag is missing. A task with no progress file passes the new `--no-progress REASON`, which exempts the `progress` requirement and appends a `no_progress` event with the reason to the launch record, as `--skip-preflight REASON` records its reason, so a later review can count the exemptions. `--expect-hours` has no exemption, and `ding run` does not read the key. Nothing changes until a kitchen sets `require`: add `require = ["progress", "expect_hours"]` under `[launch]`, and run `build-team` again to update `long-running-jobs.md`.
+
 ## 0.6.4
 
 - **`ding watch` sends a bare `waiting on design` to the ticket's own designer.** The fallback used to wake `[roles] designer` whenever an executor wrote `waiting on design` without naming a designer, even when its waiting field named the orchestrator or the verifier, and even on tickets another design line owns. It now applies only when the waiting field names no role at all, and wakes the designer named on the ticket body's design line, found by the new `[watch] design_line` (default `Design:`, as in the ticket template; a Chinese kitchen sets `"设计："`), falling back to `[roles] designer` when the line is missing. The unanswered-request backstop follows the same rule. Set `design_line` in `.dkitchen.toml` if your tickets label that line in another language.
