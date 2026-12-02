@@ -56,6 +56,9 @@ Every key is optional. The defaults match the English templates in kitchen/:
     [executor]
     default = "codex"                    # `ding new` dispatches to this kind: "codex" or "claude"; --executor overrides
 
+    [launch]                             # `ding launch`
+    require = []                         # flags it must be given: "progress", "expect_hours"; [] requires none
+
     [watch]
     idle_minutes = 45                    # 0 disables idle-executor wakes
     design_answer_minutes = 30           # 0 disables unanswered-role and PR backstops
@@ -228,6 +231,10 @@ class Launch:
     preflight: tuple[str, ...] = ()
     preflight_timeout: float = 300
     keep_days: float = 14
+    require: tuple[str, ...] = ()
+
+
+LAUNCH_REQUIRE = ("progress", "expect_hours")
 
 
 @dataclass(frozen=True)
@@ -499,6 +506,11 @@ def section(cls, values: object, name: str):
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value <= 0):
                 raise ValueError(f"{FILE}: [launch] preflight_timeout must be a positive finite number of seconds")
+        elif key == "require":
+            if not isinstance(value, list) or not all(isinstance(item, str) and item in LAUNCH_REQUIRE for item in value):
+                raise ValueError(f"{FILE}: [launch] require must be a list holding only "
+                                 + " and ".join(f'"{item}"' for item in LAUNCH_REQUIRE))
+            value = tuple(value)
         elif key == "keep_days":
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value < 0):

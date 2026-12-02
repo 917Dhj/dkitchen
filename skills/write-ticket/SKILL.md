@@ -31,7 +31,7 @@ Done when every claim you will make has a link, a number, or a file and line beh
 - **Exit conditions**: each one judged by reading a number or running a command, never by taste: a test that passes, a count against a threshold, an offline replay that matches. The executor turns them into its gate table, row for row and in this order.
 - **Footer**: the tier and budget when the ticket runs models, who executes, and the role that answers questions on the ticket.
 
-A parent ticket holds the design, rulings, and summary. Each run gets a sub-ticket (`ding new --parent <ticket>`), written the same way and scoped to that run.
+A parent ticket holds the design, rulings, and summary. Each run gets a sub-ticket (`ding ticket --parent <ticket>`, then `ding new --issue <sub-ticket>` to dispatch it), written the same way and scoped to that run.
 
 Done when every part the layout names is written, or removed because it does not apply.
 
@@ -47,6 +47,6 @@ Check the draft, and fix what fails:
 - nothing the work needs lives only in this conversation;
 - `ding check-refs <draft.md>` reports no wrong reference.
 
-Then post it with `gh issue create --title … --body-file <draft.md>` in the kitchen repo and give the link. Change a posted ticket's body with `ding rule <ticket> <draft.md> --edit-body --base <current body>`.
+Then post it with `ding ticket <draft.md> --title … [--parent <ticket>]` in the kitchen repo, which runs `ding check-refs` again and posts nothing when a reference is wrong, and give the link. Change a posted ticket's body with `ding rule <ticket> <draft.md> --edit-body --base <current body>`.
 
 Done when the ticket is posted and every check passed.
