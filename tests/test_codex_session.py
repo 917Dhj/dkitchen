@@ -3702,6 +3702,91 @@ def test_skip_preflight_requires_reason(tmp_path, preflight_launch, arguments):
     assert not ding.run_registry().exists()
 
 
+def require_config(tmp_path, *names):
+    (tmp_path / ".dkitchen.toml").write_text(f"[launch]\nrequire = {json.dumps(list(names))}\n")
+
+
+def launch_records_dir():
+    return ding.run_registry().parent / "launch-records"
+
+
+@pytest.mark.parametrize("arguments,wanted", [
+    ([], ["--progress", "--no-progress", "--expect-hours"]),
+    (["--expect-hours", "2"], ["--progress", "--no-progress"]),
+    (["--progress", "/abs/progress.json"], ["--expect-hours"]),
+])
+def test_launch_require_refuses_a_missing_flag_and_starts_nothing(tmp_path, preflight_launch, capsys, arguments, wanted):
+    require_config(tmp_path, "progress", "expect_hours")
+    assert ding.main(["launch", "job", *arguments, "--", "task"]) == 1
+    err = capsys.readouterr().err
+    assert "[launch] require" in err and "nothing was started" in err
+    assert all(flag in err for flag in wanted)
+    assert ("--expect-hours" in err) == ("--expect-hours" in wanted) and ("--progress" in err) == ("--progress" in wanted)
+    assert not preflight_launch
+    assert not ding.run_registry().exists()
+    assert not launch_records_dir().exists() or not list(launch_records_dir().glob("*"))
+
+
+def test_launch_require_accepts_every_required_flag(tmp_path, preflight_launch):
+    require_config(tmp_path, "progress", "expect_hours")
+    assert ding.main(["launch", "job", "--progress", str(tmp_path / "p.json"), "--expect-hours", "2", "--", "task"]) == 0
+    assert len(preflight_launch) == 1
+
+
+def test_launch_require_lists_only_what_it_names(tmp_path, preflight_launch):
+    require_config(tmp_path, "expect_hours")
+    assert ding.main(["launch", "job", "--", "task"]) == 1
+    assert ding.main(["launch", "job", "--expect-hours", "2", "--", "task"]) == 0
+    require_config(tmp_path, "progress")
+    assert ding.main(["launch", "other", "--", "task"]) == 1
+    assert ding.main(["launch", "other", "--progress", str(tmp_path / "p.json"), "--", "task"]) == 0
+
+
+def test_no_progress_exempts_progress_and_records_reason(tmp_path, preflight_launch):
+    require_config(tmp_path, "progress", "expect_hours")
+    record = tmp_path / "exit.jsonl"
+    assert ding.main(["launch", "job", "--record", str(record), "--no-progress", "one-shot copy",
+                      "--expect-hours", "1", "--", "task"]) == 0
+    assert len(preflight_launch) == 1
+    events = [json.loads(line) for line in record.read_text().splitlines()]
+    assert [event["event"] for event in events] == ["no_progress"]
+    assert events[0]["reason"] == "one-shot copy" and events[0]["name"] == "job" and events[0]["launch_id"]
+    assert "--progress" not in preflight_launch[0][-1] and "--no-progress" not in preflight_launch[0][-1]
+
+
+def test_no_progress_does_not_exempt_expect_hours(tmp_path, preflight_launch):
+    require_config(tmp_path, "progress", "expect_hours")
+    assert ding.main(["launch", "job", "--no-progress", "download", "--", "task"]) == 1
+    assert not preflight_launch
+    assert not ding.run_registry().exists()
+
+
+def test_no_progress_is_recorded_without_a_require_and_beside_a_preflight(tmp_path, preflight_launch):
+    record = tmp_path / "exit.jsonl"
+    assert ding.main(["launch", "job", "--record", str(record), "--no-progress", "download", "--", "task"]) == 0
+    assert [json.loads(line)["event"] for line in record.read_text().splitlines()] == ["no_progress"]
+    preflight_config(tmp_path, "pass")
+    record = tmp_path / "exit2.jsonl"
+    assert ding.main(["launch", "job2", "--record", str(record), "--no-progress", "download", "--", "task"]) == 0
+    assert [json.loads(line)["event"] for line in record.read_text().splitlines()] == ["no_progress", "preflight"]
+
+
+@pytest.mark.parametrize("arguments", [["--no-progress"], ["--no-progress", ""], ["--no-progress", "  "],
+                                      ["--no-progress", "download", "--progress", "/abs/p.json"]])
+def test_no_progress_requires_a_reason_and_excludes_progress(tmp_path, preflight_launch, arguments):
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["launch", "job", *arguments, "--", "task"])
+    assert exc.value.code == 2
+    assert not preflight_launch
+    assert not ding.run_registry().exists()
+
+
+def test_run_does_not_take_no_progress():
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["run", THREAD_ID, "--message", "m", "--record", "/tmp/x.jsonl", "--no-progress", "r", "--", "task"])
+    assert exc.value.code == 2
+
+
 def test_preflight_record_failure_prevents_tmux(tmp_path, monkeypatch, preflight_launch):
     preflight_config(tmp_path, "pass")
     def fail(*args):

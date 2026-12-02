@@ -14,7 +14,10 @@ Wakes on:
 - stalled lines, at most once a day each: open draft PRs, and in-progress tickets whose status names no wait,
   not updated for --stalled-hours;
 - stale tickets: no newer status label, last comment an executor "in progress" older than --stale-hours,
-  no running `ding run` for the ticket, and no live tmux job whose session name holds issue<N>.
+  no running `ding run` for the ticket, and no live tmux job whose session name holds issue<N>;
+- the stdout of a [watch] commands entry for the watched role, run from the checkout on its own interval: nonempty
+  output ends the watch with that text, once until the output changes or goes empty; a command that fails or
+  times out is reported once on stderr and retried on its interval.
 On tickets labelled awaiting-user, executor comments wake only for blocked, done, and waiting on design,
 or when their "waiting on" names the orchestrator, designer, or verifier.
 In orchestrator mode, a verifier comment wakes only when it carries the `changes` verdict line of
@@ -39,6 +42,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -52,6 +56,7 @@ SHELLS = {"bash", "sh", "zsh", "dash", "fish"}
 PR_NAMED = re.compile(r"(?<![A-Za-z])PR\s*#?\s*(\d+)|https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)"
                       r"|(?<![A-Za-z])PR\s+([\w.-]+/[\w.-]+)#(\d+)")
 VIEWER: list[str] = []  # the gh login, read once: in a split kitchen, the user's and the agents' code repo account
+COMMAND_TIMEOUT = 120  # seconds a [watch] commands entry may run before it counts as failed
 STALLED_EVERY_HOURS = 24  # the orchestrator's watch reports each stalled item at most once a day
 WAITER_LOOKBACK_DAYS = 7  # older inbox records are not rechecked; a silent executor was reported long before
 TICKET_NAMED = re.compile(r"(?<![A-Za-z0-9_/#])#([1-9]\d*)(?!\d)")
@@ -1235,6 +1240,44 @@ def stalled_wakes(config: Config, repo: str, checkout: Path, hours: float, repor
     return found, current
 
 
+def command_output(run: str, checkout: Path) -> str:
+    """The stripped stdout of a [watch] commands entry run from the checkout; RuntimeError says why it failed."""
+    try:
+        done = subprocess.run(shlex.split(run), cwd=checkout, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"timed out after {COMMAND_TIMEOUT}s") from None
+    except OSError as error:
+        raise RuntimeError(str(error)) from None
+    if done.returncode:
+        lines = done.stderr.strip().splitlines()
+        raise RuntimeError(f"exit {done.returncode}" + (f": {lines[-1]}" if lines else ""))
+    return done.stdout.strip()
+
+
+def command_wakes(commands: list, checkout: Path, last: dict[str, str], due: dict[str, float],
+                  failed: set[str]) -> tuple[list[tuple[str, str, str]], dict[str, str]]:
+    """Outputs of the commands now due that differ from the last run, and the last output of every command."""
+    found, pending = [], {command.run: last[command.run] for command in commands if command.run in last}
+    for command in commands:
+        if time.monotonic() < due.get(command.run, 0):
+            continue
+        due[command.run] = time.monotonic() + command.every_minutes * 60
+        try:
+            output = command_output(command.run, checkout)
+        except RuntimeError as error:
+            if command.run not in failed:
+                failed.add(command.run)
+                print(f"{now()} watch command {command.run!r} failed: {error}; "
+                      f"retrying every {command.every_minutes:g} minutes", file=sys.stderr)
+            continue
+        failed.discard(command.run)
+        if output and output != pending.get(command.run):
+            found.append((now(), output, command.run))
+        pending[command.run] = output
+    return found, pending
+
+
 def default_state(repo: str, role: str | None = None) -> Path:
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     suffix = ".for-" + quote(role, safe="") if role is not None else ""
@@ -1319,6 +1362,10 @@ def watch_until_wake(args, config: Config) -> int:
     close_reported, close_checked = set(state.get("close_reported", [])), set()
     pr_reported, pr_observed = set(state.get("pr_reported", [])), state.get("pr_observed", {})
     stalled_reported = state.get("stalled_reported", {})
+    watched = role if role is not None else config.roles.orchestrator
+    commands = [command for command in config.watch.commands
+                if role_variants(command.role or config.roles.orchestrator, config) & role_variants(watched, config)]
+    command_observed, command_due, command_failed = state.get("command_output", {}), {}, set()
     job_stall_reported, job_overrun_reported = set(state.get("job_stall_reported", [])), set(state.get("job_overrun_reported", []))
     skip = set(args.skip_issue) | ({config.log.issue} if config.log.issue else set())
     # Label changes made while the orchestrator was handling the last batch are its own; skip them.
@@ -1332,6 +1379,7 @@ def watch_until_wake(args, config: Config) -> int:
     threshold = (config.watch.idle_minutes or config.watch.design_answer_minutes or config.watch.unrouted_wait_minutes
                  or config.watch.executor_listener_minutes)
     idle_every = min(threshold * 20, 900) if role is None and threshold else float("inf")
+    command_pending = command_observed
     while True:
         if message := moved():
             print(f"{message}; this watch exits without advancing its state")
@@ -1376,6 +1424,9 @@ def watch_until_wake(args, config: Config) -> int:
                     polled = now()
                     RECENT.get().clear()
                     found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
+            command_found, command_pending = command_wakes(commands, checkout, command_observed, command_due,
+                                                           command_failed)
+            quiet += command_found
             errors = 0
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             errors += 1
@@ -1397,9 +1448,10 @@ def watch_until_wake(args, config: Config) -> int:
             stalled_now.update({key: polled for _, _, key in stalled_found})  # any found item makes this poll wake
         else:
             stalled_now = stalled_reported
-        changed = pending != observed or pr_pending != pr_observed or stalled_now != stalled_reported
+        changed = (pending != observed or pr_pending != pr_observed or stalled_now != stalled_reported
+                   or command_pending != command_observed)
         stalled_reported = stalled_now
-        observed, pr_observed = pending, pr_pending
+        observed, pr_observed, command_observed = pending, pr_pending, command_pending
         if wakes:
             for _, line in sorted([(time_, line) for time_, line, _ in found] + [(time_, line) for time_, line, _ in quiet]):
                 print(line)
@@ -1425,10 +1477,12 @@ def watch_until_wake(args, config: Config) -> int:
             state["idle_observed"] = observed
             state["pr_observed"] = pr_observed
             state["stalled_reported"] = stalled_reported
+            state["command_output"] = command_observed
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(state, ensure_ascii=False))
             tmp.replace(path)
         if wakes:
             return 0
         time.sleep(min(args.interval, max(0, next_stale - time.monotonic()),
-                       max(0, next_idle - time.monotonic())))
+                       max(0, next_idle - time.monotonic()),
+                       *(max(0, command_due[command.run] - time.monotonic()) for command in commands)))
