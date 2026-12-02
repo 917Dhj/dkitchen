@@ -432,16 +432,16 @@ def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
     return found
 
 
-def create_sub_issue(repo: str, parent: int, title: str, first_line: str) -> int:
-    """Open a ticket whose body starts with first_line and attach it to parent as a sub-issue."""
-    child = gh_json(["api", f"repos/{repo}/issues", "-X", "POST", "-f", f"title={title}", "-f", f"body={first_line}\n"])
+def create_sub_issue(repo: str, parent: int, title: str, body: str, rerun: bool = True) -> int:
+    """Open a ticket with this body and attach it to parent as a sub-issue; `rerun` adds the `ding new --issue` hint."""
+    child = gh_json(["api", f"repos/{repo}/issues", "-X", "POST", "-f", f"title={title}", "-f", f"body={body}\n"])
     if not isinstance(child, dict) or not isinstance(child.get("number"), int) or not isinstance(child.get("id"), int):
         raise ValueError("Malformed gh issue.")
     try:
         gh_json(["api", f"repos/{repo}/issues/{parent}/sub_issues", "-X", "POST", "-F", f"sub_issue_id={child['id']}"])
     except ValueError as exc:
-        raise ValueError(f"opened #{child['number']} but could not attach it to #{parent} ({exc}); attach it by hand, "
-                         f"then rerun with --issue {child['number']}") from exc
+        raise ValueError(f"opened #{child['number']} but could not attach it to #{parent} ({exc}); attach it by hand"
+                         + (f", then rerun with --issue {child['number']}" if rerun else "")) from exc
     print(f"ding: opened #{child['number']} under #{parent}", file=sys.stderr)
     return child["number"]
 
@@ -2318,6 +2318,19 @@ def main(argv=None) -> int:
     sub.add_argument("--tolerance", type=int, default=0, help="check-refs: lines around a reference that may hold its name")
     sub.add_argument("--repo", help="Repository (default: repo in .dkitchen.toml, then the one gh sees)")
     sub.add_argument("--offline", action="store_true", help="check-refs: do not ask GitHub")
+    sub = commands.add_parser("ticket", help="Open a ticket from a draft after `ding check-refs` finds nothing wrong "
+                                              "in it")
+    sub.add_argument("draft", help="Draft file (UTF-8): the ticket's body")
+    sub.add_argument("--title", required=True, help="The ticket's title")
+    sub.add_argument("--parent", type=int, help="Open it as a sub-ticket of this ticket: the body then starts with "
+                                                "the [sessions] parent line, and it is attached as a sub-issue")
+    where = sub.add_mutually_exclusive_group()
+    where.add_argument("--ref", default="origin/main", help="check-refs: Git revision the references point into "
+                                                            "(default: origin/main)")
+    where.add_argument("--root", type=Path, help="check-refs: directory to read files from instead")
+    sub.add_argument("--tolerance", type=int, default=0, help="check-refs: lines around a reference that may hold its name")
+    sub.add_argument("--repo", help="Repository (default: repo in .dkitchen.toml, then the one gh sees)")
+    sub.add_argument("--offline", action="store_true", help="check-refs: do not ask GitHub")
     sub = commands.add_parser("check", help="Run the repo checks: layout of added files, Ruff, import contracts, "
                                             "guard changes, and the repo's own checks",
                               description="Layout rules apply to the files added since --base; Ruff, import-linter "
@@ -2363,6 +2376,8 @@ def main(argv=None) -> int:
             parser.error("--edit-body and --base go together")
         if args.force and not args.reply_to:
             parser.error("--force goes with --reply-to")
+    if args.action == "ticket" and not args.title.strip():
+        parser.error("--title must contain non-whitespace text")
     if args.action in {"watch", "waits"} and args.role is not None and not args.role:
         parser.error("--for must contain non-whitespace text")
     if args.action == "waits" and args.minutes is not None and (not math.isfinite(args.minutes) or args.minutes < 0):
@@ -2410,6 +2425,9 @@ def main(argv=None) -> int:
         if args.action == "rule":
             from dkitchen import config, rule
             return rule.rule(args, config.load())
+        if args.action == "ticket":
+            from dkitchen import config, ticket
+            return ticket.ticket(args, config.load())
         if args.action in {"check", "map"}:
             from dkitchen import check, config
             return (check.check if args.action == "check" else check.module_map)(args, config.load())
