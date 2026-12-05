@@ -69,10 +69,10 @@ A comment that reports results against the ticket's gates (a finished stage, a c
 ```text
 | Gate | Result | Evidence |
 | --- | --- | --- |
-| <the gate as the ticket words it> | pass / fail / cannot check: <the number> | <link to the report line, file, or comment> |
+| <the gate as the ticket words it> | pass / fail / cannot check: <the number> | <a line of this comment's details, an output-folder file, or a comment link> |
 ```
 
-The designer rules on this table alone, so a gate that fails or cannot be checked says why in its Result cell. The full account, such as the method, per-item numbers, and logs, goes into a report file in your PR or the run's output folder, linked from Evidence.
+The designer rules on this table alone, so a gate that fails or cannot be checked says why in its Result cell. The full account, such as the method, per-item numbers, and logs, goes in the same comment inside `<details>`: it leaves nothing in any checkout and stays readable after the run's files are pruned. A per-item table too long for a comment (GitHub holds 65,536 characters) goes in the run's output folder, linked from Evidence, and is pruned with the run. A PR carries code, not reports: a script worth keeping goes in the library or the tests, and a one-off script goes in `<details>`.
 
 Originals, such as the run's records, summaries, and progress files, stay in the output folder. The comment gives their paths and sha256 inside `<details>`, not their contents; a reader who needs them reads the files.
 

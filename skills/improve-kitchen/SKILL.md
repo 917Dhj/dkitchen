@@ -16,12 +16,14 @@ The scope is how people and agents work: tickets, reviews, merges, launches, cod
 
 Place each lesson on the highest rung that can hold it.
 
-1. **Remove the cause.** Delete the mechanism that makes the failure possible.
+1. **Remove the cause.** Delete the mechanism that makes the failure possible. A check, tool, guard, rule, or process step that an earlier pass or ticket added is a mechanism like any other.
 2. **Check.** A lint, test, CI check, or merge gate fails on the mistake.
 3. **Tool.** A command does the step correctly, so nobody does it by hand, or hands over information the agent could not reach.
-4. **Text.** A rule, skill edit, or navigation pointer, only for what needs judgement or wayfinding. It states the behaviour to follow and cites the failure that taught it. A judgement rule goes where reviewers read it: a reviewer holds one diff, an implementer holds the whole search. Always-loaded files take pointers only.
+4. **Text.** A rule, skill edit, or navigation pointer, only for what needs judgement or wayfinding. It states the behaviour to follow, with its reason in one clause. The failure that taught it is linked from the history entry and the PR, not written into the rule: ticket numbers, dates, and quoted rulings turn a rule file into case history that only grows. A judgement rule goes where reviewers read it: a reviewer holds one diff, an implementer holds the whole search. Always-loaded files take pointers only.
 
 A rule that already exists and was skipped goes up a rung. Restating it louder is the rung it already failed on.
+
+Every rung adds something to maintain, and a check or tool can cost more than the failure it prevents: it stops good work, grows workarounds, or blocks a cleanup. So a check or tool names what it protects and when it can go, and later passes hold it to that (steps 4 to 6).
 
 ## Steps
 
@@ -71,7 +73,8 @@ A count is a lead. Keep a friction lesson once its cause is confirmed at the spo
 For each change from step 1, search this window's incidents for the failure it targeted, and give one verdict:
 - **gone**: the situation came up and the failure did not;
 - **recurred**: the failure happened again, with links. The change becomes a lesson and moves up the ladder;
-- **not exercised**: the situation did not come up. It carries forward to the next pass.
+- **not exercised**: the situation did not come up. It carries forward to the next pass;
+- **costs more than it saves**: the change held, but its stops on good work, the workarounds around it, or the work it blocked outweigh the failures it prevents, with links. It goes to step 6.
 
 **Done when** each change has a verdict with evidence.
 
@@ -79,9 +82,11 @@ For each change from step 1, search this window's incidents for the failure it t
 
 Pick the highest rung that holds, and name the exact file, check, or ticket it lands in, from the rung targets in `improve-kitchen.md`. Before proposing, read the current target, including open PRs and open tickets that may already cover it, so the proposal fits what is there. A check that already exists but runs too late, only warns, or is broken is the finding: propose wiring it.
 
+A proposal on rung 2 or 3 names what it protects and when it can go, such as when the line of work it serves closes or when its cause is removed upstream.
+
 A check or tool any kitchen could use belongs in `ding`. Propose it as a draft issue for the dkitchen repository, which the user files or drops; this pass writes nothing to another repository.
 
-**Done when** each lesson has one rung, one target, and, for rung 4, a line saying why rungs 1–3 cannot hold it.
+**Done when** each lesson has one rung and one target; on rungs 2–3, its exit; on rung 4, a line saying why rungs 1–3 cannot hold it.
 
 ### 6. Subtract
 
@@ -89,11 +94,16 @@ Go through the rule files and checks named in `improve-kitchen.md`, and list:
 - text that a check now enforces, or that a proposal from step 5 would replace;
 - text naming a file, command, or process that no longer exists;
 - text that never bore on any incident and states what agents do anyway;
-- a check that fails on good code, or whose failure can no longer happen.
+- a check that fails on good code, or whose failure can no longer happen;
+- a check, tool, or guard step 4 found costs more than it saves, or whose exit from step 5 of an earlier pass has come;
+- a tool or command whose job has ended, such as a one-off migration or one that serves a closed line of work;
+- text that grew in the window from any source, not only from passes, and restates how a module or command works. Find it with `git log --since=<window start> --stat` on the rule files; its place is the module's own docs.
 
-Pair each lesson's addition with what it retires whenever one exists.
+Pair each lesson's addition with what it retires. Always-loaded files and the code rules file (`docs/agents/code.md`, or the file the repo uses instead) do not grow across a pass: a proposal that adds to one names what it retires there.
 
-**Done when** the list is written, with file and line for each item. An empty list states which files were read.
+Count the words of each rule file at the window's start and now, for the report's Size section.
+
+**Done when** the list is written, with file and line for each item, and each rule file has its two word counts. An empty list states which files were read.
 
 ### 7. Tune this skill
 
@@ -111,16 +121,20 @@ Approval covers exactly the numbered items the user names.
 Window: <start date> to <today>; N incidents, M one-offs; unread sources: <none, or the list>
 
 Earlier changes
-- <change>: <gone / recurred / not exercised>, <links>
+- <change>: <gone / recurred / not exercised / costs more than it saves>, <links>
 
 Proposals
 1. <the lesson in one sentence>
    Evidence: <links…>
    Lands in: <rung>, <file, check, or ticket>
+   Exit: <on rungs 2–3, when it can go>
    Retires: <the text it replaces, or "none">
 
 Subtract only
 N. <file:line>: <why it can go>
+
+Size
+- <rule file>: <words at window start> → <words now>; with these proposals <+N / −N>
 
 This skill
 N. <what to change>, <evidence>
@@ -160,14 +174,14 @@ Run from the repo root. `SINCE` is the window's start, as `YYYY-MM-DDT00:00:00Z`
 `docs/agents/improve-kitchen.md` holds these sections:
 
 - **Extra evidence sources**: anything else that records what went wrong in this repo, with the command that reads it, such as run summaries or a cost ledger.
-- **Rule files and checks for step 6**: `AGENTS.md`, `CLAUDE.md`, the files in `docs/agents/`, and the checks in `[check]` of `.dkitchen.toml`, plus any guards in the repo's own code that stop runs.
+- **Rule files and checks for step 6**: `AGENTS.md`, `CLAUDE.md`, the files in `docs/agents/`, and the checks in `[check]` of `.dkitchen.toml`, plus any guards in the repo's own code that stop runs, and the repo's own tools (the subcommands of its tools command).
 - **Where each rung lands**:
 
   | Rung | Target |
   | --- | --- |
   | Check | a script in the tools area, listed in `[check] commands`; a merge gate in `[merge]` |
   | Tool | a command in the tools area; `ding`, through a dkitchen issue, when any kitchen could use it |
-  | Text | judgement on code: `docs/agents/reviewing.md`; a recurring situation: a row of known situations in `docs/agents/roles.md`; otherwise the `docs/agents/` file that owns the topic; `AGENTS.md` and `CLAUDE.md` take pointers only |
+  | Text | judgement on code: `docs/agents/reviewing.md`; a recurring situation: a row of known situations in `docs/agents/roles.md`; how a mechanism behaves: beside the module, in its docstring or docs, not in a rule file; otherwise the `docs/agents/` file that owns the topic; `AGENTS.md` and `CLAUDE.md` take pointers only |
 
 - **Conventions**: the language to report in, who approves merging rule files, and anything else the user set for these passes.
 
