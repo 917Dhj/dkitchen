@@ -44,6 +44,7 @@ Check the draft, and fix what fails:
 - Leave alone is written;
 - the tier and budget are written when the ticket runs models;
 - the role that answers questions is named;
+- a ticket that adds a check, guard, tool, or lookup or redirect table says what it protects and when it can go;
 - nothing the work needs lives only in this conversation;
 - `ding check-refs <draft.md>` reports no wrong reference.
 
