@@ -322,6 +322,8 @@ class Check:
     imports: bool = True
     commands: tuple[tuple[str, ...], ...] = ()
     rules: str = ""
+    rule_bytes_total: int = 0
+    rule_bytes_file: int = 0
 
     def areas(self) -> dict[str, str]:
         """Each area path and its kind."""
@@ -357,6 +359,10 @@ def check_section(values: object, file: str = FILE, table: str = "[check]") -> C
             if not isinstance(value, str):
                 raise ValueError(f"{file}: {table} rules must be a string: the path or URL of the rules")
             settings[key] = value.strip()
+        elif key in {"rule_bytes_total", "rule_bytes_file"}:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{file}: {table} {key} must be a non-negative whole number of bytes (0 = off)")
+            settings[key] = value
         elif key in {"ruff", "imports"}:
             if not isinstance(value, bool):
                 raise ValueError(f"{file}: {table} {key} must be true or false")

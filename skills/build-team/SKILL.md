@@ -82,6 +82,7 @@ Apply exactly the approved draft.
 
 - **Rules**: render with `--templates team` and the chosen modules, plus `split` and `shared` as [Installing](../../kitchen/README.md#installing) says, then fill and translate. Write each design line into the Design lines section of `roles.md` and a row per line into the table in `watch.md`; with one designer, remove that section.
 - **Pointer blocks**, **settings**, and **scripts**: write them as approved.
+- **Rule size**: in a kitchen that already has `[check]` rule caps (`rule_bytes_total`, `rule_bytes_file`), the rule text this change adds is paired with text it retires, so `ding check` still passes. Cut the generic text the new role or module makes redundant; do not raise a cap.
 - **GitHub**: create the labels with `gh label create` in the kitchen repo.
 
 Done when every approved file exists with its approved content and every approved GitHub change is made.

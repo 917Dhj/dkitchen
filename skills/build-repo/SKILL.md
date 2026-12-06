@@ -57,7 +57,7 @@ Done when every section has an answer.
 Show the user:
 
 - the full text of `docs/agents/code.md` (a diff when updating), and the new pointer blocks;
-- `[check]` and `[merge] required_checks` for `.dkitchen.toml`;
+- `[check]`, with the two rule-size caps (step 5), and `[merge] required_checks` for `.dkitchen.toml`;
 - the `pyproject.toml` tables, adapted from the reference, and `ruff` and `import-linter` added to the dev dependencies;
 - the CI workflow, adapted from the reference, as `.github/workflows/dkitchen.yml`;
 - the fixes made in this run, and the GitHub change by name: each cleanup ticket.
@@ -68,7 +68,9 @@ Done when the user approves the draft, including each cleanup ticket.
 
 Render with `--templates repo`, as [Installing](../../kitchen/README.md#installing) says, then fill and translate. Rewrite both pointer blocks from what `render.py` prints. Write the settings, the `pyproject.toml` tables, and the workflow; make the approved fixes; open the cleanup tickets.
 
-When the repo already had `[check]`, the change is a guard change: the commit carries `Guard-change: #<ticket> <reason>`.
+**Rule caps.** Set `rule_bytes_total` and `rule_bytes_file` in `[check]` so the kitchen's rule text cannot regrow unnoticed. Measure the bytes (`wc -c`, not characters) of the files [Rule size](../../docs/ding.md#repo-checks) lists, read in the kitchen's checkout. Set the total to 80000, or the measured total when it is larger, and the per-file cap to 10000, or the largest file when that is larger, so a new kitchen starts passing. Tell the user the caps are in UTF-8 bytes, so text in a non-Latin script counts several bytes a character, and that raising a cap later is a guard change.
+
+When the repo already had `[check]`, the change is a guard change: the commit carries `Guard-change: #<ticket> <reason>`, plus `; exit: <condition>` when the change adds a check.
 
 Done when every approved file exists with its approved content and every cleanup ticket is open.
 
@@ -84,4 +86,4 @@ Done when every check passes, or the user has been told exactly which one fails 
 
 ## 7. Hand over
 
-Tell the user, briefly: every PR now runs `checks` and `tests`, and a merge needs both; executors run `ding check` before handing over; `ding map` finds the module to change; a change to a check carries a `Guard-change:` trailer; and a lesson that keeps coming back can become a check of its own, a script listed in `[check] commands`.
+Tell the user, briefly: every PR now runs `checks` and `tests`, and a merge needs both; executors run `ding check` before handing over; `ding map` finds the module to change; a change to a check carries a `Guard-change:` trailer, and one that adds a check says in it when the check can go (`; exit: <condition>`); the rule files stay under their byte caps, so a rule added retires text of equal size; and a lesson that keeps coming back can become a check of its own, a script listed in `[check] commands`.

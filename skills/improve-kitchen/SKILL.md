@@ -31,14 +31,21 @@ Every rung adds something to maintain, and a check or tool can cost more than th
 
 Read `docs/agents/improve-kitchen.md` and `docs/agents/improve-kitchen-history.md`. When either is missing, this is the first pass: draft the missing file in the scratchpad from the templates below, and propose it in step 8 with the rest. Nothing is written to the repo before then.
 
-- `improve-kitchen.md`: a heading per section of [This repo's file](#this-repos-file), filled from the repo: evidence sources the kitchen has beyond the [general ones](#evidence-sources), or "none"; the rule files and checks for step 6; the target of each rung; the repo's conventions, such as the language to report in.
+- `improve-kitchen.md`: a heading per section of [This repo's file](#this-repos-file), filled from the repo: evidence sources the kitchen has beyond the [general ones](#evidence-sources), or "none"; the keep-cost meters and their thresholds; the rule files and checks for step 6; the target of each rung; the repo's conventions, such as the language to report in.
 - `improve-kitchen-history.md`: one line, "Pass history: newest last. Each pass records its window, adopted changes with their PR or ticket links and the failure each targets, and rejected items with the reason."
 
 **Done when** both files are read, or drafted in the scratchpad.
 
 ### 1. Set the window
 
-Read the last entry of the history. The window starts at its date; with no entry, use the last 14 days. List that entry's adopted changes for step 4.
+Read the last entry of the history. The window starts at its date; with no entry, use the last 14 days.
+
+List the changes step 4 re-checks: that entry's adopted changes, and every mechanism anyone added in the window, whether or not a pass proposed it. A mechanism is a check, guard, tool, config table or key, or ticket gate. Find them with:
+- `git log --since=$SINCE --grep 'Guard-change:'` in the code repo;
+- `git log --since=$SINCE --stat` on the check scripts, the tools area, `.dkitchen.toml`, and `[tool.dkitchen.check]` in `pyproject.toml`;
+- the exit conditions of tickets opened in the window that every later PR, run, or stage has to meet, such as "each PR also runs X".
+
+Write down each one's link and the exit it named, or "no exit".
 
 A problem the user names gets searched back to its origin, past the window's start.
 
@@ -70,7 +77,7 @@ A count is a lead. Keep a friction lesson once its cause is confirmed at the spo
 
 ### 4. Check earlier changes
 
-For each change from step 1, search this window's incidents for the failure it targeted, and give one verdict:
+For each change from step 1, search this window's incidents for the failure it targeted, and give one verdict. A mechanism that named no exit is judged the same way, and the verdict says so:
 - **gone**: the situation came up and the failure did not;
 - **recurred**: the failure happened again, with links. The change becomes a lesson and moves up the ladder;
 - **not exercised**: the situation did not come up. It carries forward to the next pass;
@@ -101,9 +108,9 @@ Go through the rule files and checks named in `improve-kitchen.md`, and list:
 
 Pair each lesson's addition with what it retires. Always-loaded files and the code rules file (`docs/agents/code.md`, or the file the repo uses instead) do not grow across a pass: a proposal that adds to one names what it retires there.
 
-Count the words of each rule file at the window's start and now, for the report's Size section.
+Measure the size of each rule file at the window's start and now, for the report's Size section, in UTF-8 bytes: `wc -c < <file>` now, and `git show <rev>:<file> | wc -c` at the window's start, where `<rev>` is `git rev-list -1 --before=$SINCE HEAD`. When the repo's `ding check` reports rule sizes, use its numbers instead. Quote a size or a cap only from that output, with its unit. `wc -m` counts bytes in the C locale and characters elsewhere, so it is not used.
 
-**Done when** the list is written, with file and line for each item, and each rule file has its two word counts. An empty list states which files were read.
+**Done when** the list is written, with file and line for each item, and each rule file has its two sizes. An empty list states which files were read.
 
 ### 7. Tune this skill
 
@@ -134,7 +141,8 @@ Subtract only
 N. <file:line>: <why it can go>
 
 Size
-- <rule file>: <words at window start> → <words now>; with these proposals <+N / −N>
+- <rule file>: <bytes at window start> → <bytes now>; with these proposals <+N / −N>
+- <keep-cost meter>: <at window start> → <now>, <unit>
 
 This skill
 N. <what to change>, <evidence>
@@ -147,7 +155,7 @@ N. docs/agents/improve-kitchen.md and docs/agents/improve-kitchen-history.md, as
 
 - Text in rule and skill files, and the two files of step 0: one PR.
 - Code, checks, and tools: one ticket each, written with `write-ticket`, with the incidents as its background. Implementation follows the kitchen's normal route.
-- Append this pass to the history in the same PR, including rejected items and the reason, so the next pass does not propose them again.
+- Append this pass to the history in the same PR, including rejected items and the reason, so the next pass does not propose them again, and the keep-cost readings from source 10, so the next pass has its window-start values.
 
 **Done when** each approved item has a PR or ticket link in the history.
 
@@ -168,12 +176,14 @@ Run from the repo root. `SINCE` is the window's start, as `YYYY-MM-DDT00:00:00Z`
    - Count per session: reads of the same file, non-zero exits other than searches, diffs, and test runs, truncated outputs, missing paths, and output size by command.
    - Pattern matches on output also hit text that was merely printed, so split a count by module or path before trusting it.
 9. **Blocked waits by category**: from source 1, take the executor status blocks marked `blocked` in the window. For each *Waiting on* category (review, merge, the user, design, a job or run), report the count, the median, and the longest time from the `blocked` comment to the executor's next status change, or to now for a wait still open. Long review-or-merge waits point at work stalled on PRs. A high count of short waits does not: some are gates the rules set on purpose, such as heavy runs waiting for the verifier to sample first.
+10. **Keep cost**: what the kitchen's machinery costs to keep, read now and compared with the readings the last history entry recorded. The general meters are rule bytes (step 6), `git worktree list | wc -l` in the code repo, and the median review-to-merge time (source 6). `improve-kitchen.md` adds the repo's own, such as run snapshots or disk by retention tier, each with its command, unit, and threshold. A meter past its threshold is a lesson, and its proposals are deletions: worktrees and snapshots of closed tickets, mechanisms with no exit, rule text with no incident behind it. On the first pass, record the readings as the baseline.
 
 ## This repo's file
 
 `docs/agents/improve-kitchen.md` holds these sections:
 
 - **Extra evidence sources**: anything else that records what went wrong in this repo, with the command that reads it, such as run summaries or a cost ledger.
+- **Keep-cost meters**: the repo's meters for source 10 beyond the general ones, and a threshold for each meter, general ones included, each with its command and unit.
 - **Rule files and checks for step 6**: `AGENTS.md`, `CLAUDE.md`, the files in `docs/agents/`, and the checks in `[check]` of `.dkitchen.toml`, plus any guards in the repo's own code that stop runs, and the repo's own tools (the subcommands of its tools command).
 - **Where each rung lands**:
 
