@@ -45,10 +45,10 @@ Every host the repo uses has the same roots, so where a file goes is never an ag
 
 <!-- fill: the absolute path of each root on each host, and the free space each host keeps in reserve. -->
 
-- **Starting a run** sets `TMPDIR`, the model hub's cache, and the run's scratch folder to `scratch/<ticket>/`, and reads weights only from `models/`. A training run deletes its resume checkpoints when it finishes successfully; only the final weights stay, in `runs/`.
+- **Starting a run** sets `TMPDIR`, the model hub's cache, and the run's scratch folder to `scratch/<ticket>/`, registers that folder with `ding own scratch/<ticket> --ticket N`, and reads weights only from `models/`. A training run deletes its resume checkpoints when it finishes successfully; only the final weights stay, in `runs/`.
 - **Another host**: a run on a host without its own worktrees goes through one wrapper script. The wrapper unpacks the commit into `code/`, points outputs at `runs/` and caches at `scratch/<ticket>/`, maps model and data paths to that host's roots, and refuses to start when the host's free space is below the run request's Disk line plus the reserve. Agents never create checkouts or clones on another host. <!-- fill: the wrapper and how to call it, or remove this item when the repo uses one host. -->
 - **Disk gate**: the `[launch] preflight` in `.dkitchen.toml` refuses a local launch when the host's free space is below the reserve.
-- **Closing a ticket**: before the ticket closes, its executor posts one storage line per host, listing each worktree, scratch folder, and run folder the ticket left with its size, and what happens to it: kept in `runs/`, promoted to `models/` or `datasets/`, or deleted. Scratch and the worktree are always deleted; deleting a run folder is the designer's call. The orchestrator closes the ticket only once that line is carried out.
+- **Closing a ticket**: `ding close` removes the worktree `ding claim` registered and every folder registered with `ding own`, and keeps and reports a worktree with uncommitted files. Before that, the executor posts one storage line per host with what `ding` cannot know: each run folder the ticket left, with its size, and whether it is kept in `runs/`, promoted to `models/` or `datasets/`, or deleted. Deleting a run folder is the designer's call. The orchestrator runs `ding close` only once that line is carried out.
 
 ## Shared services
 

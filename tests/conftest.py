@@ -15,3 +15,10 @@ def private_ding_state(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(root / "config"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude"))
+
+
+@pytest.fixture(autouse=True)
+def tickets_without_dependencies(monkeypatch):
+    """No test reads a real ticket from GitHub; a test of the dependency line sets its own ticket body."""
+    from dkitchen import ding
+    monkeypatch.setattr(ding, "ticket_body", lambda repo, number: "")

@@ -5132,3 +5132,253 @@ def test_a_command_wakes_only_the_watch_of_its_role(command_watch, capsys):
     assert command_watch(orchestrator, named, designer, extra=["--for", "Designer"]) == 0
     out = capsys.readouterr().out
     assert "designer-text" in out and "orchestrator" not in out
+
+
+DEPENDENT = "Design: designer\nDepends on: #3, other/repo#4 and #3\nProblem: text with #9\n"
+
+
+@pytest.fixture
+def dependent(monkeypatch, tmp_path):
+    """Ticket example/project#42 depends on #3 and other/repo#4; `states` says which of them are open."""
+    (tmp_path / config.FILE).write_text('repo = "example/project"\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000001")
+    states = {"example/project#3": "closed", "other/repo#4": "open"}
+    bodies = {("example/project", 42): DEPENDENT}
+    monkeypatch.setattr(ding, "ticket_body", lambda repo, number: bodies.get((repo, number), ""))
+    monkeypatch.setattr(ding, "ticket_state", lambda reference: states[reference])
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *args: [])
+    posted = []
+    run = subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if argv[:3] == ["gh", "issue", "comment"]:
+            posted.append(kwargs["input"])
+            return subprocess.CompletedProcess(argv, 0, "https://example.test/comment\n", "")
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return SimpleNamespace(states=states, bodies=bodies, posted=posted)
+
+
+def test_claim_refuses_while_a_dependency_is_open(dependent, capsys):
+    assert ding.main(["claim", "example/project#42"]) == 1
+    err = capsys.readouterr().err
+    assert "other/repo#4" in err and "example/project#3" not in err and "--deps-open" in err
+    assert dependent.posted == []
+
+
+def test_claim_goes_ahead_once_the_dependencies_are_closed(dependent):
+    dependent.states["other/repo#4"] = "closed"
+    assert ding.main(["claim", "example/project#42"]) == 0
+    assert "Dependencies still open" not in dependent.posted[0]
+
+
+def test_claim_without_a_dependency_line_changes_nothing(dependent):
+    dependent.bodies[("example/project", 42)] = "Design: designer\nProblem: needs #4 done first\n"
+    assert ding.main(["claim", "example/project#42"]) == 0
+
+
+def test_claim_with_a_reason_writes_it_in_the_claim_comment(dependent):
+    assert ding.main(["claim", "example/project#42", "--deps-open", "the user ruled the order"]) == 0
+    assert "Dependencies still open at dispatch: other/repo#4. Reason: the user ruled the order" in dependent.posted[0]
+
+
+def test_the_dependency_label_comes_from_the_config(dependent, tmp_path):
+    (tmp_path / config.FILE).write_text('repo = "example/project"\n[watch]\ndepends_line = "依赖："\n', encoding="utf-8")
+    assert ding.main(["claim", "example/project#42"]) == 0
+    dependent.bodies[("example/project", 42)] = "依赖：#3、other/repo#4\n"
+    assert ding.main(["claim", "example/project#42"]) == 1
+
+
+def test_depends_line_must_be_one_nonempty_line(tmp_path):
+    with pytest.raises(ValueError, match=r"\[watch\] depends_line must be one nonempty line"):
+        settings(tmp_path, '[watch]\ndepends_line = ""\n')
+
+
+def test_new_issue_refuses_an_open_dependency_and_an_override_reaches_the_claim_command(dependent, capsys):
+    argv = ["new", "--issue", "42", "--executor", "claude", "--message", "Go"]
+    assert ding.main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "other/repo#4" in captured.err
+    assert ding.main([*argv, "--deps-open", "ruled by the user"]) == 0
+    assert "`ding claim example/project#42 --deps-open 'ruled by the user'`" in capsys.readouterr().out
+    dependent.states["other/repo#4"] = "closed"
+    assert ding.main([*argv, "--deps-open", "unused"]) == 0
+    assert "--deps-open" not in capsys.readouterr().out
+
+
+def test_new_parent_checks_the_parents_dependencies_before_opening_the_sub_ticket(dependent, monkeypatch, capsys):
+    opened = []
+    monkeypatch.setattr(ding, "create_sub_issue", lambda repo, parent, title, body, rerun=True: opened.append(body) or 90)
+    argv = ["new", "--parent", "42", "--title", "Run", "--executor", "claude", "--message", "Go"]
+    assert ding.main(argv) == 1
+    assert opened == [] and "other/repo#4" in capsys.readouterr().err
+    assert ding.main([*argv, "--deps-open", "ruled by the user"]) == 0
+    assert opened[0] == "Parent: #42\n\nDependencies still open at dispatch: other/repo#4. Reason: ruled by the user"
+    assert "--deps-open" not in capsys.readouterr().out
+
+
+def test_deps_open_needs_a_reason(dependent, capsys):
+    with pytest.raises(SystemExit):
+        ding.main(["claim", "example/project#42", "--deps-open", " "])
+    assert "--deps-open requires a nonempty reason" in capsys.readouterr().err
+
+
+def git_in(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def copies_kitchen(monkeypatch, tmp_path):
+    """A main checkout with a linked worktree per name; closing and commenting reach no GitHub."""
+    main = tmp_path / "main"
+    main.mkdir()
+    (main / config.FILE).write_text('repo = "example/project"\n', encoding="utf-8")
+    git_in(main, "init", "-q", "-b", "main")
+    git_in(main, "config", "user.email", "test@example.com")
+    git_in(main, "config", "user.name", "Test")
+    git_in(main, "add", "-A")
+    git_in(main, "commit", "-q", "-m", "Start")
+    monkeypatch.chdir(main)
+    monkeypatch.setenv("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000001")
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *args: [])
+    closed = []
+    run = subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if list(argv[:3]) == ["gh", "issue", "close"]:
+            closed.append(list(argv[3:]))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if list(argv[:3]) == ["gh", "issue", "comment"]:
+            return subprocess.CompletedProcess(argv, 0, "https://example.test/comment\n", "")
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    def worktree(name):
+        path = tmp_path / name
+        git_in(main, "worktree", "add", "-q", "-b", name, str(path))
+        return path.resolve()
+
+    return SimpleNamespace(main=main, worktree=worktree, closed=closed, tmp=tmp_path)
+
+
+def registered(*tickets):
+    from dkitchen import copies
+    return [(entry["ticket"], entry["path"], entry["kind"]) for entry in copies.entries()
+            if not tickets or entry["ticket"] in tickets]
+
+
+def test_claim_registers_the_executors_worktree_but_not_the_main_checkout(copies_kitchen, monkeypatch):
+    assert ding.main(["claim", "example/project#42"]) == 0
+    assert registered() == []
+    tree = copies_kitchen.worktree("wt-42")
+    monkeypatch.chdir(tree)
+    assert ding.main(["claim", "example/project#42"]) == 0
+    assert ding.main(["claim", "example/project#42"]) == 0
+    assert registered() == [("example/project#42", str(tree), "worktree")]
+
+
+def test_own_registers_a_directory_and_refuses_what_could_not_be_removed(copies_kitchen, capsys):
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    assert registered() == [("example/project#42", str(scratch.resolve()), "dir")]
+    link = copies_kitchen.tmp / "link"
+    link.symlink_to(scratch)
+    for path in (copies_kitchen.main, link, copies_kitchen.tmp / "missing"):
+        assert ding.main(["own", str(path), "--ticket", "42"]) == 1
+    assert len(registered()) == 1
+
+
+def test_close_removes_a_registered_clean_worktree_and_a_directory(copies_kitchen, capsys):
+    tree = copies_kitchen.worktree("wt-42")
+    scratch = copies_kitchen.tmp / "scratch"
+    (scratch / "deep").mkdir(parents=True)
+    (scratch / "deep" / "file").write_text("x")
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    assert ding.main(["close", "42", "--comment", "Done."]) == 0
+    assert copies_kitchen.closed == [["42", "--repo", "example/project", "--comment", "Done."]]
+    assert not tree.exists() and not scratch.exists() and copies_kitchen.main.exists()
+    assert registered() == []
+    out = capsys.readouterr().out
+    assert f"removed worktree {tree}" in out and f"removed dir {scratch.resolve()}" in out
+    assert str(tree) not in git_in(copies_kitchen.main, "worktree", "list")
+
+
+def test_close_keeps_a_dirty_worktree_and_reports_it(copies_kitchen, capsys):
+    tree = copies_kitchen.worktree("wt-42")
+    (tree / "notes.txt").write_text("unsaved")
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["close", "42"]) == 0
+    assert (tree / "notes.txt").exists()
+    assert f"kept worktree {tree}: has uncommitted or untracked files" in capsys.readouterr().out
+    assert registered() == [("example/project#42", str(tree), "worktree")]
+
+
+def test_close_refuses_while_a_session_owns_the_ticket(copies_kitchen, monkeypatch, capsys):
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *args: [{"id": "claude:local_1", "name": "Run"}])
+    assert ding.main(["close", "42"]) == 1
+    assert "still working" in capsys.readouterr().err
+    assert copies_kitchen.closed == [] and scratch.exists() and len(registered()) == 1
+
+
+def test_close_never_touches_a_path_that_is_not_registered_to_the_ticket(copies_kitchen, monkeypatch):
+    other, bystander = copies_kitchen.tmp / "other", copies_kitchen.tmp / "bystander"
+    other.mkdir()
+    bystander.mkdir()
+    assert ding.main(["own", str(other), "--ticket", "7"]) == 0
+    assert ding.main(["close", "42"]) == 0
+    assert other.exists() and bystander.exists()
+    assert registered() == [("example/project#7", str(other.resolve()), "dir")]
+
+
+def test_close_skips_a_missing_path_and_keeps_a_shared_one(copies_kitchen, capsys):
+    gone, shared = copies_kitchen.tmp / "gone", copies_kitchen.tmp / "shared"
+    gone.mkdir()
+    shared.mkdir()
+    for path, number in ((gone, "42"), (shared, "42"), (shared, "43")):
+        assert ding.main(["own", str(path), "--ticket", number]) == 0
+    gone.rmdir()
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    assert f"dropped dir {gone.resolve()}: no longer exists" in out
+    assert f"kept dir {shared.resolve()}: also registered to example/project#43" in out
+    assert shared.exists() and registered() == [("example/project#43", str(shared.resolve()), "dir")]
+
+
+def test_close_keeps_a_directory_that_holds_the_current_directory(copies_kitchen, monkeypatch, capsys):
+    scratch = copies_kitchen.main / "scratch"
+    (scratch / "inside").mkdir(parents=True)
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    monkeypatch.chdir(scratch / "inside")
+    assert ding.main(["close", "42"]) == 0
+    assert scratch.exists() and "holds the current directory" in capsys.readouterr().out
+
+
+def test_close_dry_run_changes_nothing(copies_kitchen, capsys):
+    tree = copies_kitchen.worktree("wt-42")
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would close example/project#42" in out and f"would remove worktree {tree}" in out
+    assert copies_kitchen.closed == [] and tree.exists() and scratch.exists() and len(registered()) == 2
+
+
+def test_a_failed_gh_close_removes_nothing(copies_kitchen, monkeypatch, capsys):
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda argv, *a, **k: subprocess.CompletedProcess(argv, 1, "", "boom")
+                        if list(argv[:3]) == ["gh", "issue", "close"] else run(argv, *a, **k))
+    assert ding.main(["close", "42"]) == 1
+    assert "boom" in capsys.readouterr().err and scratch.exists()

@@ -18,6 +18,7 @@ from pathlib import Path
 import socket
 import sys
 import time
+import unicodedata
 from uuid import UUID, uuid4
 
 from concurrent.futures import ThreadPoolExecutor
@@ -362,8 +363,49 @@ def github_repository() -> str:
     return repo
 
 
-def ownership_note(repo: str, number: int, *, replace: bool = False) -> str:
-    claim = f"ding claim {repo}#{number}" + (" --replace" if replace else "")
+def ticket_body(repo: str, number: int) -> str:
+    issue = gh_json(["api", f"repos/{repo}/issues/{number}"])
+    if not isinstance(issue, dict):
+        raise ValueError("Malformed gh issue.")  # noqa: TRY004 - callers handle malformed gh data as ValueError
+    return issue.get("body") or ""
+
+
+def ticket_state(reference: str) -> str:
+    """`open` or `closed` for a ticket named OWNER/REPO#N."""
+    issue = gh_json(["api", f"repos/{reference.replace('#', '/issues/')}"])
+    if not isinstance(issue, dict) or issue.get("state") not in {"open", "closed"}:
+        raise ValueError(f"Malformed gh issue {reference}.")
+    return issue["state"]
+
+
+def dependency_references(body: str, label: str, repo: str) -> list[str]:
+    """The tickets, as OWNER/REPO#N, on the body's first line that starts with `label` (width-normalized)."""
+    prefix = unicodedata.normalize("NFKC", label).strip()
+    for line in unicodedata.normalize("NFKC", body).splitlines():
+        if line.strip().startswith(prefix):
+            found = [f"{owner or repo}#{number}"
+                     for owner, number in re.findall(rf"(?<![\w/.-])({ISSUE_REPOSITORY})?#([1-9][0-9]*)", line)]
+            return list(dict.fromkeys(found))
+    return []
+
+
+def dependency_note(settings, repo: str, number: int, reason: str | None) -> str | None:
+    """Refuse while a ticket on the body's `[watch] depends_line` line is open. With a reason, the line to leave
+    on the ticket instead; None when nothing is open."""
+    references = dependency_references(ticket_body(repo, number), settings.watch.depends_line, repo)
+    still_open = [reference for reference in references if ticket_state(reference) == "open"]
+    if not still_open:
+        return None
+    named = ", ".join(still_open)
+    if reason is None:
+        raise ValueError(f"{repo}#{number} depends on tickets that are still open: {named}; finish them first, or "
+                         "pass --deps-open REASON to go ahead and leave the reason on the ticket")
+    return f"Dependencies still open at dispatch: {named}. Reason: {reason}"
+
+
+def ownership_note(repo: str, number: int, *, replace: bool = False, deps_open: str | None = None) -> str:
+    claim = (f"ding claim {repo}#{number}" + (" --replace" if replace else "")
+             + (f" --deps-open {shlex.quote(deps_open)}" if deps_open else ""))
     return (f"You own ticket {repo}#{number}. Before anything else, run `{claim}` "
             "and do what it prints.\n\n")
 
@@ -1529,7 +1571,8 @@ def new_task(args) -> int:
                                  f"Open a sub-ticket for the new run with --parent {args.issue}, "
                                  "or pass --replace to hand the ticket to a new session")
         if args.issue is not None:
-            note = ownership_note(args.repo, args.issue, replace=getattr(args, "replace", False))
+            note = ownership_note(args.repo, args.issue, replace=getattr(args, "replace", False),
+                                  deps_open=getattr(args, "deps_open", None))
             if printing and cwd is not None:
                 note += f"Work in {cwd}.\n\n"
             message = note + message
@@ -1990,7 +2033,7 @@ def show_claude(args) -> int:
 
 def claim_task(args) -> int:
     """Post this session's owner line on a ticket, then say what to do next."""
-    from dkitchen import config
+    from dkitchen import config, copies
     settings = config.load()
     caller = inbox.current_session()
     if caller is None:
@@ -2009,14 +2052,17 @@ def claim_task(args) -> int:
             named = ", ".join(f"{owner['id']} ({owner.get('name') or 'unnamed'})" for owner in others)
             raise ValueError(f"{repo}#{number} already has an executor that is still working: {named}; "
                              "pass --replace only when this session is taking the ticket over")
+    override = dependency_note(settings, repo, number, args.deps_open)
     label = "Codex" if kind == "codex" else "Claude"
-    body = f"{status_block(settings)}\n\n{label} owner: {session_id}\n\n{label} session: {session_id}\n"
+    body = (f"{status_block(settings)}\n\n" + (f"{override}\n\n" if override else "")
+            + f"{label} owner: {session_id}\n\n{label} session: {session_id}\n")
     result = subprocess.run(["gh", "issue", "comment", str(number), "--repo", repo, "--body-file", "-"],
                             input=body, capture_output=True, text=True, timeout=60, check=False)
     if result.returncode:
         raise ValueError(f"could not post the owner line: {result.stderr.strip() or result.returncode}")
     if kind == "claude":
         inbox.note_claim(session_id, ticket=f"{repo}#{number}", cwd=os.getcwd())
+    copies.register_worktree(f"{repo}#{number}", Path.cwd(), session_id)
     print(f"ding: claimed {repo}#{number} as {label} owner {session_id}: {result.stdout.strip()}", file=sys.stderr)
     if kind == "claude":
         print("Next: run `ding inbox --wait` as a background task, on its own (no &, no redirection, nothing "
@@ -2060,6 +2106,9 @@ def main(argv=None) -> int:
                                                   "as with --issue")
     sub.add_argument("--title", help="With --parent: the sub-ticket's title (default: --name)")
     sub.add_argument("--replace", action="store_true", help="With --issue: take over a ticket another session owns")
+    sub.add_argument("--deps-open", metavar="REASON",
+                     help="Go ahead although a ticket on the ticket's dependency line is still open, and leave "
+                          "REASON on the ticket")
     message = sub.add_mutually_exclusive_group(required=True)
     message.add_argument("--message", help="First message text, or '-' to read stdin")
     message.add_argument("--message-file", help="UTF-8 file holding the first message")
@@ -2124,6 +2173,24 @@ def main(argv=None) -> int:
                                           "status block, refusing while another working executor owns the ticket.")
     sub.add_argument("ticket", help="'#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     sub.add_argument("--replace", action="store_true", help="Take over a ticket another working session owns")
+    sub.add_argument("--deps-open", metavar="REASON",
+                     help="Claim although a ticket on the ticket's dependency line is still open, and put REASON "
+                          "in the claim comment")
+    sub.add_argument("--socket", help="Existing local App Server Unix socket path")
+    sub = commands.add_parser("own", help="Record a copy a tool made for a ticket, so `ding close` removes it",
+                              description="Registers PATH, a directory or git worktree made for the ticket, on this "
+                                          "machine. `ding claim` already registers the executor's own worktree.")
+    sub.add_argument("path", help="Existing directory, not a symbolic link or a main checkout")
+    sub.add_argument("--ticket", type=int, required=True, metavar="N", help="Ticket that owns the copy")
+    sub = commands.add_parser("close", help="Close a ticket, then remove the worktrees and copies registered to it",
+                              description="Refuses while a working session owns the ticket. Closes it with gh, then "
+                                          "removes what `ding claim` and `ding own` registered for it: a worktree "
+                                          "with `git worktree remove` (never --force: a dirty one is kept), a "
+                                          "registered directory with a recursive delete. Unregistered paths are "
+                                          "never touched.")
+    sub.add_argument("ticket", type=int, metavar="N")
+    sub.add_argument("--comment", help="Comment to leave when closing")
+    sub.add_argument("--dry-run", action="store_true", help="Print what would be closed and removed; change nothing")
     sub.add_argument("--socket", help="Existing local App Server Unix socket path")
     sub = commands.add_parser("inbox", help="Print a Claude Code session's unread messages; --wait blocks until one arrives",
                               description="Messages ding sends to a Claude Code session wait in its inbox. Keep "
@@ -2397,6 +2464,10 @@ def main(argv=None) -> int:
         parser.error("--issue must be a positive issue number")
     if getattr(args, "parent", None) is not None and args.parent <= 0:
         parser.error("--parent must be a positive issue number")
+    if getattr(args, "deps_open", None) is not None and not args.deps_open.strip():
+        parser.error("--deps-open requires a nonempty reason")
+    if args.action in {"own", "close"} and args.ticket <= 0:
+        parser.error("ticket must be a positive issue number")
     if args.action == "rule":
         if args.ticket <= 0:
             parser.error("ticket must be a positive issue number")
@@ -2440,6 +2511,9 @@ def main(argv=None) -> int:
                         parser.error(f"{flag} is required to create a Codex session (or pass --print)")
             if args.issue is not None or args.parent is not None:
                 args.repo = settings.repository()
+                override = dependency_note(settings, args.repo, args.parent or args.issue, args.deps_open)
+                if args.parent is not None or not override:
+                    args.deps_open = None
                 if args.parent is not None:
                     args.message, args.message_file = message_text(args.message, args.message_file, None), None
                     if not args.message.strip():
@@ -2448,7 +2522,8 @@ def main(argv=None) -> int:
                     if not title:
                         parser.error("--parent needs --title or --name for the sub-ticket's title")
                     args.issue = create_sub_issue(args.repo, args.parent, title,
-                                                  settings.sessions.parent.format(parent=args.parent))
+                                                  settings.sessions.parent.format(parent=args.parent)
+                                                  + (f"\n\n{override}" if override else ""))
                 if args.name is not None:
                     args.name = settings.sessions.session_name(issue=args.issue, name=args.name, repo=args.repo)
             return new_task(args)
@@ -2522,6 +2597,9 @@ def main(argv=None) -> int:
             return launch_task(args, command)
         if args.action == "claim":
             return claim_task(args)
+        if args.action in {"own", "close"}:
+            from dkitchen import config, copies
+            return getattr(copies, args.action)(args, config.load())
         if args.action == "inbox":
             session = args.session
             if session is None:

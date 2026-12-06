@@ -24,6 +24,8 @@ Code issue: <the code repo issue it comes from, as owner/name#N, or leave the li
 <the tier and budget, who executes, and the role that answers questions on the ticket>
 ```
 
+List the tickets on the `Depends on:` line as `#N` or `owner/name#N`. `ding new` and `ding claim` refuse the ticket while any of them is open; `--deps-open REASON` goes ahead and leaves the reason on the ticket, for the designer's call.
+
 ## Executor comments
 
 When you take over a ticket, post a comment with the line `Codex owner: <CODEX_THREAD_ID>`. `ding` delivers messages for the ticket to the latest owner line, so a new executor taking over posts its own.

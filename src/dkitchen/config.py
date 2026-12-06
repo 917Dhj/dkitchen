@@ -69,6 +69,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
     overrun_factor = 1.5                 # wake once a `ding launch --expect-hours H` job runs past factor x H; 0 disables
     handoff = ["hand to "]               # written right before a role name to hand it work, e.g. ["交"]
     design_line = "Design:"              # a ticket body line naming the designer that owns it, e.g. "设计："
+    depends_line = "Depends on:"         # a ticket body line naming the tickets that must close first, e.g. "依赖："
     # commands = [{ run = "python scripts/idle_cards.py", every_minutes = 10, for = "Orchestrator" }]
 
     [merge]
@@ -264,6 +265,7 @@ class Watch:
     overrun_factor: float = 1.5
     handoff: tuple[str, ...] = ("hand to ",)
     design_line: str = "Design:"
+    depends_line: str = "Depends on:"
     commands: tuple[WatchCommand, ...] = ()
 
 
@@ -495,9 +497,9 @@ def section(cls, values: object, name: str):
             value = value.strip()
         elif key == "commands":
             value = watch_commands(value)
-        elif key == "design_line":
+        elif key in {"design_line", "depends_line"}:
             if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
-                raise ValueError(f"{FILE}: [watch] design_line must be one nonempty line")
+                raise ValueError(f"{FILE}: [watch] {key} must be one nonempty line")
         elif key in {"review_pass", "review_changes"}:
             if (not isinstance(value, str) or value.count("{sha}") != 1 or "\n" in value or "\r" in value
                     or not value.replace("{sha}", "").strip()):
