@@ -42,7 +42,8 @@ The library imports no experiments, tools, tests, or docs. The import contracts 
 Every PR runs two CI jobs, `checks` (`ding check`) and `tests`, and a merge needs both green. Run `ding check` yourself before handing a PR over.
 
 - The checks hold from the first PR, with no baseline and no exception list. When a check fails, fix the code.
-- A change to a check needs a commit trailer `Guard-change: #<ticket> <reason>`. The checks are `[check]` and `[merge]` in `.dkitchen.toml`, `[tool.ruff]` and `[tool.importlinter]` in `pyproject.toml`, the CI workflow, and the repo's own check scripts. The PR's reviewer checks the reason, and loosening a check also needs the designer's reason on the ticket.
+- A change to a check needs a commit trailer `Guard-change: #<ticket> <reason>`; one that adds a check, script or workflow also says when it can go, as `Guard-change: #<ticket> <what it protects>; exit: <condition>`. The checks are `[check]` and `[merge]` in `.dkitchen.toml`, `[tool.ruff]` and `[tool.importlinter]` in `pyproject.toml`, the CI workflow, and the repo's own check scripts. The PR's reviewer checks the reason, and loosening a check also needs the designer's reason on the ticket.
 - A lesson that keeps coming back becomes a check: a script in the tools area, listed in `[check] commands`. It receives `--base <commit>` and exits nonzero on a violation.
+- The rule files (`AGENTS.md`, `CLAUDE.md`, `docs/agents/`, the repo skills) stay under the byte caps in `[check]`. A rule added retires text of equal size.
 
 <!-- fill: for a repo with existing violations, which checks stay off until which cleanup ticket lands; or remove this comment. -->

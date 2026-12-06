@@ -212,7 +212,7 @@ def test_repo_commands_get_the_base_and_fail_the_check(repo, capsys):
     script = 'import sys\n\nprint("base", sys.argv[-1])\nsys.exit(1 if "bad" in open("pkg/core.py").read() else 0)\n'
     command = '\ncommands = [["python", "scripts/check_bad.py"]]\n'
     change(repo, {"scripts/check_bad.py": '"""Fails on the word bad."""\n\n' + script, ".dkitchen.toml": KITCHEN + command},
-           "Add a repo check\n\nGuard-change: #4 a lesson")
+           "Add a repo check\n\nGuard-change: #4 a lesson; exit: when the lesson is a lint rule")
     code, result = run(repo, capsys)
     assert (code, result["findings"]) == (0, [])
     change(repo, {"pkg/core.py": '"""Core arithmetic, now bad."""\n'})
@@ -254,6 +254,9 @@ def test_map_lists_modules_with_their_docstring(repo, capsys):
     ('[check]\nroot_files = ["a/b"]\nlibrary = ["pkg"]', "top-level file name"),
     ('[check]\nruff = "yes"\nlibrary = ["pkg"]', "ruff must be true or false"),
     ('[check]\ncommands = [[]]\nlibrary = ["pkg"]', "commands must be a list of nonempty argv lists"),
+    ('[check]\nrule_bytes_total = -1\nlibrary = ["pkg"]', "rule_bytes_total must be a non-negative whole number"),
+    ('[check]\nrule_bytes_file = "10k"\nlibrary = ["pkg"]', "rule_bytes_file must be a non-negative whole number"),
+    ('[check]\nrule_bytes_file = true\nlibrary = ["pkg"]', "rule_bytes_file must be a non-negative whole number"),
     ("[check]\nruff = true", "names no area"),
     ("build = 1", "\\[build\\] must be a table"),
 ])
@@ -364,3 +367,131 @@ def test_adopting_the_pyproject_table_is_not_a_guard_change(repo, capsys):
     repo.base = git(repo.root, "rev-parse", "HEAD")
     change(repo, {"pyproject.toml": PYPROJECT + "\n" + TABLE})
     assert run(repo, capsys)[0] == 0
+
+
+COMMAND = '\ncommands = [["python", "scripts/check_bad.py"]]\n'
+SCRIPT = '"""Fails on the word bad."""\n\nimport sys\n\nsys.exit(0)\n'
+
+
+@pytest.mark.parametrize("trailer, passes", [
+    ("Guard-change: #4 a lesson", False),
+    ("Guard-change: #4 a lesson; exit:", False),
+    ("Guard-change: #4 a lesson; exit: when the lesson is a lint rule", True),
+])
+def test_a_new_check_needs_an_exit_in_its_trailer(repo, capsys, trailer, passes):
+    change(repo, {"scripts/check_bad.py": SCRIPT, ".dkitchen.toml": KITCHEN + COMMAND}, f"Add a check\n\n{trailer}")
+    code, result = run(repo, capsys)
+    assert (code, rules(result)) == ((0, []) if passes else (1, ["guard-exit"]))
+    assert result["added_guards"] == ["command `python scripts/check_bad.py`", "new file scripts/check_bad.py"]
+
+
+def test_one_trailer_with_an_exit_is_enough(repo, capsys):
+    change(repo, {".github/workflows/lint.yml": "name: lint\n"}, "Add CI\n\nGuard-change: #5 first\n")
+    assert rules(run(repo, capsys)[1]) == ["guard-exit"]
+    git(repo.root, "commit", "-q", "--allow-empty", "-m",
+        "Why\n\nGuard-change: #5 version pins; exit: when upstream pins")
+    assert run(repo, capsys)[0] == 0
+
+
+def test_a_new_workflow_needs_an_exit_but_an_edited_one_does_not(repo, capsys):
+    change(repo, {".github/workflows/dkitchen.yml": "name: edited\n"}, "Edit CI\n\nGuard-change: #5 tweak")
+    code, result = run(repo, capsys)
+    assert (code, result["added_guards"]) == (0, [])
+    change(repo, {".github/workflows/extra.yml": "name: extra\n"}, "Add CI")
+    assert rules(run(repo, capsys)[1]) == ["guard-exit"]
+
+
+def test_turning_a_switch_on_needs_an_exit(repo, capsys):
+    change(repo, {".dkitchen.toml": KITCHEN + "imports = false\n"}, "Off\n\nGuard-change: #5 cleanup first")
+    repo.base = git(repo.root, "rev-parse", "HEAD")
+    change(repo, {".dkitchen.toml": KITCHEN + "imports = true\n"}, "On\n\nGuard-change: #6 back on")
+    code, result = run(repo, capsys)
+    assert (code, rules(result), result["added_guards"]) == (1, ["guard-exit"], ["imports switched on"])
+
+
+def test_loosening_or_removing_a_check_needs_no_exit(repo, capsys):
+    change(repo, {"scripts/check_bad.py": SCRIPT, ".dkitchen.toml": KITCHEN + COMMAND},
+           "Add\n\nGuard-change: #4 a lesson; exit: when it is a lint rule")
+    repo.base = git(repo.root, "rev-parse", "HEAD")
+    change(repo, {".dkitchen.toml": KITCHEN + "ruff = false\n"}, "Drop it\n\nGuard-change: #7 the lesson is moot",
+           remove=["scripts/check_bad.py"])
+    code, result = run(repo, capsys)
+    assert (code, result["added_guards"]) == (0, [])
+
+
+def test_a_command_moved_into_pyproject_is_not_new(repo, capsys):
+    change(repo, {"scripts/check_bad.py": SCRIPT, ".dkitchen.toml": KITCHEN + COMMAND},
+           "Add\n\nGuard-change: #4 a lesson; exit: when it is a lint rule")
+    repo.base = git(repo.root, "rev-parse", "HEAD")
+    change(repo, {"pyproject.toml": PYPROJECT + "\n" + TABLE + COMMAND}, "Move\n\nGuard-change: #8 team adopts it")
+    git(repo.root, "rm", "-q", ".dkitchen.toml")
+    git(repo.root, "commit", "-q", "-m", "Drop the kitchen copy")
+    code, result = run(repo, capsys)
+    assert (code, result["added_guards"]) == (0, [])
+
+
+RULES = {"AGENTS.md": "a" * 100, "docs/agents/roles.md": "b" * 300, "docs/agents/deep/more.md": "c" * 50,
+         ".agents/skills/s/SKILL.md": "d" * 20, ".claude/skills/t/SKILL.md": "e" * 10,
+         ".claude/CLAUDE.md": "f" * 5, "docs/agents/notes.txt": "x" * 9999}
+
+
+def cap(repo, line):
+    """Set a cap in the kitchen's [check] on the base the change is compared with."""
+    change(repo, {".dkitchen.toml": KITCHEN + line + "\n"}, "Set the cap\n\nGuard-change: #9 cap the rules")
+    repo.base = git(repo.root, "rev-parse", "HEAD")
+
+
+def test_rule_bytes_are_listed_whatever_the_caps(repo, capsys):
+    history = {"docs/agents/improve-kitchen-history.md": "h" * 5000}
+    change(repo, {**RULES, **history})
+    code, result = run(repo, capsys)
+    assert code == 0
+    assert result["rule_bytes"] == {"files": {"AGENTS.md": 100, ".agents/skills/s/SKILL.md": 20,
+                                              ".claude/CLAUDE.md": 5, ".claude/skills/t/SKILL.md": 10,
+                                              "docs/agents/deep/more.md": 50, "docs/agents/roles.md": 300},
+                                    "total": 485}
+
+
+def test_rule_bytes_are_utf8_bytes_not_characters(repo, capsys):
+    cap(repo, "rule_bytes_file = 10")
+    change(repo, {"AGENTS.md": "規則規則"})
+    code, result = run(repo, capsys)
+    assert (code, rules(result)) == (1, ["rule-size"]) and result["rule_bytes"]["total"] == 12
+
+
+def test_a_rule_file_over_its_cap_fails_and_says_what_to_do(repo, capsys):
+    cap(repo, "rule_bytes_file = 200")
+    change(repo, RULES)
+    code, result = run(repo, capsys)
+    [item] = result["findings"]
+    assert (code, item["file"], item["rule"]) == (1, "docs/agents/roles.md", "rule-size")
+    assert all(part in item["message"] for part in ("300 bytes", "200-byte", "retire text of equal size"))
+
+
+def test_the_rule_total_over_its_cap_fails(repo, capsys):
+    cap(repo, "rule_bytes_total = 400")
+    change(repo, RULES)
+    code, result = run(repo, capsys)
+    [item] = result["findings"]
+    assert (code, item["file"], item["rule"]) == (1, ".", "rule-size")
+    assert "485 bytes" in item["message"] and "400-byte" in item["message"]
+
+
+def test_the_improve_history_does_not_count_and_caps_at_the_limit_pass(repo, capsys):
+    cap(repo, "rule_bytes_total = 485\nrule_bytes_file = 300")
+    change(repo, {**RULES, "docs/agents/improve-kitchen-history.md": "h" * 9000})
+    assert run(repo, capsys)[0] == 0
+
+
+def test_the_caps_work_from_the_pyproject_table(repo, capsys):
+    adopt(repo, TABLE + "rule_bytes_total = 50\n")
+    change(repo, {"AGENTS.md": "a" * 51})
+    assert rules(run(repo, capsys)[1]) == ["rule-size"]
+
+
+def test_raising_a_rule_cap_is_a_guard_change(repo, capsys):
+    change(repo, {".dkitchen.toml": KITCHEN + "rule_bytes_total = 100\n"}, "Cap\n\nGuard-change: #9 start")
+    repo.base = git(repo.root, "rev-parse", "HEAD")
+    change(repo, {".dkitchen.toml": KITCHEN + "rule_bytes_total = 200\n"})
+    code, result = run(repo, capsys)
+    assert (code, rules(result), result["added_guards"]) == (1, ["guard-change"], [])
