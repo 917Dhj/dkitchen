@@ -8,6 +8,7 @@ It talks to Codex sessions through the Codex App Server. A Claude Code session c
 - [A quick tour](#a-quick-tour)
 - [Create a session: `new`](#create-a-session-new)
 - [Choosing a session](#choosing-a-session)
+- [Closing a ticket: `own` and `close`](#closing-a-ticket-own-and-close)
 - [Rename a session: `rename`](#rename-a-session-rename)
 - [See what everyone is doing: `board`](#see-what-everyone-is-doing-board)
 - [Read a session: `read`, `status`, and `info`](#read-a-session-read-status-and-info)
@@ -67,13 +68,15 @@ ding new --cwd /work/worktree-57 --issue 57 --name 'Ablation' --message-file bri
 
 `--cwd`, `--name`, and one of `--message` or `--message-file` are required. The working directory must exist. `ding` resolves its path and uses that directory, including a subdirectory or a directory outside Git. The title and first message must contain non-whitespace text; their text is sent unchanged. `--message -` reads the first message from stdin, and `--message-file PATH` reads it from a UTF-8 file. `--socket PATH` selects an existing App Server socket.
 
-`--issue N` starts the session for ticket `#N` in the repository of `--cwd`. `--name` is still required and should be a short title; `ding` fills it into the `[sessions] name` template from [.dkitchen.toml](#dkitchentoml), by default `【#{issue}】{name}`, so `--issue 57 --name 'Ablation'` names the session `【#57】Ablation`. `ding` writes nothing to GitHub. Instead, the first message opens with one paragraph asking the new session to claim the ticket with [`ding claim`](#claude-code-executors-claim-and-inbox):
+`--issue N` starts the session for ticket `#N` in the repository of `--cwd`. `--name` is still required and should be a short title; `ding` fills it into the `[sessions] name` template from [.dkitchen.toml](#dkitchentoml), by default `【#{issue}】{name}`, so `--issue 57 --name 'Ablation'` names the session `【#57】Ablation`. `ding` writes nothing to GitHub for it. Instead, the first message opens with one paragraph asking the new session to claim the ticket with [`ding claim`](#claude-code-executors-claim-and-inbox):
 
 ```text
 You own ticket 917Dhj/my-repo#57. Before anything else, run `ding claim 917Dhj/my-repo#57` and do what it prints.
 ```
 
 Until the session has claimed it, `'#57'` does not resolve to the new session; pass its UUID instead.
+
+**Dependencies.** A ticket body may hold one line that starts with `[watch] depends_line` (default `Depends on:`), naming the tickets that must finish first as `#N` or `OWNER/REPO#N`. `--issue N`, `--parent N` (which reads the parent's body), and [`ding claim`](#claude-code-executors-claim-and-inbox) look each one up with `gh` and refuse while any is open, listing them; a ticket with no such line, or no references on it, is never held. A lookup that fails refuses too. `--deps-open REASON` goes ahead anyway and leaves the reason on the ticket: `claim` puts it in its claim comment, `--parent` in the new sub-ticket's body, and `--issue` adds `--deps-open REASON` to the `ding claim` command in the first message, so the executor's claim passes and records it. The check runs before anything is opened.
 
 A ticket has one executor. `--issue N` reads the ticket's owner lines first and refuses while any of those sessions is still working: a Codex session that is not archived, or a Claude Code session whose inbox waiter is running, or that claimed the ticket, started a waiter, or read its inbox in the last 30 minutes. When the Codex App Server cannot be reached, `ding` warns and checks only the Claude Code owners. Give each run its own sub-ticket instead, or pass `--replace` when the ticket really changes hands (the new owner line then wins).
 
@@ -144,7 +147,7 @@ ding inbox                  # print unread messages without waiting
 ding inbox --all            # every message, read or not
 ```
 
-**`claim`** reads the calling session's identity (`CODEX_THREAD_ID`; else `CLAUDE_CODE_HOST_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`) and posts on the ticket a status block saying work has started, the owner line, and the session line. It refuses while another working executor owns the ticket, unless `--replace`. Then it prints the next step: for a Claude Code session, starting the waiter.
+**`claim`** reads the calling session's identity (`CODEX_THREAD_ID`; else `CLAUDE_CODE_HOST_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`) and posts on the ticket a status block saying work has started, the owner line, and the session line. It refuses while another working executor owns the ticket, unless `--replace`, and while a ticket on its [dependency line](#create-a-session-new) is open, unless `--deps-open REASON`. When the session's directory is a git worktree other than the repository's main checkout, `claim` also registers it for the ticket, so [`ding close`](#closing-a-ticket-own-and-close) removes it. Then it prints the next step: for a Claude Code session, starting the waiter.
 
 **Delivery.** `send`, `relay`, the notifications of `rule` and `review --ticket`, and the exit wake of `launch` reach a Claude Code session by appending to its inbox:
 
@@ -158,6 +161,26 @@ Any other failure exits 1. `relay` and `rule` treat both outcomes as delivered: 
 Run the waiter alone: no `&`, no redirection, nothing chained before it, the same as `ding watch`. Only one waiter runs per session; a second exits at once. The waiter marks messages read only after printing them, so a waiter killed in between prints them again rather than losing them.
 
 **Seeing Claude Code executors.** `claim` records the ticket and working directory, and each waiter its transcript id, start, a heartbeat every minute, and its stop. From these, `board` lists a Claude Code session ([below](#see-what-everyone-is-doing-board)) while its waiter runs and for 24 hours after its last activity, `read` prints the last reply in its transcript, and the orchestrator's `ding watch` reports an in-progress executor whose waiter has been gone for `[watch] executor_listener_minutes`. All of this reads files on the host where the session runs.
+
+## Closing a ticket: `own` and `close`
+
+Worktrees and run copies belong to one ticket, so ding keeps a local registry of them (`copies.jsonl`, [below](#files-ding-keeps)) and removes them when the ticket closes. `ding claim` registers the executor's worktree. A tool that makes another copy for a ticket, such as a run snapshot or a scratch folder, registers it:
+
+```bash
+ding own /work/scratch/57 --ticket 57      # an existing directory or worktree, not a symbolic link or a main checkout
+ding close 57 --comment 'Merged in #60.'   # the orchestrator, instead of `gh issue close`
+ding close 57 --dry-run                    # print the plan; change nothing
+```
+
+`close` refuses while a working session owns the ticket, with the same test as `new` and `claim`. Otherwise it closes the issue with `gh` (with `--comment` when given) and then handles each copy registered to that ticket:
+
+- a worktree is removed with `git worktree remove`, never with `--force`, so a worktree with uncommitted or untracked files stays;
+- a registered directory is deleted recursively;
+- a path already gone is dropped from the registry;
+- a path also registered to another ticket stays, for that ticket's close to remove;
+- a symbolic link, a main checkout, or a directory holding the current directory stays.
+
+It prints each copy as `removed`, `kept` with the reason, or `dropped`, and drops what it removed from the registry. It never touches a path that is not registered to the ticket. If `gh` cannot close the ticket, nothing is removed.
 
 ## Rename a session: `rename`
 
@@ -439,6 +462,7 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | `ding pr 42 --title T --body-file pr.md --draft`<br>`ding pr 42 --ready 57` | Executor, or a role with `--from` | Opens a PR in the code repo from the current, pushed branch and records `PR: owner/code#N` on ticket #42; `--ready` marks the ticket's PR ready for review. See [A kitchen in its own repo](#a-kitchen-in-its-own-repo). |
 | `ding ticket draft.md --title T [--parent 42]` | Any role | Opens a ticket in the kitchen repo from the draft, after `check-refs` finds nothing wrong in it (it takes `--ref`, `--root`, `--tolerance`, `--repo`, `--offline`); a wrong reference is printed and nothing is created. With `--parent 42` the body starts with the `[sessions] parent` line and the ticket is attached to #42 as a sub-issue. Prints the ticket's URL on stdout. |
 | `ding code-issue 42 --title T --body-file issue.md` | Any role | Opens an issue in the code repo and records `Code issue: owner/code#N` on ticket #42. |
+| `ding close 42 [--comment TEXT] [--dry-run]`<br>`ding own PATH --ticket 42` | Orchestrator closes; a tool or executor registers | `close` closes ticket #42 and removes the worktrees and directories registered to it; `own` registers a copy made for the ticket. See [Closing a ticket](#closing-a-ticket-own-and-close). |
 | `ding kitchen`<br>`ding kitchen link CODE_CHECKOUT` | Anyone; once per machine | Prints the kitchen this directory belongs to, its kitchen and code repos, and how it was found; `link`, run in a kitchen repo's checkout, records where the code repo is checked out on this machine. |
 | `ding merge 57 a1b2c3d` | Orchestrator | Merges PR #57 only if its HEAD is still the reviewed `a1b2c3d`, it is open and not a draft, its base is the default branch, and the required checks and the review status pass on that HEAD. Then it confirms the merge and prints the merge commit. |
 | `ding log --item TEXT [--pending TEXT]` | Orchestrator | Posts a signed, UTC-stamped entry to the orchestrator log ticket: one line per `--item`, then the matters waiting for the user. With `[log] issue` set, `--issue N` for any other ticket is refused (use `gh issue comment` for a note on a work ticket, or `ding relay --comment` when its executor should hear it too) unless `--force`. An entry with no items and nothing pending (no `--pending`, or only the configured "none" word) is not posted; `ding` says so on stderr and exits 0. |
@@ -770,6 +794,7 @@ stale_minutes = 30                   # 0 disables wakes for a `ding launch --pro
 overrun_factor = 1.5                 # wake once a `ding launch --expect-hours H` job runs past factor x H; 0 disables
 handoff = ["hand to "]               # written right before a role name to hand it work, e.g. ["交"]
 design_line = "Design:"              # a ticket body line naming the designer that owns it, e.g. "设计："
+depends_line = "Depends on:"         # a ticket body line naming the tickets that must close first, e.g. "依赖："; `ding new` and `ding claim` refuse while one is open
 # commands = [{ run = "python scripts/idle_cards.py --minutes 20", every_minutes = 10, for = "Orchestrator" }]   # kitchen-specific wakes; see Watches
 
 [check]                              # repo checks for `ding check` and `ding map`; see Repo checks. Absent by default; a code repo's pyproject.toml [tool.dkitchen.check] wins over it.
@@ -781,7 +806,7 @@ Earlier versions named `[roles]` `[stations]`. A file with only `[stations]` sti
 
 `[sessions] name` may use `{issue}`, `{name}` (the `--name` text), and `{repo}` (`OWNER/REPO`), with an optional format spec such as `{issue:04d}`. Any other field is an error when the file is read. The `--name` text is filled in as is, so braces in it are kept. `ding new` without `--issue` and `ding rename` use `--name` unchanged.
 
-`[watch] idle_minutes`, `design_answer_minutes`, `unrouted_wait_minutes`, `executor_listener_minutes`, and `stale_minutes` must be nonnegative finite numbers of minutes, and `overrun_factor` 0 (off) or a finite number of at least 1; `design_line` must be one nonempty line, matched width-normalized; unknown `[watch]` keys are errors. `commands` is a list of tables; each needs `run` (one command line, split like a shell would but run without one) and `every_minutes` (a positive finite number), and may name the role it wakes in `for` (default the orchestrator); no other keys.
+`[watch] idle_minutes`, `design_answer_minutes`, `unrouted_wait_minutes`, `executor_listener_minutes`, and `stale_minutes` must be nonnegative finite numbers of minutes, and `overrun_factor` 0 (off) or a finite number of at least 1; `design_line` and `depends_line` must each be one nonempty line, matched width-normalized; unknown `[watch]` keys are errors. `commands` is a list of tables; each needs `run` (one command line, split like a shell would but run without one) and `every_minutes` (a positive finite number), and may name the role it wakes in `for` (default the orchestrator); no other keys.
 
 `[rule] signatures` lists the full first-line prefixes accepted as designer signatures by both `ding rule` and `ding watch`. It must be a nonempty list of nonempty strings. `ding rule` matches prefixes verbatim, including spaces; `ding watch` also recognizes width-normalized forms and configured aliases. When omitted, it defaults to `[roles] designer` plus `[roles] separator`.
 
@@ -854,6 +879,7 @@ Everything lives under `${XDG_STATE_HOME:-~/.local/state}/ding/`, readable only 
 | `launch-records/<name>-<id>.log` | Everything the launch's pane showed; deleted after `[launch] keep_days` |
 | `watch/OWNER-REPO.json` | Where `ding watch` left off |
 | `run-locks/<run id>.lock` | Held while a wrapper is alive; this is how `board` tells `running` from `lost` |
+| `copies.jsonl` | The worktrees and directories each ticket owns: `ticket`, `path`, `kind` (`worktree` or `dir`), `recorded_by`; `close` removes them |
 | `inbox/<session>.jsonl` | A Claude Code session's inbox: `message`, `read`, and `withdrawn` events |
 | `inbox/<session>.lock`, `inbox/<session>.waiter.json` | Held by the live `ding inbox --wait`; and what `claim` and the waiters recorded: ticket, claim time, pid, transcript id, working directory, start, heartbeat, stop |
 
