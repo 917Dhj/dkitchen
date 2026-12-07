@@ -1,6 +1,6 @@
 # Watches
 
-The orchestrator, every designer, and the verifier each keep a watch running in the background. `ding watch` reads GitHub, `ding board`, and tmux, and calls no model. It exits when something needs its role, and its exit wakes the session. Start yours at session start. After handling a batch, start it again: that is the last step of every round.
+The orchestrator, every designer, and the verifier each keep a watch running in the background. `ding watch` reads GitHub, `ding board`, tmux, and this session's `ding` inbox, and calls no model. It exits when something needs its role, including a message a peer role sent with `ding send --role`, and its exit wakes the session. Start yours at session start. After handling a batch, start it again: that is the last step of every round. While no watch runs, messages to your role wait unread.
 
 | Role | Command |
 | --- | --- |

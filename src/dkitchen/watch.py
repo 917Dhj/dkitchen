@@ -5,6 +5,11 @@ Wakes on:
 - idle executors still marked "in progress", after [watch] idle_minutes with no running job;
 - Claude Code executors still marked "in progress" whose `ding inbox --wait` has been gone for
   [watch] executor_listener_minutes, once per executor comment;
+- (orchestrator) another standing role on Claude Code or agy whose inbox has held an unread `ding send` message for
+  [watch] executor_listener_minutes while nothing reads it, once per oldest unread message;
+- messages in the calling session's own inbox: a watch run in a Claude Code or agy session holds that session's
+  `ding inbox` listener, so `ding send --role` reaches a standing role through its watch, and a message ends the
+  watch at once, printed and marked read, without advancing the state;
 - unanswered designer/verifier requests older than [watch] design_answer_minutes, once per executor comment;
 - comments from the user (no role signature);
 - a ticket finishing (an executor `done` status, or closed) while another open ticket's latest executor status
@@ -34,6 +39,7 @@ session refuses to start, and a running one exits once another session takes the
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -57,6 +63,7 @@ PR_NAMED = re.compile(r"(?<![A-Za-z])PR\s*#?\s*(\d+)|https://github\.com/([\w.-]
                       r"|(?<![A-Za-z])PR\s+([\w.-]+/[\w.-]+)#(\d+)")
 VIEWER: list[str] = []  # the gh login, read once: in a split kitchen, the user's and the agents' code repo account
 COMMAND_TIMEOUT = 120  # seconds a [watch] commands entry may run before it counts as failed
+INBOX_POLL_SECONDS = 1.0  # how often a watch holding its session's inbox looks for peer messages between polls
 STALLED_EVERY_HOURS = 24  # the orchestrator's watch reports each stalled item at most once a day
 WAITER_LOOKBACK_DAYS = 7  # older inbox records are not rechecked; a silent executor was reported long before
 TICKET_NAMED = re.compile(r"(?<![A-Za-z0-9_/#])#([1-9]\d*)(?!\d)")
@@ -1296,7 +1303,7 @@ def holder_check(config: Config, repo: str, watched: str | None):
     if role is None:
         return lambda: None
     if caller is None:
-        print(f"ding: no Claude Code or Codex session id here, so the holder of {role} is not checked",
+        print(f"ding: no Claude Code, Antigravity (agy), or Codex session id here, so the holder of {role} is not checked",
               file=sys.stderr)
         return lambda: None
     warned = False
@@ -1315,15 +1322,73 @@ def holder_check(config: Config, repo: str, watched: str | None):
     return moved
 
 
+def unread_roles(config: Config, repo: str, reported: set[str]) -> list[tuple[str, str, str]]:
+    """Other standing roles on Claude Code or agy whose inbox holds a message no watch or waiter has read in time.
+
+    A standing role reads its inbox through its watch; when the watch is gone, `ding send --role` still queues the
+    message and exits 3, and only this check tells anyone. Keyed by the oldest unread message, so each is told once.
+    """
+    if not config.watch.executor_listener_minutes:
+        return []
+    from dkitchen import roles
+    caller = inbox.current_session()
+    moment = time.time_ns()
+    found = []
+    for role, record in roles.holders(repo).items():
+        kind, session_id = record.get("kind"), record.get("id")
+        if kind not in inbox.PREFIXES or not isinstance(session_id, str) or (kind, session_id) == caller:
+            continue
+        try:
+            if inbox.listener(session_id) is not None:
+                continue
+            messages = inbox.pending(session_id)
+        except (OSError, ValueError):
+            continue
+        if not messages or messages[0].get("id") in reported:
+            continue
+        minutes = (moment - messages[0].get("time_ns", moment)) / 60e9
+        if minutes <= config.watch.executor_listener_minutes:
+            continue
+        line = (f"{role} ({inbox.target(session_id, kind)}) has {len(messages)} unread ding message(s), the oldest "
+                f"from {messages[0].get('sender') or 'an unnamed sender'} {minutes:.0f} minutes ago, and no watch "
+                "reads its inbox: ask the user to restart that role's watch, or to hand the role over with "
+                "/shift-change")
+        found.append((now(), line, messages[0]["id"]))
+    return found
+
+
+def own_inbox(stack: ExitStack) -> tuple[str, Callable[[], list[dict]]] | None:
+    """The calling Claude Code or agy session's inbox, held by the watch while it runs; None for Codex, outside a
+    session, or when a separate `ding inbox --wait` already reads it."""
+    caller = inbox.current_session()
+    if caller is None or caller[0] not in inbox.PREFIXES:
+        return None
+    kind, session_id = caller
+    check = stack.enter_context(inbox.listening(session_id, kind=kind))
+    if check is None:
+        print("ding: another `ding inbox --wait` reads this session's inbox, so this watch leaves messages to it",
+              file=sys.stderr)
+        return None
+    return session_id, check
+
+
 def watch(args, config: Config) -> int:
     token = RECENT.set({})
     try:
-        return watch_until_wake(args, config)
+        with ExitStack() as stack:
+            return watch_until_wake(args, config, stack=stack)
     finally:
         RECENT.reset(token)
 
 
-def watch_until_wake(args, config: Config) -> int:
+def print_messages(own: tuple[str, Callable[[], list[dict]]], messages: list[dict]) -> None:
+    session_id, _ = own
+    print(f"{len(messages)} message(s) in this session's inbox (ding send):")
+    inbox.show(session_id, messages, sys.stdout)
+
+
+def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dict]]] | None = None, *,
+                     stack: ExitStack | None = None) -> int:
     try:
         discarded = os.path.samestat(os.fstat(sys.stdout.fileno()), os.stat(os.devnull))
     except (AttributeError, OSError, ValueError):
@@ -1349,6 +1414,8 @@ def watch_until_wake(args, config: Config) -> int:
     except BlockingIOError:
         print(f"ding: another watch is using {path}; stop it before starting a new one", file=sys.stderr)
         return 3
+    if own is None and stack is not None:
+        own = own_inbox(stack)
     started = now()
     state = (json.loads(path.read_text()) if path.exists()
              else {"since": args.since or started, "seen": [], "stale": []})
@@ -1372,8 +1439,37 @@ def watch_until_wake(args, config: Config) -> int:
     labels_since = state.get("labels_since", max(since, started) if path.exists() else since)
     detail = (f"comments and PRs since {since}, labels since {labels_since}" if role is None
               else f"requests and handoffs to {role!r} since {since}")
-    print(f"Watching {repo}{f' and its code repo {config.code_repo()}' if config.split else ''}: {detail}",
+    also = " and this session's inbox" if own else ""
+    print(f"Watching {repo}{f' and its code repo {config.code_repo()}' if config.split else ''}: {detail}{also}",
           file=sys.stderr)
+
+    def nap(seconds: float) -> list[dict]:
+        """Sleep, but return early with any messages that reach this session's inbox meanwhile."""
+        if own is None:
+            time.sleep(seconds)
+            return []
+        remaining = seconds
+        while True:
+            if messages := own[1]():
+                return messages
+            if remaining <= 0:
+                return []
+            step = min(INBOX_POLL_SECONDS, remaining)
+            before = time.monotonic()
+            time.sleep(step)
+            remaining -= max(step, time.monotonic() - before)
+
+    def woken_by_inbox(messages: list[dict]) -> int:
+        if not path.exists():
+            # A first watch keeps its start, so the next one still reports what GitHub had meanwhile.
+            path.write_text(json.dumps(state, ensure_ascii=False))
+        print_messages(own, messages)
+        print("After handling them, start the watch again with the same command.")
+        return 0
+
+    if own and (messages := own[1]()):
+        return woken_by_inbox(messages)
+    role_inbox_reported = set(state.get("role_inbox_reported", []))
     errors = 0
     next_stale = next_idle = 0.0 if role is None else float("inf")
     threshold = (config.watch.idle_minutes or config.watch.design_answer_minutes or config.watch.unrouted_wait_minutes
@@ -1401,6 +1497,7 @@ def watch_until_wake(args, config: Config) -> int:
                 job_stall_found = stalled_jobs(config, repo, job_runs, job_stall_reported, moment)
                 job_overrun_found = overrun_jobs(config, repo, job_runs, job_overrun_reported, moment)
             unrouted_found, waiter_found, stalled_found, stalled_current = [], [], [], None
+            role_inbox_found = []
             checked_at = time.monotonic()
             checked_stale, checked_idle = checked_at >= next_stale, checked_at >= next_idle
             if checked_stale:
@@ -1417,6 +1514,8 @@ def watch_until_wake(args, config: Config) -> int:
                 quiet += unrouted_found
                 waiter_found = missing_waiters(config, repo, waiter_reported, skip)
                 quiet += waiter_found
+                role_inbox_found = unread_roles(config, repo, role_inbox_reported) if role is None else []
+                quiet += role_inbox_found
             quiet += pr_found + wait_found + close_found + job_stall_found + job_overrun_found
             if any(wakes for _, _, wakes in found) or quiet:
                 if found:
@@ -1435,7 +1534,8 @@ def watch_until_wake(args, config: Config) -> int:
                 print(f"{errors} polls failed in a row; the watch exits without advancing its state. "
                       "Rerun the same command once fixed.")
                 return 2
-            time.sleep(min(args.interval, idle_every))
+            if messages := nap(min(args.interval, idle_every)):
+                return woken_by_inbox(messages)
             continue
         if checked_stale:
             next_stale = time.monotonic() + args.stale_every
@@ -1455,6 +1555,8 @@ def watch_until_wake(args, config: Config) -> int:
         if wakes:
             for _, line in sorted([(time_, line) for time_, line, _ in found] + [(time_, line) for time_, line, _ in quiet]):
                 print(line)
+            if own and (messages := own[1]()):
+                print_messages(own, messages)
             print(f"{len(found) + len(quiet)} items ({since} to {polled}). "
                   "After handling them, start the watch again with the same command.")
             state.pop("labels_since", None)
@@ -1466,6 +1568,7 @@ def watch_until_wake(args, config: Config) -> int:
                          design_reported=sorted(design_reported | {id_ for _, _, id_ in design_found}),
                          unrouted_reported=sorted(unrouted_reported | {id_ for _, _, id_ in unrouted_found}),
                          waiter_reported=sorted(waiter_reported | {id_ for _, _, id_ in waiter_found}),
+                         role_inbox_reported=sorted(role_inbox_reported | {id_ for _, _, id_ in role_inbox_found}),
                          wait_reported=sorted(wait_reported | {key for _, _, key in wait_found}),
                          close_reported=sorted(close_reported | {key for _, _, key in close_found}),
                          pr_reported=sorted(pr_reported | {key for _, _, key in pr_found}),
@@ -1483,6 +1586,7 @@ def watch_until_wake(args, config: Config) -> int:
             tmp.replace(path)
         if wakes:
             return 0
-        time.sleep(min(args.interval, max(0, next_stale - time.monotonic()),
-                       max(0, next_idle - time.monotonic()),
-                       *(max(0, command_due[command.run] - time.monotonic()) for command in commands)))
+        if messages := nap(min(args.interval, max(0, next_stale - time.monotonic()),
+                               max(0, next_idle - time.monotonic()),
+                               *(max(0, command_due[command.run] - time.monotonic()) for command in commands))):
+            return woken_by_inbox(messages)

@@ -2919,6 +2919,7 @@ def test_audit_thresholds_orphans_and_infrastructure_ancestor_are_conservative(t
     ["node", "--title=worker", "--require", "init.js", "/lib/tsserver.js"],
     ["node", "--inspect=9229", "--enable-source-maps", "/lib/tsserver.js"],
     ["node", "/lib/tsserver.js"], ["code-server"], ["rust-analyzer"], ["codex-x86_64-linux"],
+    ["agy"], ["/root/.local/bin/agy"], ["/root/.antigravity-hub-server/bin/2.38.0-x64/language_server"],
 ])
 def test_audit_excludes_infrastructure_by_candidate_identity(argv, tmp_path):
     processes = {1: audit_process(1, ppid=0, cpu=0), 2: audit_process(2, argv=argv)}

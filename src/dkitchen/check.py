@@ -28,9 +28,9 @@ from dkitchen import kitchens
 from dkitchen.config import FILE, Check, Config, check_section
 
 ROOT_FILES = ("README*", "LICENSE*", "COPYING*", "NOTICE*", "CHANGELOG*", "CONTRIBUTING*", "CODE_OF_CONDUCT*",
-              "SECURITY*", "CITATION*", "AGENTS.md", "CLAUDE.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "pyproject.toml",
-              "setup.py", "setup.cfg", "MANIFEST.in", "requirements*.txt", "*.lock", "Makefile", "Dockerfile",
-              "environment.yml", "tox.ini", "noxfile.py", "conftest.py")
+              "SECURITY*", "CITATION*", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "GLOSSARY.md", "GLOSSARY-MAP.md",
+              "pyproject.toml", "setup.py", "setup.cfg", "MANIFEST.in", "requirements*.txt", "*.lock", "Makefile",
+              "Dockerfile", "environment.yml", "tox.ini", "noxfile.py", "conftest.py")
 CODE = {".py", ".pyi", ".ipynb", ".sh", ".bash", ".zsh", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".c", ".cc",
         ".cpp", ".h", ".hpp", ".rs", ".go", ".java", ".r", ".jl", ".lua", ".pl", ".rb"}
 TICKET = re.compile(r"(?i)(?:^|[^a-z])(?:issue|ticket)[-_]?\d+")
@@ -38,8 +38,8 @@ VERSION = re.compile(r"(?i)(?:^|[_-])v\d+(?=$|[_.-])")
 SNAKE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
 TRAILER = re.compile(r"#?\d+\s+\S")
 EXIT = re.compile(r"(?i)(?<![\w-])exit:\s*\S")
-RULE_FILES = ("AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", "docs/agents/**/*.md", ".agents/skills/**/SKILL.md",
-              ".claude/skills/**/SKILL.md")
+RULE_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".claude/CLAUDE.md", "docs/agents/**/*.md",
+              ".agents/skills/**/SKILL.md", ".claude/skills/**/SKILL.md")
 RULE_HISTORY = "docs/agents/improve-kitchen-history.md"
 STANDARD = "docs/agents/code.md"
 PYPROJECT_TABLE = "[tool.dkitchen.check]"

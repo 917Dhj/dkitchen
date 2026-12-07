@@ -3456,6 +3456,7 @@ FIRST, SECOND = "local_11111111-aaaa", "local_22222222-bbbb"
 
 def as_session(monkeypatch, session):
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
     if session is None:
         monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID", raising=False)
     else:
@@ -3476,7 +3477,8 @@ def test_role_take_records_the_caller_and_resolves_aliases(tmp_path, monkeypatch
         assert role_main(tmp_path, monkeypatch, name) == 0
         assert capsys.readouterr().out == f"{FIRST}\n"
     assert role_main(tmp_path, monkeypatch) == 0
-    assert capsys.readouterr().out.startswith(f"总设计师\tclaude\t{FIRST}\t")
+    fields = capsys.readouterr().out.strip().split("\t")
+    assert fields[:4] == ["总设计师", "claude", FIRST, "no-waiter"] and len(fields) == 5
 
 
 def test_second_take_replaces_the_holder_and_keeps_the_first_as_previous(tmp_path, monkeypatch, capsys):
@@ -3574,7 +3576,7 @@ def test_watch_without_a_holder_or_session_runs_and_warns_once(tmp_path, monkeyp
         return [(watch.now(), "matching comment", True)] if len(calls) > 3 else []
     assert role_watch(tmp_path, monkeypatch, collect=collect) == 0
     err = capsys.readouterr().err
-    assert err.count("nobody has taken 总设计师" if session else "no Claude Code or Codex session id") == 1
+    assert err.count("nobody has taken 总设计师" if session else "no Claude Code, Antigravity (agy), or Codex session id") == 1
 
 
 ROLES_TOML = '[{}]\ndesigner = "总设计师"\nverifier = "核查"\nseparator = "："\n[{}.aliases]\n"总设计师" = ["总设计"]\n'
@@ -3606,58 +3608,51 @@ def test_stations_and_roles_together_are_refused(tmp_path):
         config.load(tmp_path)
 
 
-def fake_process(tmp_path, monkeypatch, pid, start, *, session=FIRST, record_start=None, socket=True):
-    """A Claude Code process record for `session`, and a /proc entry for `pid` started at `start` (None: not running)."""
-    from dkitchen import roles
-    proc = tmp_path / "proc"
-    monkeypatch.setattr(roles, "PROC", proc)
-    if start is not None:
-        (proc / str(pid)).mkdir(parents=True)
-        (proc / str(pid) / "stat").write_text(f"{pid} (claude code) S " + " ".join(["0"] * 18 + [start] + ["0"] * 5))
-    sessions = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
-    sessions.mkdir(parents=True, exist_ok=True)
-    path = tmp_path / f"{pid}.sock"
-    if socket:
-        path.touch()
-    (sessions / f"{pid}.json").write_text(json.dumps({
-        "pid": pid, "procStart": record_start or start or "1", "hostSessionId": session,
-        "messagingSocketPath": str(path)}))
-    return f"uds:{path}"
-
-
-def test_role_to_prints_the_socket_of_the_one_live_process(tmp_path, monkeypatch, capsys):
+def test_role_to_prints_inbox_targets_for_claude_and_agy_and_lists_waiter_status(tmp_path, monkeypatch, capsys):
+    import fcntl
+    from dkitchen import inbox
+    agy_id = "22222222-3333-4444-8555-666666666666"
     take_role(tmp_path, monkeypatch, FIRST)
-    fake_process(tmp_path, monkeypatch, 11, None)
-    fake_process(tmp_path, monkeypatch, 12, "500", record_start="400")
-    live = fake_process(tmp_path, monkeypatch, 13, "600")
-    fake_process(tmp_path, monkeypatch, 14, "700", session=SECOND)
     capsys.readouterr()
     assert role_main(tmp_path, monkeypatch, "总设计", "--to") == 0
-    assert capsys.readouterr().out == f"{live}\n"
+    assert capsys.readouterr().out == f"claude:{FIRST}\n"
     assert role_main(tmp_path, monkeypatch, "总设计") == 0
     assert capsys.readouterr().out == f"{FIRST}\n"
 
-
-@pytest.mark.parametrize("live", [0, 2])
-def test_role_to_refuses_without_exactly_one_live_process(tmp_path, monkeypatch, capsys, live):
-    take_role(tmp_path, monkeypatch, FIRST)
-    fake_process(tmp_path, monkeypatch, 20, None)
-    addresses = [fake_process(tmp_path, monkeypatch, 21 + index, str(900 + index)) for index in range(live)]
+    as_session(monkeypatch, None)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", agy_id)
+    assert role_main(tmp_path, monkeypatch, "take", "Verifier") == 0
     capsys.readouterr()
-    assert role_main(tmp_path, monkeypatch, "总设计师", "--to") == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    if live:
-        assert "2 live Claude Code processes" in captured.err and all(item in captured.err for item in addresses)
-    else:
-        assert f"总设计师 is held by {FIRST}, but no live Claude Code process has it on this host" in captured.err
+    assert role_main(tmp_path, monkeypatch, "Verifier", "--to") == 0
+    assert capsys.readouterr().out == f"agy:{agy_id}\n"
+
+    # Hold the agy session's inbox lock to verify `waiting` vs `no-waiter` in `ding role` listing.
+    _, lock, _ = inbox.paths(agy_id)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        assert role_main(tmp_path, monkeypatch) == 0
+        lines = {row.split("\t")[0]: row.split("\t") for row in capsys.readouterr().out.splitlines()}
+    assert lines["总设计师"][:4] == ["总设计师", "claude", FIRST, "no-waiter"]
+    assert lines["Verifier"][:4] == ["Verifier", "agy", agy_id, "waiting"]
 
 
-def test_role_to_refuses_a_live_process_without_its_socket(tmp_path, monkeypatch, capsys):
+def test_role_handover_between_claude_and_agy_stops_old_watch(tmp_path, monkeypatch, capsys):
+    agy_id = "33333333-4444-4555-8666-777777777777"
     take_role(tmp_path, monkeypatch, FIRST)
-    fake_process(tmp_path, monkeypatch, 30, "100", socket=False)
-    assert role_main(tmp_path, monkeypatch, "总设计", "--to") == 1
-    assert "has no socket" in capsys.readouterr().err
+    polls = []
+
+    def collect(*args, **kwargs):
+        if not polls:
+            as_session(monkeypatch, None)
+            monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", agy_id)
+            assert role_main(tmp_path, monkeypatch, "take", "总设计师") == 0
+            as_session(monkeypatch, FIRST)
+        polls.append(1)
+        return []
+
+    assert role_watch(tmp_path, monkeypatch, collect=collect) == 3
+    assert f"role 总设计师 is held by {agy_id} since" in capsys.readouterr().out
 
 
 def test_role_to_prints_a_codex_holders_thread_id(tmp_path, monkeypatch, capsys):
@@ -3668,11 +3663,28 @@ def test_role_to_prints_a_codex_holders_thread_id(tmp_path, monkeypatch, capsys)
     capsys.readouterr()
     assert role_main(tmp_path, monkeypatch, "总设计", "--to") == 0
     assert capsys.readouterr().out == f"{thread}\n"
+    assert role_main(tmp_path, monkeypatch) == 0
+    assert capsys.readouterr().out.strip().split("\t")[:4] == ["总设计师", "codex", thread, "codex"]
 
 
 def test_role_to_without_a_holder_exits_nonzero(tmp_path, monkeypatch, capsys):
     assert role_main(tmp_path, monkeypatch, "Verifier", "--to") == 1
     assert "nobody has taken Verifier" in capsys.readouterr().err
+
+
+def test_rule_notify_role_delivers_to_standing_role_and_fails_before_posting_when_missing(ruling, monkeypatch, capsys):
+    agy_id = "44444444-5555-4666-8777-888888888888"
+    assert ruling.run([], "--notify-role", "总编排") == 1
+    assert "nobody has taken 总编排" in capsys.readouterr().err
+    assert ruling.calls == [] and ruling.sends == []
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", agy_id)
+    assert ding.main(["role", "take", "总编排"]) == 0
+    capsys.readouterr()
+
+    assert ruling.run([comment_pages(), (0, URL + "\n")], "--notify-role", "总编排") == 0
+    assert len(ruling.calls) == 2
+    assert ruling.sends and ruling.sends[0][1] == f"agy:{agy_id}"
 
 
 # A kitchen in its own repo, apart from the code repo

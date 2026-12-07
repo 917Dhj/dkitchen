@@ -154,7 +154,15 @@ def test_rendered_kitchen_has_no_markers_and_no_broken_links(tmp_path, templates
     result = subprocess.run([sys.executable, str(RENDER), "--templates", templates, "--modules", modules, "--out", str(out)],
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert "## AGENTS.md" in result.stdout and "## CLAUDE.md" in result.stdout and "module:" not in result.stdout
+    assert "## AGENTS.md" in result.stdout and "## CLAUDE.md" in result.stdout and "## GEMINI.md" in result.stdout
+    assert "module:" not in result.stdout
+    agents_section = result.stdout.split("## AGENTS.md", 1)[1].split("## CLAUDE.md", 1)[0]
+    claude_section = result.stdout.split("## CLAUDE.md", 1)[1].split("## GEMINI.md", 1)[0]
+    gemini_section = result.stdout.split("## GEMINI.md", 1)[1]
+    assert "**Watch**:" not in agents_section and "**Inbox**:" not in agents_section and "Execution boundaries" not in agents_section
+    # The watch also reads the session's inbox, so standing roles get no separate inbox rule.
+    assert "@AGENTS.md" in claude_section and "**Watch**:" in claude_section and "**Inbox**:" not in claude_section
+    assert "@AGENTS.md" not in gemini_section and "**Watch**:" in gemini_section and "**Inbox**:" not in gemini_section
     for path in out.glob("*.md"):
         text = path.read_text()
         assert "module:" not in text, path
@@ -198,6 +206,12 @@ def test_plugin_lists_every_skill_under_its_own_name():
         assert re.search(rf"^name: {re.escape(folder.rsplit('/', 1)[1])}$", text, flags=re.M), folder
     version = re.search(r'^version = "(.+)"$', (ROOT / "pyproject.toml").read_text(), flags=re.M).group(1)
     assert json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["version"] == version
+    agy_manifest = json.loads((ROOT / ".antigravity-plugin/plugin.json").read_text())
+    assert agy_manifest["name"] == "dkitchen"
+    assert agy_manifest["version"] == version
+    assert agy_manifest["description"].strip()
+    assert (ROOT / agy_manifest["logo"]).is_file()
+    assert 1 <= len(agy_manifest.get("suggestedPrompts", [])) <= 3
 
 
 def test_rendering_every_folder_installs_every_template_once(tmp_path):

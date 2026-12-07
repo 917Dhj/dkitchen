@@ -184,14 +184,14 @@ Run from the repo root. `SINCE` is the window's start, as `YYYY-MM-DDT00:00:00Z`
 
 - **Extra evidence sources**: anything else that records what went wrong in this repo, with the command that reads it, such as run summaries or a cost ledger.
 - **Keep-cost meters**: the repo's meters for source 10 beyond the general ones, and a threshold for each meter, general ones included, each with its command and unit.
-- **Rule files and checks for step 6**: `AGENTS.md`, `CLAUDE.md`, the files in `docs/agents/`, and the checks in `[check]` of `.dkitchen.toml`, plus any guards in the repo's own code that stop runs, and the repo's own tools (the subcommands of its tools command).
+- **Rule files and checks for step 6**: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, the files in `docs/agents/`, and the checks in `[check]` of `.dkitchen.toml`, plus any guards in the repo's own code that stop runs, and the repo's own tools (the subcommands of its tools command).
 - **Where each rung lands**:
 
   | Rung | Target |
   | --- | --- |
   | Check | a script in the tools area, listed in `[check] commands`; a merge gate in `[merge]` |
   | Tool | a command in the tools area; `ding`, through a dkitchen issue, when any kitchen could use it |
-  | Text | judgement on code: `docs/agents/reviewing.md`; a recurring situation: a row of known situations in `docs/agents/roles.md`; how a mechanism behaves: beside the module, in its docstring or docs, not in a rule file; otherwise the `docs/agents/` file that owns the topic; `AGENTS.md` and `CLAUDE.md` take pointers only |
+  | Text | judgement on code: `docs/agents/reviewing.md`; a recurring situation: a row of known situations in `docs/agents/roles.md`; how a mechanism behaves: beside the module, in its docstring or docs, not in a rule file; otherwise the `docs/agents/` file that owns the topic; `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` take pointers only |
 
 - **Conventions**: the language to report in, who approves merging rule files, and anything else the user set for these passes.
 

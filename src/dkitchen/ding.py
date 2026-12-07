@@ -629,20 +629,23 @@ def normalize_target(target: str | None, issue: int | None) -> str | None:
     return target
 
 
-def resolve_target(target: str | None, issue: int | None, path: str | None) -> str:
+def resolve_target(target: str | None, issue: int | None, path: str | None, *, role: str | None = None) -> str:
+    if role is not None:
+        from dkitchen import config, roles
+        return roles.target(role, config.load())
     target = normalize_target(target, issue)
     if target and (inbox.is_target(target) or target.startswith("local_")):
-        return inbox.target(inbox.bare(target))
+        return inbox.target(target)
     try:
         thread_id = str(UUID(target))
     except (ValueError, TypeError, AttributeError):
         pass
     else:
-        # A bare UUID is a Codex thread unless a Claude Code waiter has run under it or recorded it as its transcript.
+        # A bare UUID is a Codex thread unless an inbox waiter has run under it or recorded it as its transcript.
         if inbox.paths(thread_id)[2].exists():
-            return inbox.target(thread_id)
+            return inbox.target(thread_id, inbox.session_kind(thread_id))
         session = inbox.by_transcript(thread_id)
-        return inbox.target(session) if session else thread_id
+        return inbox.target(session, inbox.session_kind(session)) if session else thread_id
     if target and (match := re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target)):
         return issue_session(int(match[2]), path, repo=match[1])
     with app_server(socket_path(path)) as call:
@@ -1070,14 +1073,14 @@ def infrastructure_process(argv: list[str]) -> bool:
         return (no_session or forwarding) and destination
     return (name.startswith("tmux:") or name in {
         "tmux", "sshd", "autossh", "cloudflared", "codex", "codex.js", "codex.py",
-        "claude", "claude.js", "code", "code-server", "vscode-server", "server-main.js",
+        "claude", "claude.js", "agy", "language_server", "code", "code-server", "vscode-server", "server-main.js",
         "vim", "nvim", "emacs", "zed", "sublime_text", "idea", "pycharm",
         "clangd", "gopls", "rust-analyzer", "pylsp", "pyright", "pyright-langserver",
         "pyright-langserver.js", "tsserver", "tsserver.js", "typescript-language-server",
         "eslintServer.js", "vscode-json-languageserver", "yaml-language-server",
     } or bool(re.fullmatch(r"codex-[A-Za-z0-9_-]+", name))
         or (name == "cli.js" and "claude-code" in Path(program).parts)
-        or bool({".vscode-server", ".vscode-remote"}.intersection(Path(program).parts)))
+        or bool({".vscode-server", ".vscode-remote", ".antigravity-hub-server"}.intersection(Path(program).parts)))
 
 
 def tmux_panes() -> dict[int, dict]:
@@ -1236,21 +1239,37 @@ def nonnegative_number(value: str) -> float:
 CLAUDE_BOARD_HOURS = 24  # a Claude Code session without a waiter stays on the board this long after its last activity
 
 
+def standing_holder_ids() -> set[str]:
+    """Session ids currently holding a standing role in any repository on this host, so `board --all` hides them too."""
+    try:
+        from dkitchen import roles
+        return roles.all_holder_ids()
+    except (OSError, ValueError):
+        return set()
+
+
 def claude_rows(roots: list[Path], *, all_threads: bool) -> list[tuple[list[str], str]]:
-    """Board rows, each with its claimed ticket, for Claude Code sessions that keep a ding inbox: waiting now, or
-    active within a day."""
+    """Board rows, each with its claimed ticket, for executor inbox sessions: waiting now, or active within a day.
+
+    Pure standing role holders (no claimed ticket) are listed by `ding role`, not on the executor board.
+    """
     rows = []
     cutoff = time.time_ns() - CLAUDE_BOARD_HOURS * 3600e9
+    standing_ids = standing_holder_ids()
     for entry in inbox.sessions():
         cwd = entry.get("cwd")
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            continue
+        if entry["id"] in standing_ids and not entry.get("ticket"):
             continue
         if not (entry["listening"] or entry["last_activity_ns"] >= cutoff):
             continue
         if not (all_threads or any(Path(cwd).resolve().is_relative_to(root) for root in roots)):
             continue
-        reply = inbox.last_reply(entry.get("transcript_id") or "")
-        rows.append(([inbox.target(entry["id"]), cwd, inbox.status(entry)["type"], inbox.target(entry["id"]),
+        kind = entry.get("kind") if entry.get("kind") in inbox.PREFIXES else "claude"
+        session_target = inbox.target(entry["id"], kind)
+        reply = inbox.entry_last_reply(entry)
+        rows.append(([session_target, cwd, inbox.status(entry)["type"], session_target,
                       " ".join(reply_head(reply).splitlines()) if reply else ""], entry.get("ticket") or ""))
     return rows
 
@@ -1673,20 +1692,26 @@ def send_task(args) -> int:
     record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with writer(record, blocking=True):
         record.chmod(0o600)
+    role_name = getattr(args, "role", None)
     event = {
         "event": "send_intent", "client_message_id": str(uuid4()), "sender": args.sender,
-        "target": args.thread_id if args.issue is None else f"#{args.issue}",
+        "target": f"role:{role_name}" if role_name is not None else (
+            args.thread_id if args.issue is None else f"#{args.issue}"),
         "thread_id": None, "message": args.message, "outcome": "failed", "error": None,
     }
     modes = {name: True for name in ("steer", "supersede", "interrupt") if getattr(args, name, False)}
     event.update(modes)
     path = None
     try:
-        event["target"] = normalize_target(args.thread_id, args.issue)
-        event["thread_id"] = resolve_target(event["target"], None, args.socket)
+        if role_name is not None:
+            event["thread_id"] = resolve_target(None, None, args.socket, role=role_name)
+        else:
+            event["target"] = normalize_target(args.thread_id, args.issue)
+            event["thread_id"] = resolve_target(event["target"], None, args.socket)
         if inbox.is_target(event["thread_id"]):
             if modes.get("interrupt"):
-                raise ValueError("--interrupt cannot stop a Claude Code session's turn; send without it")
+                name = inbox.label(inbox.kind_of(event["thread_id"]))
+                raise ValueError(f"--interrupt cannot stop a {name} session's turn; send without it")
         else:
             path = socket_path(args.socket)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -1735,9 +1760,10 @@ def send_task(args) -> int:
 
 
 def send_to_inbox(args, event: dict, record: Path, modes: dict) -> int:
-    """Deliver to a Claude Code session's inbox; succeed only when its waiter is there to read it."""
+    """Deliver to an inbox-backed session (Claude Code or Antigravity); succeed only when its waiter is listening."""
     if modes.get("steer"):
-        print("ding: a Claude Code session reads its inbox between turns; --steer queues the message there",
+        name = inbox.label(inbox.kind_of(event["thread_id"]))
+        print(f"ding: a {name} session reads its inbox between turns; --steer queues the message there",
               file=sys.stderr)
     try:
         delivery = inbox.deliver(event["thread_id"], args.message, args.sender,
@@ -1931,10 +1957,11 @@ def launch_task(args, command: list[str]) -> int:
         raise ValueError("launch name must be 1-64 letters, digits, underscores or hyphens, starting with a letter or digit")
     caller = inbox.current_session()
     if caller is None:
-        raise ValueError("launch must run inside a Codex session (CODEX_THREAD_ID) or a Claude Code session "
-                         "(CLAUDE_CODE_SESSION_ID), which it wakes when the task exits")
+        raise ValueError("launch must run inside a Codex session (CODEX_THREAD_ID), a Claude Code session "
+                         "(CLAUDE_CODE_SESSION_ID), or an Antigravity session (ANTIGRAVITY_CONVERSATION_ID), "
+                         "which it wakes when the task exits")
     kind, caller_id = caller
-    thread_id = caller_id if kind == "codex" else inbox.target(caller_id)
+    thread_id = caller_id if kind == "codex" else inbox.target(caller_id, kind)
     tmux = shutil.which("tmux")
     if tmux is None:
         raise ValueError("tmux executable not found in the caller's PATH")
@@ -1995,7 +2022,7 @@ def launch_task(args, command: list[str]) -> int:
     if result.returncode:
         raise ValueError(f"tmux launch failed: {result.stderr.strip() or result.returncode}")
     print(f"ding: created ding-{args.name}/{args.name}; log: {log}; record: {record}")
-    if kind == "claude" and inbox.listener(caller_id) is None:
+    if kind in inbox.PREFIXES and inbox.listener(caller_id) is None:
         print("ding: the exit wake goes to this session's inbox; keep `ding inbox --wait` running as a background "
               "task to receive it", file=sys.stderr)
     return 0
@@ -2009,24 +2036,33 @@ def status_block(settings) -> str:
 
 
 def show_claude(args) -> int:
-    """`read`, `status`, and `info` for a Claude Code session, from its inbox record and transcript."""
+    """`read`, `status`, and `info` for a Claude Code or Antigravity session, from its inbox record and transcript."""
     session_id = inbox.bare(args.thread_id)
+    kind = inbox.kind_of(args.thread_id) or inbox.session_kind(session_id)
+    name = inbox.label(kind)
     if args.action == "rename":
-        raise ValueError(f"rename works on Codex sessions only; rename the Claude Code session {session_id} "
-                         "in Claude Code itself")
+        raise ValueError(f"rename works on Codex sessions only; rename the {name} session {session_id} "
+                         f"in {name} itself")
     if not inbox.known(session_id):
-        raise ValueError(f"no inbox or record for Claude Code session {session_id} on this host")
+        raise ValueError(f"no inbox or record for {name} session {session_id} on this host")
     entry = inbox.session(session_id)
+    entry_kind = entry.get("kind") if entry.get("kind") in inbox.PREFIXES else kind
+    name = inbox.label(entry_kind)
     if args.action in {"status", "info"}:
         print(json.dumps(inbox.status(entry) if args.action == "status" else inbox.describe(entry),
                          ensure_ascii=False))
         return 0
-    if not entry.get("transcript_id"):
-        raise NoFinalReply(f"no transcript recorded for Claude Code session {session_id}: "
-                           "it records one when it first runs `ding inbox --wait`")
-    reply = inbox.last_reply(entry["transcript_id"])
+    if entry_kind == "agy":
+        reply = inbox.agy_last_reply(session_id, entry.get("app_data_dir"))
+    else:
+        if not entry.get("transcript_id"):
+            raise NoFinalReply(f"no transcript recorded for {name} session {session_id}: "
+                               "it records one when it first runs `ding inbox --wait`")
+        reply = inbox.last_reply(entry["transcript_id"])
     if reply is None:
-        raise NoFinalReply(f"no assistant reply found in the transcript of Claude Code session {session_id}")
+        hint = (" (ding reads Antigravity's internal transcript, whose place or format may have changed; "
+                "read the reply in agy itself)" if entry_kind == "agy" else "")
+        raise NoFinalReply(f"no assistant reply found in the transcript of {name} session {session_id}{hint}")
     print(reply_head(reply) if args.head else reply)
     return 0
 
@@ -2036,7 +2072,7 @@ def claim_task(args) -> int:
     from dkitchen import config, copies
     settings = config.load()
     caller = inbox.current_session()
-    if caller is None:
+    if caller is None or caller[0] not in {"codex", "claude"}:
         raise ValueError("claim must run inside the executor's own session: a Codex session (CODEX_THREAD_ID) "
                          "or a Claude Code session (CLAUDE_CODE_SESSION_ID)")
     kind, session_id = caller
@@ -2141,8 +2177,11 @@ def main(argv=None) -> int:
             sub.add_argument("name", help="Name of the dedicated ding-NAME tmux session and its first window")
         else:
             target = sub.add_mutually_exclusive_group(required=True)
-            target.add_argument("thread_id", nargs="?", help="Session UUID, exact name, '#NUMBER', OWNER/REPO#NUMBER, or GitHub issue/pull URL")
+            target.add_argument("thread_id", nargs="?", help="Session UUID, claude:<id>, agy:<id>, exact name, '#NUMBER', OWNER/REPO#NUMBER, or GitHub issue/pull URL")
             target.add_argument("--issue", type=int, help="Issue's latest owner line, or its unique Codex session")
+            if action != "rename":
+                target.add_argument("--role", metavar="NAME",
+                                    help="Standing role held by a session (`ding role take NAME`), aliases included")
         sub.add_argument("--socket", help="Existing local App Server Unix socket path")
         if action == "read":
             sub.add_argument("--head", action="store_true", help="Print only the first paragraph of the final reply")
@@ -2192,11 +2231,11 @@ def main(argv=None) -> int:
     sub.add_argument("--comment", help="Comment to leave when closing")
     sub.add_argument("--dry-run", action="store_true", help="Print what would be closed and removed; change nothing")
     sub.add_argument("--socket", help="Existing local App Server Unix socket path")
-    sub = commands.add_parser("inbox", help="Print a Claude Code session's unread messages; --wait blocks until one arrives",
-                              description="Messages ding sends to a Claude Code session wait in its inbox. Keep "
-                                          "`ding inbox --wait` running as a background task: it exits when messages "
-                                          "arrive, which wakes the session; start it again after handling them.")
-    sub.add_argument("session", nargs="?", help="Claude Code session id (default: the calling session)")
+    sub = commands.add_parser("inbox", help="Print a Claude Code or Antigravity (agy) session's unread messages; --wait blocks until one arrives",
+                              description="Messages ding sends to a Claude Code or Antigravity (agy) session wait in "
+                                          "its inbox. Keep `ding inbox --wait` running as a background task: it exits "
+                                          "when messages arrive, which wakes the session; start it again after handling them.")
+    sub.add_argument("session", nargs="?", help="Session id (claude:<id>, agy:<id>, or bare id; default: the calling session)")
     reading = sub.add_mutually_exclusive_group()
     reading.add_argument("--wait", action="store_true", help="Wait for a message; hold the session's listener lock")
     reading.add_argument("--all", action="store_true", help="Print every message, read or not, and mark nothing")
@@ -2360,18 +2399,17 @@ def main(argv=None) -> int:
                                           "(default ~/.config/dkitchen/kitchens.toml).")
     sub.add_argument("words", nargs="*", metavar="[link CODE_CHECKOUT]")
     sub = commands.add_parser("role", help="Record or print which session holds each role, by session id",
-                              description="ding role: list every role with a holder (role, kind, id, since). "
+                              description="ding role: list every role with a holder (role, kind, id, status, since). "
                                           "ding role NAME: print only NAME's holder id; exit 1 when nobody holds it. "
-                                          "ding role NAME --to: print the address that reaches the holder now, for "
-                                          "SendMessage's to: uds:<socket> of its one live Claude Code process, or "
-                                          "a Codex thread id; exit 1 when there is none or more than one. "
+                                          "ding role NAME --to: print the `ding send` target that reaches the holder "
+                                          "(claude:<id>, agy:<id>, or Codex thread id). "
                                           "ding role take NAME: record this session as NAME's holder; run it inside "
                                           "that session. NAME is the orchestrator, a designer line, or the verifier, aliases included. "
                                           "Records are per repository, on this host, under "
                                           "~/.local/state/ding/roles/OWNER-REPO.jsonl.")
     sub.add_argument("words", nargs="*", metavar="[take] NAME")
-    sub.add_argument("--to", action="store_true", help="Print the address that reaches NAME's holder now, "
-                                                       "looked up fresh; never store it")
+    sub.add_argument("--to", action="store_true", help="Print the `ding send` target that reaches NAME's holder "
+                                                       "(claude:<id>, agy:<id>, or Codex thread id)")
     sub = commands.add_parser(
         "rule", help="Post the designer's ruling on a ticket after checking it, and tell a session",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2392,17 +2430,19 @@ def main(argv=None) -> int:
                "  ding rule 42 reply.md --reply-to https://github.com/o/r/issues/42#issuecomment-123 --notify '#42'\n"
                "  gh api repos/o/r/issues/42 --jq .body > base.md   # take the baseline, edit a copy, then:\n"
                "  ding rule 42 new-body.md --edit-body --base base.md\n"
-               "  ding rule 42 reply.md --no-notify   # an actionable ruling meant for the orchestrator\n"
-               "--notify takes what `ding send` takes: a Codex session (UUID, name), '#N', or a ticket URL, which\n"
-               "also reach a Claude Code executor's inbox. A SendMessage address (uds:, bridge:, did:) is refused;\n"
-               "tell those sessions with SendMessage after the URL is printed.")
+               "  ding rule 42 reply.md --notify-role Orchestrator   # an actionable ruling meant for the orchestrator\n"
+               "--notify takes what `ding send` takes: a Codex session (UUID, name), claude:<id>, agy:<id>, '#N', or\n"
+               "a ticket URL, which also reaches a Claude Code executor's inbox; --notify-role takes a standing role.\n"
+               "A SendMessage address (uds:, bridge:, did:) is refused before posting; use --notify-role instead.")
     sub.add_argument("ticket", type=int, help="Ticket number")
     sub.add_argument("draft", help="Draft file (UTF-8): the comment, or with --edit-body the new ticket body")
     sub.add_argument("--reply-to", help="Comment answered, as its link or id; stops when later comments exist")
     sub.add_argument("--force", action="store_true", help="With --reply-to: post although later comments exist")
     tell = sub.add_mutually_exclusive_group()
-    tell.add_argument("--notify", help="Session to tell, as for `ding send` (UUID, name, '#N', ticket URL); "
+    tell.add_argument("--notify", help="Session to tell, as for `ding send` (UUID, claude:<id>, agy:<id>, name, '#N', ticket URL); "
                                        "default for a type in [rule] notify_types: '#N'")
+    tell.add_argument("--notify-role", metavar="NAME",
+                      help="Standing role to tell, resolved via `ding role` before posting")
     tell.add_argument("--no-notify", action="store_true",
                       help="Tell nobody, although the type notifies the ticket's executor by default")
     sub.add_argument("--edit-body", action="store_true", help="Replace the ticket body, not add a comment; needs --base")
@@ -2602,19 +2642,28 @@ def main(argv=None) -> int:
             return getattr(copies, args.action)(args, config.load())
         if args.action == "inbox":
             session = args.session
+            kind = None
             if session is None:
                 caller = inbox.current_session()
-                if caller is None or caller[0] != "claude":
-                    raise ValueError("inbox needs a Claude Code session id outside a Claude Code session")
-                session = caller[1]
-            return inbox.wait(inbox.bare(session), block=args.wait, show_all=args.all)
+                if caller is None or caller[0] not in inbox.PREFIXES:
+                    raise ValueError("inbox needs a session id outside a Claude Code or Antigravity (agy) session")
+                kind, session = caller
+            return inbox.wait(session, block=args.wait, show_all=args.all, kind=kind)
+        if args.action == "send" and args.sender is None:
+            try:
+                from dkitchen import config, roles
+                args.sender = roles.current_role(config.load())
+            except (OSError, ValueError, RuntimeError):
+                pass
         if args.action in {"send", "run"}:
             args.message = message_text(args.message, args.message_file, args.sender)
         if args.action == "send":
             if args.supersede and args.sender is None:
                 parser.error("--supersede needs --from, to tell whose queued messages to delete")
             return send_task(args)
-        args.thread_id = resolve_target(args.thread_id, args.issue, args.socket)
+        role_name = getattr(args, "role", None)
+        args.thread_id = (resolve_target(args.thread_id, args.issue, args.socket, role=role_name)
+                          if role_name is not None else resolve_target(args.thread_id, args.issue, args.socket))
         if args.action == "run":
             return run_task(args, command)
         if inbox.is_target(args.thread_id):

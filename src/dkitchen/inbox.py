@@ -1,16 +1,17 @@
-"""File inboxes for Claude Code sessions.
+"""File inboxes for Claude Code and Antigravity (agy) sessions.
 
-`ding` cannot push a message into a Claude Code session, so the session pulls: it keeps `ding inbox --wait` running
-as a background task, and Claude Code wakes the session when that task exits. Senders append to the session's inbox
-file; the waiter prints unread messages, marks them read, and exits.
+`ding` cannot push a message into a Claude Code or Antigravity session, so the session pulls: it keeps
+`ding inbox --wait` running as a background task, and the host wakes the session when that task exits. Senders append
+to the session's inbox file; the waiter prints unread messages, marks them read, and exits.
 
 Each session has, under ``$XDG_STATE_HOME/ding/inbox`` (default ``~/.local/state/ding/inbox``):
 
 - ``<id>.jsonl``: append-only events: ``message``, ``read`` (ids the waiter printed), ``withdrawn`` (ids a sender
   superseded before they were read).
 - ``<id>.lock``: held with ``flock`` by the live waiter, so liveness needs no pid check.
-- ``<id>.waiter.json``: what the session recorded: the ticket it claimed and when, and its latest waiter's pid,
-  transcript id, working directory, start, last heartbeat, and stop.
+- ``<id>.waiter.json``: what the session recorded: its kind (``claude`` or ``agy``), the ticket it claimed and when,
+  and its latest waiter's pid, transcript id (Claude) or app_data_dir (agy), working directory, start, last heartbeat,
+  and stop.
 """
 
 from __future__ import annotations
@@ -21,12 +22,15 @@ import os
 import re
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
 PREFIX = "claude:"
+AGY_PREFIX = "agy:"
+PREFIXES = {"claude": PREFIX, "agy": AGY_PREFIX}
+LABELS = {"claude": "Claude Code", "agy": "Antigravity"}
 ACTIVE_MINUTES = 30  # a Claude owner without a waiter still counts as working this long after its last read
 HEARTBEAT_SECONDS = 60  # how often a live waiter stamps its record, so a killed waiter's last moment is known
 STAMPS = ("claimed_ns", "started_ns", "seen_ns", "stopped_ns")  # moments the session had, or took, a waiter
@@ -41,39 +45,129 @@ def valid_id(value: str) -> bool:
     return bool(SESSION_ID.fullmatch(value))
 
 
+PROC = Path("/proc")
+
+
+def _process_kind(argv: list[str]) -> str | None:
+    """Which agent host a process command line belongs to, or None."""
+    if not argv:
+        return None
+    names = [Path(part).name for part in argv[:4] if part and not part.startswith("-")]
+    if any(name in {"codex", "codex.js", "codex.py"} or re.fullmatch(r"codex-[A-Za-z0-9_-]+", name) for name in names):
+        return "codex"
+    if any(name in {"agy", "antigravity"} for name in names) or (
+        names and names[0] == "language_server" and any("antigravity" in part.lower() for part in argv)
+    ):
+        return "agy"
+    if any(name in {"claude", "claude.js"} for name in names) or any(
+        "claude-code" in part or "ccd-cli" in part for part in argv[:4]
+    ):
+        return "claude"
+    return None
+
+
+def _ancestor_kind(candidates: set[str], *, pid: int | None = None, proc: Path | None = None) -> str | None:
+    """Nearest ancestor process matching one of `candidates`, to break ties when a shell inherits stale env vars."""
+    proc = PROC if proc is None else proc
+    current = os.getpid() if pid is None else pid
+    seen: set[int] = set()
+    while current > 1 and current not in seen:
+        seen.add(current)
+        try:
+            stat = (proc / str(current) / "stat").read_text(encoding="utf-8", errors="replace")
+            raw = (proc / str(current) / "cmdline").read_bytes()
+        except OSError:
+            break
+        argv = [part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part]
+        kind = _process_kind(argv)
+        if kind in candidates:
+            return kind
+        fields = stat.rsplit(")", 1)[-1].split()
+        if len(fields) < 2 or not fields[1].isdigit():
+            break
+        current = int(fields[1])
+    return None
+
+
 def current_session(environ: dict | None = None) -> tuple[str, str] | None:
-    """The calling session as (kind, id): ("codex", thread id) or ("claude", session id); None outside both."""
-    environ = os.environ if environ is None else environ
+    """The calling session as (kind, id): ("codex", thread id), ("claude", session id), or ("agy", conversation id)."""
+    from_os = environ is None
+    environ = os.environ if from_os else environ
+    found: dict[str, str] = {}
     try:
-        return "codex", str(UUID(environ.get("CODEX_THREAD_ID", "")))
+        found["codex"] = str(UUID(environ.get("CODEX_THREAD_ID", "")))
     except ValueError:
         pass
     for key in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
         value = environ.get(key, "").strip()
         if value and valid_id(value):
-            return "claude", value
+            found["claude"] = value
+            break
+    try:
+        found["agy"] = str(UUID(environ.get("ANTIGRAVITY_CONVERSATION_ID", "")))
+    except ValueError:
+        pass
+    if not found:
+        return None
+    if len(found) > 1 and from_os:
+        nearest = _ancestor_kind(set(found))
+        if nearest is not None:
+            return nearest, found[nearest]
+    for kind in ("codex", "claude", "agy"):
+        if kind in found:
+            return kind, found[kind]
+    return None
+
+
+def kind_of(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    for kind, prefix in PREFIXES.items():
+        if value.startswith(prefix):
+            return kind
     return None
 
 
 def is_target(value: object) -> bool:
-    return isinstance(value, str) and value.startswith(PREFIX)
+    return kind_of(value) is not None
 
 
-def target(session_id: str) -> str:
+def label(kind: str | None) -> str:
+    return LABELS.get(kind or "claude", "Claude Code")
+
+
+def target(session_id: str, kind: str | None = None) -> str:
+    inferred = kind_of(session_id)
+    if inferred is not None:
+        session_id = bare(session_id)
+        kind = kind or inferred
+    kind = kind or "claude"
+    if kind not in PREFIXES:
+        raise ValueError(f"unsupported inbox session kind: {kind!r}")
     if not valid_id(session_id):
-        raise ValueError(f"not a Claude Code session id: {session_id!r}")
-    return PREFIX + session_id
+        raise ValueError(f"not a {label(kind)} session id: {session_id!r}")
+    return PREFIXES[kind] + session_id
 
 
 def bare(value: str) -> str:
-    return value[len(PREFIX):] if is_target(value) else value
+    kind = kind_of(value)
+    return value[len(PREFIXES[kind]):] if kind is not None else value
+
+
+def session_kind(session_id: str, root: Path | None = None, *, default: str = "claude") -> str:
+    kind = kind_of(session_id)
+    if kind is not None:
+        return kind
+    stored = recorded(session_id, root).get("kind")
+    return stored if stored in PREFIXES else default
 
 
 def paths(session_id: str, root: Path | None = None) -> tuple[Path, Path, Path]:
     root = root or state_root()
+    kind = kind_of(session_id)
     session_id = bare(session_id)
     if not valid_id(session_id):
-        raise ValueError(f"not a Claude Code session id: {session_id!r}")
+        raise ValueError(f"not a {label(kind)} session id: {session_id!r}")
     return root / f"{session_id}.jsonl", root / f"{session_id}.lock", root / f"{session_id}.waiter.json"
 
 
@@ -273,8 +367,9 @@ def status(entry: dict, now_ns: int | None = None) -> dict:
 
 
 def describe(entry: dict, now_ns: int | None = None) -> dict:
-    """What `ding info` prints for a Claude Code session; `name` is None, since ding cannot see the title."""
-    return {"id": target(entry["id"]), "name": None, "cwd": entry.get("cwd"), "status": status(entry, now_ns),
+    """What `ding info` prints for an inbox session; `name` is None, since ding cannot see the title."""
+    kind = entry.get("kind") if entry.get("kind") in PREFIXES else "claude"
+    return {"id": target(entry["id"], kind), "name": None, "cwd": entry.get("cwd"), "status": status(entry, now_ns),
             "ticket": entry.get("ticket"), "transcript_id": entry.get("transcript_id")}
 
 
@@ -285,6 +380,30 @@ def transcript(transcript_id: str, home: Path | None = None) -> Path | None:
     base = home or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     found = sorted((base / "projects").glob(f"*/{transcript_id}.jsonl"), key=lambda path: path.stat().st_mtime)
     return found[-1] if found else None
+
+
+def agy_transcript(session_id: str, app_data_dir: str | Path | None = None) -> Path | None:
+    """The Antigravity (agy) transcript file for this conversation id, checking recorded and default app data dirs."""
+    session_id = bare(session_id)
+    if not session_id or not valid_id(session_id):
+        return None
+    roots: list[Path] = []
+    if app_data_dir:
+        roots.append(Path(app_data_dir))
+    else:
+        env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+        if env_dir:
+            roots.append(Path(env_dir))
+        roots.extend([Path.home() / ".gemini/antigravity-cli", Path.home() / ".gemini/antigravity"])
+    seen: set[Path] = set()
+    for base in roots:
+        if base in seen:
+            continue
+        seen.add(base)
+        path = base / "brain" / session_id / ".system_generated/logs/transcript.jsonl"
+        if path.is_file():
+            return path
+    return None
 
 
 def _lines_backwards(path: Path, chunk: int = 1 << 16) -> Iterator[bytes]:
@@ -326,6 +445,38 @@ def last_reply(transcript_id: str, home: Path | None = None) -> str | None:
     return None
 
 
+def agy_last_reply(session_id: str, app_data_dir: str | Path | None = None) -> str | None:
+    """The text of an Antigravity (agy) transcript's last PLANNER_RESPONSE that has content.
+
+    Best effort: the transcript under `brain/<id>/.system_generated/logs/` is Antigravity's internal log, not a
+    published interface. When its place or format changes, this returns None and `ding read` says it found no reply;
+    nothing else in ding depends on it."""
+    path = agy_transcript(session_id, app_data_dir)
+    if path is None:
+        return None
+    for line in _lines_backwards(path):
+        if b'"PLANNER_RESPONSE"' not in line:
+            continue
+        try:
+            event = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "PLANNER_RESPONSE":
+            continue
+        content = event.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+    return None
+
+
+def entry_last_reply(entry: dict) -> str | None:
+    """The last assistant reply for an inbox session record, dispatching on its kind."""
+    kind = entry.get("kind") if entry.get("kind") in PREFIXES else "claude"
+    if kind == "agy":
+        return agy_last_reply(entry["id"], entry.get("app_data_dir"))
+    return last_reply(entry.get("transcript_id") or "")
+
+
 def by_transcript(transcript_id: str, root: Path | None = None) -> str | None:
     """The session whose waiter recorded this transcript id, newest first."""
     root = root or state_root()
@@ -356,12 +507,82 @@ def render(messages: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
+def _waiter_kind(session_id: str, kind: str | None, root: Path | None, environ: dict) -> str:
+    """The kind a waiter records for this session: given, prefixed, recorded, or the caller's when it is the caller."""
+    resolved = kind or kind_of(session_id)
+    if resolved is not None:
+        return resolved
+    session_id = bare(session_id)
+    stored = recorded(session_id, root).get("kind")
+    if stored in PREFIXES:
+        return stored
+    caller = current_session(environ)
+    if caller and caller[0] in PREFIXES and caller[1] == session_id:
+        return caller[0]
+    return "claude"
+
+
+@contextmanager
+def listening(session_id: str, *, kind: str | None = None, root: Path | None = None,
+              environ: dict | None = None) -> Iterator[Callable[[], list[dict]] | None]:
+    """Hold the session's waiter lock and keep its record current, as `ding inbox --wait` and `ding watch` do.
+
+    Yields a check that returns the unread messages once the inbox has changed (and stamps the heartbeat), or None
+    when another waiter already holds the lock. Senders see the session as listening while this is held.
+    """
+    environ = os.environ if environ is None else environ
+    resolved_kind = _waiter_kind(session_id, kind, root, environ)
+    session_id = bare(session_id)
+    inbox, lock, _ = paths(session_id, root)
+    _ensure(inbox.parent)
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                # A sender's liveness probe holds the lock for an instant; only a waiter holds it for long.
+                if time.monotonic() >= deadline:
+                    yield None
+                    return
+                time.sleep(0.05)
+        extra = {"kind": resolved_kind}
+        if resolved_kind == "agy":
+            app_data_dir = environ.get("ANTIGRAVITY_APP_DATA_DIR")
+            if app_data_dir:
+                extra["app_data_dir"] = app_data_dir
+        else:
+            extra["transcript_id"] = environ.get("CLAUDE_CODE_SESSION_ID")
+        _record(session_id, root, pid=os.getpid(), cwd=os.getcwd(), started_ns=time.time_ns(), stopped_ns=None, **extra)
+        seen, beat = None, time.monotonic()
+
+        def check() -> list[dict]:
+            nonlocal seen, beat
+            if time.monotonic() - beat >= HEARTBEAT_SECONDS:
+                beat = time.monotonic()
+                _record(session_id, root, seen_ns=time.time_ns())
+            try:
+                stat = inbox.stat()
+                size = (stat.st_size, stat.st_mtime_ns)
+            except FileNotFoundError:
+                size = None
+            if size == seen:
+                return []
+            seen = size
+            return pending(session_id, root)
+
+        try:
+            yield check
+        finally:
+            _record(session_id, root, stopped_ns=time.time_ns())
+
+
 def wait(session_id: str, *, block: bool = True, show_all: bool = False, poll: float = 1.0,
-         root: Path | None = None, out=None, environ: dict | None = None) -> int:
+         root: Path | None = None, out=None, environ: dict | None = None, kind: str | None = None) -> int:
     """Print unread messages and mark them read; with block, first wait until one arrives."""
     out = out or sys.stdout
-    environ = os.environ if environ is None else environ
-    inbox, lock, _ = paths(session_id, root)
+    inbox, _, _ = paths(session_id, root)
     _ensure(inbox.parent)
     if show_all:
         messages = [event for event in events(inbox) if event.get("event") == "message"]
@@ -374,39 +595,17 @@ def wait(session_id: str, *, block: bool = True, show_all: bool = False, poll: f
         else:
             print("no unread messages", file=out)
         return 0
-    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
-        deadline = time.monotonic() + 2
-        while True:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                # A sender's liveness probe holds the lock for an instant; only a waiter holds it for long.
-                if time.monotonic() >= deadline:
-                    print(f"ding: another `ding inbox --wait` already runs for {bare(session_id)}", file=sys.stderr)
-                    return 1
-                time.sleep(0.05)
-        _record(session_id, root, pid=os.getpid(), transcript_id=environ.get("CLAUDE_CODE_SESSION_ID"),
-                cwd=os.getcwd(), started_ns=time.time_ns(), stopped_ns=None)
+    with listening(session_id, kind=kind, root=root, environ=environ) as check:
+        if check is None:
+            print(f"ding: another `ding inbox --wait` or `ding watch` already runs for {bare(session_id)}",
+                  file=sys.stderr)
+            return 1
         try:
-            seen, beat = None, time.monotonic()
             while True:
-                if time.monotonic() - beat >= HEARTBEAT_SECONDS:
-                    beat = time.monotonic()
-                    _record(session_id, root, seen_ns=time.time_ns())
-                try:
-                    stat = inbox.stat()
-                    size = (stat.st_size, stat.st_mtime_ns)
-                except FileNotFoundError:
-                    size = None
-                if size != seen:
-                    seen = size
-                    messages = pending(session_id, root)
-                    if messages:
-                        show(session_id, messages, out, root)
-                        return 0
+                messages = check()
+                if messages:
+                    show(session_id, messages, out, root)
+                    return 0
                 time.sleep(poll)
         except KeyboardInterrupt:
             return 130
-        finally:
-            _record(session_id, root, stopped_ns=time.time_ns())
