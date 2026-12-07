@@ -38,8 +38,8 @@ VERSION = re.compile(r"(?i)(?:^|[_-])v\d+(?=$|[_.-])")
 SNAKE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
 TRAILER = re.compile(r"#?\d+\s+\S")
 EXIT = re.compile(r"(?i)(?<![\w-])exit:\s*\S")
-RULE_FILES = ("AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", "docs/agents/**/*.md", ".agents/skills/**/SKILL.md",
-              ".claude/skills/**/SKILL.md")
+RULE_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".claude/CLAUDE.md", "docs/agents/**/*.md",
+              ".agents/skills/**/SKILL.md", ".claude/skills/**/SKILL.md")
 RULE_HISTORY = "docs/agents/improve-kitchen-history.md"
 STANDARD = "docs/agents/code.md"
 PYPROJECT_TABLE = "[tool.dkitchen.check]"

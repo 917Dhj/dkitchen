@@ -205,6 +205,12 @@ def test_plugin_lists_every_skill_under_its_own_name():
         assert re.search(rf"^name: {re.escape(folder.rsplit('/', 1)[1])}$", text, flags=re.M), folder
     version = re.search(r'^version = "(.+)"$', (ROOT / "pyproject.toml").read_text(), flags=re.M).group(1)
     assert json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["version"] == version
+    agy_manifest = json.loads((ROOT / ".antigravity-plugin/plugin.json").read_text())
+    assert agy_manifest["name"] == "dkitchen"
+    assert agy_manifest["version"] == version
+    assert agy_manifest["description"].strip()
+    assert (ROOT / agy_manifest["logo"]).is_file()
+    assert 1 <= len(agy_manifest.get("suggestedPrompts", [])) <= 3
 
 
 def test_rendering_every_folder_installs_every_template_once(tmp_path):

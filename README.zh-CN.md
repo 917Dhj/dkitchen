@@ -154,16 +154,24 @@ ding launch train -- python train.py                  # 在 tmux 里跑，退出
 pipx install dkitchen
 ```
 
-### 2. 把 skill 加进 Claude Code
+### 2. 把 skill 加进 Claude Code 或 Antigravity（`agy`）
+
+Claude Code：
 
 ```bash
 claude plugin marketplace add 917Dhj/dkitchen
 claude plugin install dkitchen@dkitchen
 ```
 
+Antigravity（`agy` CLI 与 Antigravity App 通用）：
+
+```bash
+agy plugin install https://github.com/917Dhj/dkitchen
+```
+
 ### 3. 搭你自己的厨房
 
-在你的仓库里打开 Claude Code，运行：
+在你的仓库里打开 Claude Code 或 Antigravity（`agy`），运行：
 
 ```text
 /setup-dkitchen

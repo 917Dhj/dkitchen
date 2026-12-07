@@ -154,16 +154,24 @@ The everyday skills run while the kitchen works:
 pipx install dkitchen
 ```
 
-### 2. Add the skills to Claude Code
+### 2. Add the skills to Claude Code or Antigravity (`agy`)
+
+For Claude Code:
 
 ```bash
 claude plugin marketplace add 917Dhj/dkitchen
 claude plugin install dkitchen@dkitchen
 ```
 
+For Antigravity (`agy` CLI and Antigravity App):
+
+```bash
+agy plugin install https://github.com/917Dhj/dkitchen
+```
+
 ### 3. Set up your kitchen
 
-In Claude Code, inside your repo, run:
+In Claude Code or Antigravity (`agy`), inside your repo, run:
 
 ```text
 /setup-dkitchen
