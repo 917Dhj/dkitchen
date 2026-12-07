@@ -40,7 +40,7 @@ Write it to `/tmp/dkitchen-handoff/<repo name>/<role>-<UTC time>.md`, outside th
 - **Role**: the role, the repo, and the focus the user gave, if any.
 - **Peers**: the peer roles by name, not session names or ids. The incoming session finds each holder with `ding role <peer>` when it needs it.
 - **Open work**: one line per ticket: its link, its state, the next step, and who takes it.
-- **Running**: the watch command, `ding inbox --wait`, other background tasks, and jobs, each with how to check it.
+- **Running**: the watch command, background tasks, and jobs, each with how to check it.
 - **Night orders**: the link to open orders, or "none".
 - **Not yet in the rules**: standing instructions the user gave in this conversation, verbatim with their date. Suggest that the user make them rules, for example with `/improve-kitchen`.
 - **Watch out**: what you learned the hard way that no file records.
@@ -48,16 +48,16 @@ Write it to `/tmp/dkitchen-handoff/<repo name>/<role>-<UTC time>.md`, outside th
 
 ### 4. Leave the role
 
-Stop your watch and your `ding inbox --wait` task, since only one watch runs per state file and the incoming session takes over the role's messages. If the watch is still running when the incoming session takes the role, it exits on its own at its next poll. Then give the user the note's path and one line: open a new session (Claude Code or `agy`) and run `/shift-change take over <path>` in it.
+Stop your watch, since only one watch runs per state file and the incoming session must start its own; messages sent to the role meanwhile wait, and `ding role take` hands them to the incoming session. If the watch is still running when the incoming session takes the role, it exits on its own at its next poll. Then give the user the note's path and one line: open a new session (Claude Code or `agy`) and run `/shift-change take over <path>` in it.
 
 Done when the note exists, your watch is stopped, and the user has the path.
 
 ## Taking over
 
 1. **Read** the note, then `docs/agents/roles.md` and the files it points to for your role. The note is a snapshot: before acting on a ticket it lists, read that ticket's latest comments.
-2. **Sign in**: run `ding role take <role>` in this session, before starting your watch. It records this session's id as the role's holder; the previous holder's watch, if still running, exits on its own. Peers find you with `ding role <role>`, so there is nothing to tell them.
-3. **Start your watch and peer inbox** as `docs/agents/watch.md` says (`ding watch [--for <role>]` and `ding inbox --wait`, each as its own background task), and check `ding night show`. If `ding watch` says another watch is using its state file, the previous holder's watch has not reached its next poll yet; start yours again after it exits.
-   To message a peer role, run `ding send --role <peer> --message …` (it resolves the current holder from `ding role` and fills `--from` with your role automatically; never store a session id in a note).
+2. **Sign in**: run `ding role take <role>` in this session, before starting your watch. It records this session's id as the role's holder; the previous holder's watch, if still running, exits on its own. Peers find you with `ding role <role>`, so there is nothing to tell them. When it prints messages the previous holder never read, they are yours: handle them with the open work.
+3. **Start your watch** as `docs/agents/watch.md` says, and check `ding night show`. If it says another watch is using its state file, the previous holder's watch has not reached its next poll yet; start yours again after it exits.
+   To message a peer role, run `ding send --role <peer> --message …`; it finds the current holder each time, so never store a session id in a note.
 4. **Pick up the open work** in the note's order, each ticket from its latest comment.
 
-Done when `ding role <role>` prints your session's id, both your watch and `ding inbox --wait` run, and you have read the latest state of every ticket the note lists.
+Done when `ding role <role>` prints your session's id, your watch runs, and you have read the latest state of every ticket the note lists.

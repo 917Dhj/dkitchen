@@ -3,6 +3,7 @@
 - role take NAME: record the calling session (Claude Code session id, Antigravity conversation id, or Codex thread id)
   as NAME's holder, with the previous holder; refuses outside a session, and for a name other than the orchestrator,
   a designer line, or the verifier (aliases included).
+  Unread messages left in the previous holder's inbox are printed and marked read, when it holds no other role.
 - role [NAME]: list every role with a holder and its waiter status, or print only NAME's holder id (exit 1 when nobody
   holds it).
 - role NAME --to: print the `ding send` target that reaches NAME's holder: `claude:<id>`, `agy:<id>`, or a Codex
@@ -43,8 +44,12 @@ def canonical(name: str, config: Config) -> str | None:
 
 def holders(repo: str) -> dict[str, dict]:
     """The latest record per role."""
+    return _latest(registry(repo))
+
+
+def _latest(path: Path) -> dict[str, dict]:
     latest = {}
-    for record in inbox.events(registry(repo)):
+    for record in inbox.events(path):
         if isinstance(record.get("role"), str) and isinstance(record.get("id"), str):
             latest[record["role"]] = record
     return latest
@@ -57,6 +62,11 @@ def holder(role: str, repo: str) -> dict | None:
 def holder_ids(repo: str) -> set[str]:
     """Session ids currently holding any standing role for `repo`."""
     return {record["id"] for record in holders(repo).values()}
+
+
+def all_holder_ids() -> set[str]:
+    """Session ids currently holding a standing role in any repository's registry on this host."""
+    return {record["id"] for path in sorted(registry("_").parent.glob("*.jsonl")) for record in _latest(path).values()}
 
 
 def current_role(config: Config, caller: tuple[str, str] | None = None) -> str | None:
@@ -92,7 +102,26 @@ def take(name: str, config: Config) -> int:
         print("this session already held it")
     else:
         print(f"previous holder: {previous['kind']} session {previous['id']} since {previous['taken_at']}")
+        hand_over_inbox(previous, config)
     return 0
+
+
+def hand_over_inbox(previous: dict, config: Config) -> None:
+    """Print, and mark read, what the previous holder's inbox still holds unread, so a handover loses no message.
+
+    Messages sent to the role before the take went to the previous holder's inbox; once that session holds no role
+    here any more, nobody else would read them. A session that still holds another role keeps its inbox.
+    """
+    if previous.get("kind") not in inbox.PREFIXES or previous["id"] in holder_ids(config.repository()):
+        return
+    try:
+        messages = inbox.take(previous["id"])
+    except (OSError, ValueError) as error:
+        print(f"ding: could not read the previous holder's inbox: {error}", file=sys.stderr)
+        return
+    if messages:
+        print(f"{len(messages)} unread message(s) the previous holder never read, now yours:")
+        print(inbox.render(messages))
 
 
 def address(role: str, record: dict) -> str:

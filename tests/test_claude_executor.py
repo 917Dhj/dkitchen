@@ -673,3 +673,145 @@ def test_send_does_not_guess_from_when_one_session_holds_two_roles(tmp_path, mon
 
     assert ding.main(["send", "--role", "Designer", "--message", "hello"]) == ding.NO_LISTENER_EXIT
     assert [event["text"] for event in inbox.take(AGY_ID)] == ["hello"]
+
+
+def designer_watch(tmp_path, monkeypatch, collect=lambda *args, **kwargs: []):
+    """Run a Designer watch in the agy session that holds the role; returns (exit code, collect calls)."""
+    from dkitchen import config, watch
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    calls = []
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: calls.append(1) or collect(*args, **kwargs))
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    args = SimpleNamespace(state=None, checkout=None, since=None, skip_issue=[], role="Designer",
+                           interval=90, settle=0, stale_hours=6, stale_every=3600, max_errors=2, stalled_hours=48)
+    return watch.watch(args, loaded), calls
+
+
+def test_watch_exits_at_once_with_messages_already_in_its_inbox(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    inbox.deliver(AGY_ID, "[from Orchestrator]\nplease look at #42", "Orchestrator")
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: pytest.fail("must not sleep"))
+    code, calls = designer_watch(tmp_path, monkeypatch)
+    out = capsys.readouterr().out
+    assert code == 0 and calls == []
+    assert "please look at #42" in out and "start the watch again" in out
+    assert inbox.pending(AGY_ID) == []
+    state = json.loads(watch.default_state("example/project", "Designer").read_text())
+    assert state["since"] and state["seen"] == []  # the start is kept, so no GitHub item is skipped next time
+    assert inbox.recorded(AGY_ID)["kind"] == "agy" and inbox.recorded(AGY_ID)["stopped_ns"]
+
+
+def test_watch_holds_the_inbox_and_wakes_on_a_peer_message(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    outcomes = []
+
+    def sleep(seconds):
+        assert seconds <= watch.INBOX_POLL_SECONDS
+        if not outcomes:
+            outcomes.append(inbox.deliver(AGY_ID, "[from Verifier]\nfound a mismatch", "Verifier")["outcome"])
+
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    code, calls = designer_watch(tmp_path, monkeypatch)
+    assert code == 0 and calls == [1]
+    assert outcomes == ["inbox_queued"]
+    assert "found a mismatch" in capsys.readouterr().out
+    assert inbox.pending(AGY_ID) == [] and inbox.listener(AGY_ID) is None
+
+
+def test_watch_prints_inbox_messages_with_a_github_batch(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: None)
+
+    def collect(*args, **kwargs):
+        inbox.deliver(AGY_ID, "peer note", "Verifier")
+        return [(watch.now(), "matching comment", True)]
+
+    code, _ = designer_watch(tmp_path, monkeypatch, collect)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert out.index("matching comment") < out.index("peer note") < out.index("start the watch again")
+    assert inbox.pending(AGY_ID) == []
+
+
+def test_watch_leaves_the_inbox_to_a_separate_waiter(tmp_path, monkeypatch, waiter, capsys):
+    from dkitchen import watch
+    waiter(AGY_ID)
+    inbox.deliver(AGY_ID, "for the waiter", "Verifier")
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(inbox.time, "sleep", lambda seconds: None)
+    code, _ = designer_watch(tmp_path, monkeypatch, lambda *a, **k: [(watch.now(), "matching comment", True)])
+    captured = capsys.readouterr()
+    assert code == 0 and "for the waiter" not in captured.out
+    assert "leaves messages to it" in captured.err
+    assert len(inbox.pending(AGY_ID)) == 1
+
+
+def test_role_take_hands_over_unread_messages(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    inbox.deliver(CLAUDE_ID, "[from Orchestrator]\nsent before the handover", "Orchestrator")
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    capsys.readouterr()
+    assert ding.main(["role", "take", "Designer"]) == 0
+    out = capsys.readouterr().out
+    assert "1 unread message(s) the previous holder never read" in out and "sent before the handover" in out
+    assert inbox.pending(CLAUDE_ID) == []
+
+
+def test_role_take_keeps_the_inbox_of_a_holder_with_another_role(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    assert ding.main(["role", "take", "Verifier"]) == 0
+    inbox.deliver(CLAUDE_ID, "for the verifier", "Orchestrator")
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    assert "never read" not in capsys.readouterr().out
+    assert len(inbox.pending(CLAUDE_ID)) == 1
+
+
+def test_orchestrator_watch_reports_a_role_that_leaves_messages_unread(tmp_path, monkeypatch, waiter):
+    from dkitchen import config, watch
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Orchestrator"]) == 0
+    message_id = inbox.deliver(AGY_ID, "old", "Orchestrator")["message_id"]
+    inbox.deliver(CLAUDE_ID, "the orchestrator's own inbox is not checked", "Designer")
+    assert watch.unread_roles(loaded, "example/project", set()) == []  # not yet past the threshold
+    real_time_ns = time.time_ns
+    monkeypatch.setattr(watch.time, "time_ns", lambda: real_time_ns() + int(31 * 60e9))
+    found = watch.unread_roles(loaded, "example/project", set())
+    assert [item[2] for item in found] == [message_id]
+    assert f"Designer (agy:{AGY_ID}) has 1 unread ding message(s)" in found[0][1]
+    assert watch.unread_roles(loaded, "example/project", {message_id}) == []
+    waiter(AGY_ID)
+    assert watch.unread_roles(loaded, "example/project", set()) == []
+
+
+def test_inbox_wait_on_another_sessions_bare_id_does_not_take_the_callers_kind(monkeypatch):
+    assert inbox._waiter_kind(CLAUDE_ID, None, None, {"ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == "claude"
+    assert inbox._waiter_kind(AGY_ID, None, None, {"ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == "agy"
+
+
+def test_board_hides_standing_holders_of_every_repository(tmp_path, monkeypatch):
+    from dkitchen import config
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    loaded = config.Config(root=tmp_path, repo="other/repo")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.setattr(config, "load", lambda *args: (_ for _ in ()).throw(OSError("outside a repo")))
+    assert ding.standing_holder_ids() == {AGY_ID}

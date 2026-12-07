@@ -90,7 +90,7 @@ Type: actionable        (or: Type: proposal, awaiting user; or: Type: record)
 - **Actionable, but for the orchestrator**, such as anything it schedules or merges: add `--notify-role Orchestrator` (or `--no-notify`, then `ding send --role Orchestrator` with "#N answered, see the ticket", without restating the answer).
 - **Everything else**, a proposal or a record: `ding rule` tells nobody by default; pass `--notify-role Orchestrator` or tell the orchestrator with `ding send --role Orchestrator` in the same one line.
 
-When `ding rule` reports a failed delivery, tell the orchestrator, which relays it. When it says the message is queued but no waiter is running, do nothing: the Claude Code executor reads it when its waiter starts again, and the orchestrator's watch reports the missing waiter.
+When `ding rule` reports a failed delivery, tell the orchestrator, which relays it. When it says the message is queued but no waiter is running, do nothing: the session reads it when its waiter or watch starts again, and the orchestrator's watch reports a Claude Code executor or another role that leaves it unread.
 
 The orchestrator and executors act on the Type line alone: an actionable reply is carried out, and a proposal is left untouched until the user decides. With a proposal, the designer also labels the ticket `status:awaiting-user`.
 

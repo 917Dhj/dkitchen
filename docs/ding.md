@@ -2,7 +2,7 @@
 
 `ding` is the bell in the kitchen. It creates Codex sessions, lets one agent session message another, and wakes a session when the long job it started has finished.
 
-It talks to Codex sessions through the Codex App Server. Claude Code and Antigravity (`agy`) sessions can message Codex sessions and each other with `ding send` (including `--role NAME` for standing roles), and receive messages and wake-ups through a file inbox they keep listening on with `ding inbox --wait` (see [Claude Code executors](#claude-code-executors-claim-and-inbox) and [Role holders](#role-holders-role)).
+It talks to Codex sessions through the Codex App Server. Claude Code and Antigravity (`agy`) sessions can message Codex sessions and each other with `ding send` (including `--role NAME` for standing roles), and receive messages and wake-ups through a file inbox: a Claude Code executor listens on it with `ding inbox --wait`, a standing role with its `ding watch` (see [Claude Code executors](#claude-code-executors-claim-and-inbox) and [Role holders](#role-holders-role)).
 
 - [Before you start](#before-you-start)
 - [A quick tour](#a-quick-tour)
@@ -140,7 +140,7 @@ A bare UUID is a Codex session unless an inbox waiter (Claude Code or `agy`) has
 
 ## Claude Code executors: `claim` and `inbox`
 
-`ding` cannot push a message into a Claude Code or Antigravity (`agy`) session, so the session pulls. It keeps `ding inbox --wait` running as a background task; when a message arrives, the waiter prints it and exits, and the host wakes the session. The session starts the waiter again at once, then handles what it read; a message that arrives meanwhile wakes it again. Both Claude Code executors and standing roles (Claude Code or `agy`) use `ding inbox --wait`.
+`ding` cannot push a message into a Claude Code or Antigravity (`agy`) session, so the session pulls. It keeps `ding inbox --wait` running as a background task; when a message arrives, the waiter prints it and exits, and the host wakes the session. The session starts the waiter again at once, then handles what it read; a message that arrives meanwhile wakes it again. A standing role (Claude Code or `agy`) needs no separate waiter: its `ding watch` holds the same listener, so it keeps one background task ([below](#role-holders-role)).
 
 ```bash
 ding claim '#57'            # run by the executor itself, Codex or Claude Code
@@ -156,7 +156,7 @@ ding inbox --all            # every message, read or not
 | Outcome | Meaning | Exit |
 | --- | --- | --- |
 | `inbox_queued` | A waiter is running; the session reads the message when the waiter wakes it | 0 |
-| `no_listener` | No waiter is running; the message stays in the inbox for the next `ding inbox --wait`. Do not resend: `ding watch` reports the missing waiter | 3 |
+| `no_listener` | No waiter or watch is running; the message stays in the inbox for the next `ding inbox --wait` or `ding watch`, or for the next holder of a standing role. Do not resend: the orchestrator's `ding watch` reports the missing waiter | 3 |
 
 Any other failure exits 1. `relay` and `rule` treat both outcomes as delivered: the comment is left, the command exits 0, and after `no_listener` it says so on stderr. `--supersede` withdraws the sender's earlier unread messages. A Claude Code session reads its inbox between turns, so `--steer` queues there, and `--interrupt` is refused.
 
@@ -299,7 +299,7 @@ ding send '#42' --from orchestrator --message-file note.md
 printf '%s\n' 'Short note' | ding send '#42' --message -
 ```
 
-`--from NAME` adds a first line `[from NAME]`, so the receiver knows who is talking. Message files are read as UTF-8.
+`--from NAME` adds a first line `[from NAME]`, so the receiver knows who is talking. Without `--from`, a session that holds exactly one standing role (`ding role take`) sends as that role, to any target; a session that holds none or several sends unnamed, as before. Message files are read as UTF-8.
 
 What happens depends on what the receiver is doing:
 
@@ -577,6 +577,8 @@ The orchestrator also reports an unknown-role wait once per executor comment aft
 
 It also reports a Claude Code executor that has kept no `ding inbox --wait` running for `[watch] executor_listener_minutes` (default 30; 0 disables it), on the same cadence, once per executor comment: without a waiter, messages wait unread and task-exit wakes reach no one. Only sessions that ran `ding claim` on this host are checked, through the ticket the claim recorded; the ticket must be open and not awaiting the user, its latest owner line must name the session, and its latest executor comment must be in progress. The silence counts from the waiter's stop or last heartbeat, or from the claim when no waiter has run. Reported IDs persist in `waiter_reported`.
 
+On the same cadence and threshold, it reports another standing role on Claude Code or `agy` whose inbox has held an unread message for longer than `[watch] executor_listener_minutes` while no watch or waiter reads it, naming the role, its holder, the number of unread messages, and the oldest one's sender. It tells the orchestrator, which asks the user to restart that role's watch or hand the role over; it is reported once per oldest unread message, kept in `role_inbox_reported`. The orchestrator's own inbox is not checked: its watch is what reads it.
+
 <a id="ready-to-close"></a>The orchestrator's watch also wakes when the designer clears an open ticket for closing. Set `[status] close_ok` to the phrase the designer writes when it accepts a result and the orchestrator may close the ticket; it is unset by default, which turns all of this off. A ticket is cleared when its latest comment signed with one of `[rule] signatures` contains the phrase (width-normalized); a later designer comment without it withdraws the clearance, and a comment by anyone else never counts. The watch prints `#N is ready to close: the designer wrote 'PHRASE'` with a link to that comment, once for each such comment, kept in the state file as `close_reported`, so an edit or a restart does not repeat it and a ticket cleared again after a reopening wakes again. It reads the comment listing the poll already fetches, so a poll with no such comment costs no GitHub call; the ticket itself is read once, to see that it is open and not a PR, for each comment not yet reported. Nothing is sent to anyone; the orchestrator decides. `--for NAME` watches do not run it. `ding board` shows the same mark ([above](#see-what-everyone-is-doing-board)).
 
 It reports two things about a running `ding launch` job started in this kitchen's checkout or its code checkout (or a worktree of either), read from the run registry and the job's progress file with no GitHub calls until one is reported. A **stall**: a job launched with `--progress` whose file still says `running` but has not changed for `[watch] stale_minutes` (default 30; 0 disables it; never less than the board's 10-minute STALE mark). It is reported once for each stall: the key is the run and the file's last update time, so a job that moves and then stalls again is reported again. An **overrun**: a job launched with `--expect-hours H` that has run longer than `[watch] overrun_factor` × H (default 1.5; 0 disables it), once for each run. Both lines name the job by its progress file (or its run id without one), the ticket, and the job's last progress line. The ticket is the one whose latest owner line names the launching session, as for the idle check's launched jobs; with none, the line says `no ticket found`. An ended job is never reported, and a job that died hard (progress still `running`, no process) is left to the task-exit wake. The overrun clock starts at each launch, so a relaunched run starts a new one. A progress file with no usable update time is aged by its modification time. If the ticket lookup fails, the job is not reported that poll and is retried on the next. Reported keys persist in `job_stall_reported` and `job_overrun_reported`.
@@ -595,13 +597,17 @@ Run `ding watch --help` for the timing options.
 
 Session names are not identities: a fork copies the name, and a handover leaves two sessions under it. `ding role take NAME`, run inside the session that takes the role, records that session's id instead (Claude Code session id, Antigravity `agy` conversation id, or Codex thread id). NAME is a standing role, held by one session: the orchestrator, a designer line, or the verifier, by its `[roles]` name or an alias from `[roles.aliases]`. It is stored under its configured name, so `ding role ALIAS` finds the same holder. The executor and the user are refused: executors are one per ticket and found by their claim lines, and the user is not a session. Outside a Claude Code, Antigravity (`agy`), or Codex session it refuses; nobody types an id by hand.
 
-To message a standing role, run `ding send --role NAME --message …` (which resolves the holder fresh, routes through the holder's file inbox for Claude Code and `agy` sessions or App Server for Codex, and fills `--from` automatically when the calling session uniquely holds a standing role). `ding read`, `ding status`, `ding info`, and `ding run` also accept `--role NAME`, and `ding rule` accepts `--notify-role NAME`.
+To message a standing role, run `ding send --role NAME --message …`. It looks the holder up on each send and routes through the holder's file inbox for Claude Code and `agy` sessions, or the App Server for Codex; `--from` defaults as in [`send`](#send-a-message-send). `ding read`, `ding status`, `ding info`, and `ding run` also accept `--role NAME`, and `ding rule` accepts `--notify-role NAME`.
 
-- **`ding role`** lists every held role with five tab-separated columns: `role`, `kind`, `id`, `status` (`waiting` or `no-waiter` for Claude Code / `agy` inbox waiters, `codex` for Codex), and `taken_at`.
+- **`ding role`** lists every held role with five tab-separated columns: `role`, `kind`, `id`, `status` (`waiting` while a watch or waiter reads a Claude Code / `agy` holder's inbox, else `no-waiter`; `codex` for Codex), and `taken_at`.
 - **`ding role NAME`** prints the holder's bare session id, for scripts and logs.
 - **`ding role NAME --to`** prints the `ding send` target for the holder: `claude:<id>`, `agy:<id>`, or a Codex thread id.
 
-Standing roles on Claude Code or `agy` keep `ding inbox --wait` running as a background task alongside `ding watch` so messages from peer roles wake them immediately.
+A standing role on Claude Code or `agy` receives these messages through its watch: `ding watch`, run in such a session, holds that session's inbox listener for as long as it runs, checks the inbox every second between polls, and when a message arrives prints it, marks it read, and exits 0 without advancing its state, so the GitHub items it had not yet reported come in the next batch. Messages already waiting when it starts end it at once, and messages that arrive with a GitHub batch are printed after it. While no watch runs, messages wait unread and `ding send` exits 3. When a separate `ding inbox --wait` already holds the listener, the watch leaves the inbox to it and says so on stderr.
+
+`ding role take` hands over what the previous holder's inbox still holds unread: it prints those messages and marks them read, unless the previous holder still holds another role here.
+
+`ding read --role` on an `agy` holder reads Antigravity's internal transcript (`brain/<id>/.system_generated/logs/transcript.jsonl` under its app data directory). That file is not a published interface; when its place or format changes, `read` says it found no reply, and nothing else depends on it.
 
 Records are appended under a lock to `~/.local/state/ding/roles/OWNER-REPO.jsonl` as `{role, kind, id, taken_at, previous}`; the latest record per role wins and earlier ones stay as history. The ids are only valid on this host, and each repository keeps its own file.
 

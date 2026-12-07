@@ -160,8 +160,9 @@ def test_rendered_kitchen_has_no_markers_and_no_broken_links(tmp_path, templates
     claude_section = result.stdout.split("## CLAUDE.md", 1)[1].split("## GEMINI.md", 1)[0]
     gemini_section = result.stdout.split("## GEMINI.md", 1)[1]
     assert "**Watch**:" not in agents_section and "**Inbox**:" not in agents_section and "Execution boundaries" not in agents_section
-    assert "@AGENTS.md" in claude_section and "**Watch**:" in claude_section and "**Inbox**:" in claude_section
-    assert "@AGENTS.md" not in gemini_section and "**Watch**:" in gemini_section and "**Inbox**:" in gemini_section
+    # The watch also reads the session's inbox, so standing roles get no separate inbox rule.
+    assert "@AGENTS.md" in claude_section and "**Watch**:" in claude_section and "**Inbox**:" not in claude_section
+    assert "@AGENTS.md" not in gemini_section and "**Watch**:" in gemini_section and "**Inbox**:" not in gemini_section
     for path in out.glob("*.md"):
         text = path.read_text()
         assert "module:" not in text, path

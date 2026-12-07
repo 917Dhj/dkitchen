@@ -1,16 +1,16 @@
 # Watches
 
-The orchestrator, every designer, and the verifier each keep two background tasks running: `ding watch` (for GitHub activity, `ding board`, and tmux) and `ding inbox --wait` (for direct messages from peer roles sent via `ding send --role`). Neither calls a model; each exits when something needs its role, and its exit wakes the session. Start both at session start, and whenever either wakes you, restart that one: restarting it is the last step of every round.
+The orchestrator, every designer, and the verifier each keep a watch running in the background. `ding watch` reads GitHub, `ding board`, tmux, and this session's `ding` inbox, and calls no model. It exits when something needs its role, including a message a peer role sent with `ding send --role`, and its exit wakes the session. Start yours at session start. After handling a batch, start it again: that is the last step of every round. While no watch runs, messages to your role wait unread.
 
-| Role | Watch command | Peer inbox command |
-| --- | --- | --- |
-| Orchestrator | `ding watch` | `ding inbox --wait` |
-| Designer | `ding watch --for Designer` | `ding inbox --wait` |
-| Verifier | `ding watch --for Verifier` | `ding inbox --wait` |
+| Role | Command |
+| --- | --- |
+| Orchestrator | `ding watch` |
+| Designer | `ding watch --for Designer` |
+| Verifier | `ding watch --for Verifier` |
 
 <!-- fill: one more row per extra design line, with its role name. -->
 
-Start each command as its own background task, on its own: no `&`, no output redirection, and nothing chained before it. Otherwise a watch batch is lost while its state file still moves forward. When woken, handle every item before starting the task again. If a watch batch was lost anyway, `ding waits` lists the waits still unanswered.
+Start the watch as a background task, on its own: no `&`, no output redirection, and nothing chained before it. Otherwise the batch it prints is lost while its state file still moves forward. When woken, handle every item in the batch before starting the watch again. If a batch was lost anyway, `ding waits` lists the waits still unanswered.
 
 A closed session or a host reboot stops a watch silently. When the user is back, each role's background tasks show whether its watch still runs.
 

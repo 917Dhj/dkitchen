@@ -22,7 +22,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -390,7 +390,11 @@ def last_reply(transcript_id: str, home: Path | None = None) -> str | None:
 
 
 def agy_last_reply(session_id: str, app_data_dir: str | Path | None = None) -> str | None:
-    """The text of an Antigravity (agy) transcript's last PLANNER_RESPONSE that has content."""
+    """The text of an Antigravity (agy) transcript's last PLANNER_RESPONSE that has content.
+
+    Best effort: the transcript under `brain/<id>/.system_generated/logs/` is Antigravity's internal log, not a
+    published interface. When its place or format changes, this returns None and `ding read` says it found no reply;
+    nothing else in ding depends on it."""
     path = agy_transcript(session_id, app_data_dir)
     if path is None:
         return None
@@ -447,21 +451,82 @@ def render(messages: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
+def _waiter_kind(session_id: str, kind: str | None, root: Path | None, environ: dict) -> str:
+    """The kind a waiter records for this session: given, prefixed, recorded, or the caller's when it is the caller."""
+    resolved = kind or kind_of(session_id)
+    if resolved is not None:
+        return resolved
+    session_id = bare(session_id)
+    stored = recorded(session_id, root).get("kind")
+    if stored in PREFIXES:
+        return stored
+    caller = current_session(environ)
+    if caller and caller[0] in PREFIXES and caller[1] == session_id:
+        return caller[0]
+    return "claude"
+
+
+@contextmanager
+def listening(session_id: str, *, kind: str | None = None, root: Path | None = None,
+              environ: dict | None = None) -> Iterator[Callable[[], list[dict]] | None]:
+    """Hold the session's waiter lock and keep its record current, as `ding inbox --wait` and `ding watch` do.
+
+    Yields a check that returns the unread messages once the inbox has changed (and stamps the heartbeat), or None
+    when another waiter already holds the lock. Senders see the session as listening while this is held.
+    """
+    environ = os.environ if environ is None else environ
+    resolved_kind = _waiter_kind(session_id, kind, root, environ)
+    session_id = bare(session_id)
+    inbox, lock, _ = paths(session_id, root)
+    _ensure(inbox.parent)
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                # A sender's liveness probe holds the lock for an instant; only a waiter holds it for long.
+                if time.monotonic() >= deadline:
+                    yield None
+                    return
+                time.sleep(0.05)
+        extra = {"kind": resolved_kind}
+        if resolved_kind == "agy":
+            app_data_dir = environ.get("ANTIGRAVITY_APP_DATA_DIR")
+            if app_data_dir:
+                extra["app_data_dir"] = app_data_dir
+        else:
+            extra["transcript_id"] = environ.get("CLAUDE_CODE_SESSION_ID")
+        _record(session_id, root, pid=os.getpid(), cwd=os.getcwd(), started_ns=time.time_ns(), stopped_ns=None, **extra)
+        seen, beat = None, time.monotonic()
+
+        def check() -> list[dict]:
+            nonlocal seen, beat
+            if time.monotonic() - beat >= HEARTBEAT_SECONDS:
+                beat = time.monotonic()
+                _record(session_id, root, seen_ns=time.time_ns())
+            try:
+                stat = inbox.stat()
+                size = (stat.st_size, stat.st_mtime_ns)
+            except FileNotFoundError:
+                size = None
+            if size == seen:
+                return []
+            seen = size
+            return pending(session_id, root)
+
+        try:
+            yield check
+        finally:
+            _record(session_id, root, stopped_ns=time.time_ns())
+
+
 def wait(session_id: str, *, block: bool = True, show_all: bool = False, poll: float = 1.0,
          root: Path | None = None, out=None, environ: dict | None = None, kind: str | None = None) -> int:
     """Print unread messages and mark them read; with block, first wait until one arrives."""
     out = out or sys.stdout
-    environ = os.environ if environ is None else environ
-    resolved_kind = kind or kind_of(session_id)
-    session_id = bare(session_id)
-    if resolved_kind is None:
-        stored_kind = recorded(session_id, root).get("kind")
-        if stored_kind in PREFIXES:
-            resolved_kind = stored_kind
-        else:
-            caller = current_session(environ)
-            resolved_kind = caller[0] if caller and caller[0] in PREFIXES else "claude"
-    inbox, lock, _ = paths(session_id, root)
+    inbox, _, _ = paths(session_id, root)
     _ensure(inbox.parent)
     if show_all:
         messages = [event for event in events(inbox) if event.get("event") == "message"]
@@ -474,45 +539,17 @@ def wait(session_id: str, *, block: bool = True, show_all: bool = False, poll: f
         else:
             print("no unread messages", file=out)
         return 0
-    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
-        deadline = time.monotonic() + 2
-        while True:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                # A sender's liveness probe holds the lock for an instant; only a waiter holds it for long.
-                if time.monotonic() >= deadline:
-                    print(f"ding: another `ding inbox --wait` already runs for {bare(session_id)}", file=sys.stderr)
-                    return 1
-                time.sleep(0.05)
-        extra = {"kind": resolved_kind}
-        if resolved_kind == "agy":
-            app_data_dir = environ.get("ANTIGRAVITY_APP_DATA_DIR")
-            if app_data_dir:
-                extra["app_data_dir"] = app_data_dir
-        else:
-            extra["transcript_id"] = environ.get("CLAUDE_CODE_SESSION_ID")
-        _record(session_id, root, pid=os.getpid(), cwd=os.getcwd(), started_ns=time.time_ns(), stopped_ns=None, **extra)
+    with listening(session_id, kind=kind, root=root, environ=environ) as check:
+        if check is None:
+            print(f"ding: another `ding inbox --wait` or `ding watch` already runs for {bare(session_id)}",
+                  file=sys.stderr)
+            return 1
         try:
-            seen, beat = None, time.monotonic()
             while True:
-                if time.monotonic() - beat >= HEARTBEAT_SECONDS:
-                    beat = time.monotonic()
-                    _record(session_id, root, seen_ns=time.time_ns())
-                try:
-                    stat = inbox.stat()
-                    size = (stat.st_size, stat.st_mtime_ns)
-                except FileNotFoundError:
-                    size = None
-                if size != seen:
-                    seen = size
-                    messages = pending(session_id, root)
-                    if messages:
-                        show(session_id, messages, out, root)
-                        return 0
+                messages = check()
+                if messages:
+                    show(session_id, messages, out, root)
+                    return 0
                 time.sleep(poll)
         except KeyboardInterrupt:
             return 130
-        finally:
-            _record(session_id, root, stopped_ns=time.time_ns())

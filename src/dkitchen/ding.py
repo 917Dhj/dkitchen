@@ -1240,11 +1240,11 @@ CLAUDE_BOARD_HOURS = 24  # a Claude Code session without a waiter stays on the b
 
 
 def standing_holder_ids() -> set[str]:
-    """Session ids currently holding a standing role for this repository, or empty outside a repo."""
+    """Session ids currently holding a standing role in any repository on this host, so `board --all` hides them too."""
     try:
-        from dkitchen import config, roles
-        return roles.holder_ids(config.load().repository())
-    except (OSError, ValueError, RuntimeError):
+        from dkitchen import roles
+        return roles.all_holder_ids()
+    except (OSError, ValueError):
         return set()
 
 
@@ -2060,7 +2060,9 @@ def show_claude(args) -> int:
                                "it records one when it first runs `ding inbox --wait`")
         reply = inbox.last_reply(entry["transcript_id"])
     if reply is None:
-        raise NoFinalReply(f"no assistant reply found in the transcript of {name} session {session_id}")
+        hint = (" (ding reads Antigravity's internal transcript, whose place or format may have changed; "
+                "read the reply in agy itself)" if entry_kind == "agy" else "")
+        raise NoFinalReply(f"no assistant reply found in the transcript of {name} session {session_id}{hint}")
     print(reply_head(reply) if args.head else reply)
     return 0
 
@@ -2428,10 +2430,10 @@ def main(argv=None) -> int:
                "  ding rule 42 reply.md --reply-to https://github.com/o/r/issues/42#issuecomment-123 --notify '#42'\n"
                "  gh api repos/o/r/issues/42 --jq .body > base.md   # take the baseline, edit a copy, then:\n"
                "  ding rule 42 new-body.md --edit-body --base base.md\n"
-               "  ding rule 42 reply.md --no-notify   # an actionable ruling meant for the orchestrator\n"
-               "--notify takes what `ding send` takes: a Codex session (UUID, name), '#N', or a ticket URL, which\n"
-               "also reach a Claude Code executor's inbox. A SendMessage address (uds:, bridge:, did:) is refused;\n"
-               "tell those sessions with SendMessage after the URL is printed.")
+               "  ding rule 42 reply.md --notify-role Orchestrator   # an actionable ruling meant for the orchestrator\n"
+               "--notify takes what `ding send` takes: a Codex session (UUID, name), claude:<id>, agy:<id>, '#N', or\n"
+               "a ticket URL, which also reaches a Claude Code executor's inbox; --notify-role takes a standing role.\n"
+               "A SendMessage address (uds:, bridge:, did:) is refused before posting; use --notify-role instead.")
     sub.add_argument("ticket", type=int, help="Ticket number")
     sub.add_argument("draft", help="Draft file (UTF-8): the comment, or with --edit-body the new ticket body")
     sub.add_argument("--reply-to", help="Comment answered, as its link or id; stops when later comments exist")
