@@ -53,8 +53,10 @@ def ruling_type(draft: str, config: Config) -> str:
     return draft.split("\n")[1][len(config.rule.type_label) + len(config.roles.separator):].strip()
 
 
-def notify_target(args, config: Config, ticket: int, draft: str) -> str | None:
-    """Who hears about the ruling: --notify, else the ticket's executor for a comment of a notifying type."""
+def notify_target(args, config: Config, ticket: int, draft: str, *, role_target: str | None = None) -> str | None:
+    """Who hears about the ruling: --notify-role / --notify, else the ticket's executor for a notifying type."""
+    if role_target is not None:
+        return role_target
     if args.notify is not None or args.no_notify or args.edit_body:
         return args.notify
     return f"#{ticket}" if ruling_type(draft, config) in config.rule.default_notify_types else None
@@ -114,7 +116,8 @@ def notify(config: Config, args, target: str | None, ticket: int, url: str, draf
     message = config.rule.notify.format(ticket=ticket, url=url, first_line=first_line(draft))
     if "{first_line}" not in config.rule.notify:
         message += "\n" + first_line(draft)
-    hint = ("" if args.notify is not None else
+    explicit = args.notify is not None or getattr(args, "notify_role", None) is not None
+    hint = ("" if explicit else
             f" It went to {target} because the ruling's type notifies by default; when a ruling of this type is "
             "not for the ticket's executor, pass --no-notify.")
     return deliver(target, config.roles.designer, message, url, hint)
@@ -142,7 +145,7 @@ def normal(text: str) -> str:
     return text.replace("\r\n", "\n").rstrip("\r\n")
 
 
-def edit_body(config: Config, repo: str, ticket: int, args, draft: str) -> int:
+def edit_body(config: Config, repo: str, ticket: int, args, draft: str, *, role_target: str | None = None) -> int:
     """Replace the ticket body when it still equals the --base file, then check what was written back."""
     path = f"repos/{repo}/issues/{ticket}"
 
@@ -169,14 +172,22 @@ def edit_body(config: Config, repo: str, ticket: int, args, draft: str) -> int:
     if current().rstrip("\n").encode("utf-8") != draft.rstrip("\n").encode("utf-8"):
         return fail(f"edited {url}, but the body read back differs from the draft; check the ticket before relying on it")
     print(url)
-    return notify(config, args, args.notify, ticket, url, draft)
+    return notify(config, args, role_target if role_target is not None else args.notify, ticket, url, draft)
 
 
 def rule(args, config: Config) -> int:
     ticket = args.ticket
     if args.notify and CLAUDE_ADDRESS.search(args.notify):
-        return fail(f"--notify {args.notify}: that is a SendMessage address; give the ticket or the Claude Code "
-                    "session id, whose inbox ding can reach. Nothing posted")
+        return fail(f"--notify {args.notify}: that is a SendMessage address; give the ticket, --notify-role NAME, "
+                    "or the session id, whose inbox ding can reach. Nothing posted")
+    role_target = None
+    notify_role = getattr(args, "notify_role", None)
+    if notify_role is not None:
+        from dkitchen import roles
+        try:
+            role_target = roles.target(notify_role, config)
+        except ValueError as error:
+            return fail(f"--notify-role {notify_role}: {error}. Nothing posted")
     try:
         with open(args.draft, encoding="utf-8") as handle:
             draft = handle.read()
@@ -188,14 +199,14 @@ def rule(args, config: Config) -> int:
         problem = format_problem(draft, config)
         if problem:
             return fail(f"{args.draft}: {problem}. Nothing posted")
-    target = notify_target(args, config, ticket, draft)
+    target = notify_target(args, config, ticket, draft, role_target=role_target)
     try:
         repo = args.repo or config.repository()
         args.repo = repo
         if refs.check_refs(_refs_args(args), emit_json=False):
             return fail("check-refs found wrong or unreadable references; fix the draft. Nothing posted")
         if args.edit_body:
-            return edit_body(config, repo, ticket, args, draft)
+            return edit_body(config, repo, ticket, args, draft, role_target=role_target)
         stop = guard_reply(config, repo, ticket, args)
         if stop is not None:
             return stop

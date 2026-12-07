@@ -154,7 +154,14 @@ def test_rendered_kitchen_has_no_markers_and_no_broken_links(tmp_path, templates
     result = subprocess.run([sys.executable, str(RENDER), "--templates", templates, "--modules", modules, "--out", str(out)],
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert "## AGENTS.md" in result.stdout and "## CLAUDE.md" in result.stdout and "module:" not in result.stdout
+    assert "## AGENTS.md" in result.stdout and "## CLAUDE.md" in result.stdout and "## GEMINI.md" in result.stdout
+    assert "module:" not in result.stdout
+    agents_section = result.stdout.split("## AGENTS.md", 1)[1].split("## CLAUDE.md", 1)[0]
+    claude_section = result.stdout.split("## CLAUDE.md", 1)[1].split("## GEMINI.md", 1)[0]
+    gemini_section = result.stdout.split("## GEMINI.md", 1)[1]
+    assert "**Watch**:" not in agents_section and "**Inbox**:" not in agents_section and "Execution boundaries" not in agents_section
+    assert "@AGENTS.md" in claude_section and "**Watch**:" in claude_section and "**Inbox**:" in claude_section
+    assert "@AGENTS.md" not in gemini_section and "**Watch**:" in gemini_section and "**Inbox**:" in gemini_section
     for path in out.glob("*.md"):
         text = path.read_text()
         assert "module:" not in text, path

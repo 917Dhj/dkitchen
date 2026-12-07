@@ -518,3 +518,158 @@ def test_watch_skips_an_unreadable_ticket_and_old_records(silent_owner, monkeypa
     inbox._record(CLAUDE_ID, claimed_ns=time.time_ns() - int((watch.WAITER_LOOKBACK_DAYS * 1440 + 1) * 60e9))
     monkeypatch.setattr(watch, "gh", lambda path: pytest.fail("old records are not rechecked"))
     assert silent_owner.check() == []
+
+
+AGY_ID = "aaaaaaaa-1111-4222-8333-444444444444"
+
+
+def agy_transcript(app_data_dir, session_id, *replies):
+    path = app_data_dir / "brain" / session_id / ".system_generated/logs/transcript.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [{"step_index": 0, "type": "USER_INPUT", "content": "hi"}]
+    for idx, reply in enumerate(replies, 1):
+        lines.append({"step_index": idx * 2 - 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command"}]})
+        lines.append({"step_index": idx * 2, "type": "PLANNER_RESPONSE", "content": reply})
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\nnot json\n", encoding="utf-8")
+    return path
+
+
+def test_identity_recognizes_antigravity_after_codex_and_claude():
+    assert inbox.current_session({"ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == ("agy", AGY_ID)
+    assert inbox.current_session({"CLAUDE_CODE_SESSION_ID": TRANSCRIPT_ID,
+                                  "ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == ("claude", TRANSCRIPT_ID)
+    assert inbox.current_session({"CODEX_THREAD_ID": THREAD_ID,
+                                  "ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == ("codex", THREAD_ID)
+    assert inbox.current_session({"ANTIGRAVITY_CONVERSATION_ID": "not-a-uuid"}) is None
+
+
+def test_agy_inbox_wait_read_status_info_and_bare_uuid(tmp_path, monkeypatch, capsys):
+    app_data = tmp_path / "agy-data"
+    agy_transcript(app_data, AGY_ID, "Older reply.", "Ready to review.\n\nSecond paragraph.")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data))
+
+    results = []
+    worker = threading.Thread(target=lambda: results.append(
+        inbox.wait(AGY_ID, block=True, poll=0.02, kind="agy")))
+    worker.start()
+    deadline = time.monotonic() + 5
+    while inbox.listener(AGY_ID) is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    recorded = inbox.listener(AGY_ID)
+    assert recorded["kind"] == "agy" and recorded["app_data_dir"] == str(app_data)
+    assert ding.resolve_target(AGY_ID, None, None) == f"agy:{AGY_ID}"
+    assert ding.main(["read", f"agy:{AGY_ID}"]) == 0
+    assert capsys.readouterr().out == "Ready to review.\n\nSecond paragraph.\n"
+    assert ding.main(["read", "--head", f"agy:{AGY_ID}"]) == 0
+    assert capsys.readouterr().out == "Ready to review.\n"
+    assert ding.main(["status", f"agy:{AGY_ID}"]) == 0
+    assert json.loads(capsys.readouterr().out)["type"] == "waiting"
+    assert ding.main(["info", f"agy:{AGY_ID}"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["id"] == f"agy:{AGY_ID}" and info["status"]["type"] == "waiting"
+
+    assert ding.main(["send", f"agy:{AGY_ID}", "--from", "Orchestrator", "--message", "ping"]) == 0
+    worker.join(5)
+    assert results == [0]
+    assert "ping" in capsys.readouterr().out
+
+
+def test_send_read_status_info_run_by_role_and_auto_from(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    app_data = tmp_path / "agy-data"
+    agy_transcript(app_data, AGY_ID, "Design ruling ready.\n\nMore details.")
+    (tmp_path / ".dkitchen.toml").write_text('repo = "example/project"\n', encoding="utf-8")
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+
+    # Orchestrator on Claude Code, Designer on agy.
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Orchestrator"]) == 0
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data))
+    assert ding.main(["role", "take", "Designer"]) == 0
+    capsys.readouterr()
+
+    # Record agy waiter as active.
+    _, lock, info_path = inbox.paths(AGY_ID)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    info_path.write_text(json.dumps({"kind": "agy", "pid": os.getpid(), "cwd": str(tmp_path),
+                                     "app_data_dir": str(app_data), "started_ns": time.time_ns()}))
+    with open(lock, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        # Switch back to Claude Orchestrator and send to Designer by --role without explicit --from.
+        monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+        monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+        assert ding.main(["send", "--role", "Designer", "--message", "first ping"]) == 0
+        assert ding.main(["send", "--role", "Designer", "--supersede", "--message", "updated ping"]) == 0
+        err = capsys.readouterr().err
+        assert "withdrew 1 earlier unread message(s) from Orchestrator" in err
+        assert [event["text"] for event in inbox.take(AGY_ID)] == ["[from Orchestrator]\nupdated ping"]
+
+        assert ding.main(["read", "--head", "--role", "Designer"]) == 0
+        assert capsys.readouterr().out == "Design ruling ready.\n"
+        assert ding.main(["status", "--role", "Designer"]) == 0
+        assert json.loads(capsys.readouterr().out)["type"] == "waiting"
+        assert ding.main(["info", "--role", "Designer"]) == 0
+        assert json.loads(capsys.readouterr().out)["id"] == f"agy:{AGY_ID}"
+
+        record = tmp_path / "run.jsonl"
+        assert ding.main(["run", "--role", "Designer", "--message", "done", "--record", str(record), "--",
+                          "python3", "-c", "pass"]) == 0
+        assert any("done" in event["text"] for event in inbox.take(AGY_ID))
+
+
+def test_board_filters_standing_role_holders_without_ticket(tmp_path, waiter, claude_home, monkeypatch, capsys):
+    from dkitchen import config
+    transcript(claude_home, "Working on executor ticket.")
+    waiter(CLAUDE_ID)
+    inbox.note_claim(CLAUDE_ID, ticket="example/project#42", cwd="/w")
+
+    # Standing role holder (agy) running inbox --wait in same repo, with no ticket.
+    _, lock, info_path = inbox.paths(AGY_ID)
+    info_path.write_text(json.dumps({"kind": "agy", "pid": os.getpid(), "cwd": "/w", "started_ns": time.time_ns()}))
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    capsys.readouterr()
+
+    monkeypatch.setattr(ding, "repository_roots", lambda: [inbox.Path("/w")])
+    monkeypatch.setattr(ding, "socket_path", lambda path: (_ for _ in ()).throw(ValueError("no socket")))
+    monkeypatch.setattr(ding, "unwrapped_tasks", lambda **kwargs: [])
+    with open(lock, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        assert ding.main(["board", "--no-issue-lookup"]) == 0
+    out = capsys.readouterr().out
+    assert f"claude:{CLAUDE_ID}" in out
+    assert f"agy:{AGY_ID}" not in out
+
+
+def test_claim_refuses_agy_session_in_phase_1(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["claim", "#42"]) == 1
+    assert "Codex session" in capsys.readouterr().err
+
+
+def test_send_does_not_guess_from_when_one_session_holds_two_roles(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Orchestrator"]) == 0
+    assert ding.main(["role", "take", "Verifier"]) == 0
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    capsys.readouterr()
+
+    assert ding.main(["send", "--role", "Designer", "--message", "hello"]) == ding.NO_LISTENER_EXIT
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["hello"]

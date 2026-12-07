@@ -15,7 +15,7 @@ Shared install steps, such as prerequisites, language, rendering, and pointer bl
 Read the repo's starting state; assume nothing.
 
 - **Prerequisites**: each one in [Installing](../../kitchen/README.md#installing).
-- **Existing setup**: `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `docs/agents/`, `.dkitchen.toml`, `.claude/settings.json`, and `ding kitchen`, which names a kitchen kept in its own repo and linked on this machine; when there is one, read the existing setup in its checkout. Note which build skills already ran: `docs/agents/roles.md` for `build-team`, `docs/agents/code.md` for `build-repo`, `docs/agents/runner.md` for `build-runner`, `docs/agents/unattended.md` for `build-night`.
+- **Existing setup**: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/CLAUDE.md`, `docs/agents/`, `.dkitchen.toml`, `.claude/settings.json`, and `ding kitchen`, which names a kitchen kept in its own repo and linked on this machine; when there is one, read the existing setup in its checkout. Note which build skills already ran: `docs/agents/roles.md` for `build-team`, `docs/agents/code.md` for `build-repo`, `docs/agents/runner.md` for `build-runner`, `docs/agents/unattended.md` for `build-night`.
 - **The work**: the README, the main code, how tests run, whether scripts loop over items, and whether there are long jobs, several parallel workstreams, or a user who wants progress while away.
 - **Language**: the language the user writes to you in, and the language of the repo's docs.
 - **Who else works here**: the other authors in the last six months (`git shortlog -sne --since=6.months HEAD`), open PRs by other people, an organization owner, branch protection, and a `CODEOWNERS` file. Any of these makes the repo shared.
@@ -24,7 +24,7 @@ Done when you can name, with evidence, each prerequisite's state, which build sk
 
 ## 2. Present the findings
 
-Summarize what is present and what is missing in a short list. Missing prerequisites come first, each with the command that fixes it. When Claude Code or Codex is unavailable, say plainly that this version of dkitchen needs both, and ask whether to stop or to install the rules anyway.
+Summarize what is present and what is missing in a short list. Missing prerequisites come first, each with the command that fixes it. When neither Claude Code nor Antigravity (`agy`) is available, or when Codex is unavailable, say plainly what this version of dkitchen needs, and ask whether to stop or to install the rules anyway.
 
 Then lay out the road ahead, so the user knows what each later question is for: the steps below in one line each, and for each build skill in step 3's table, one line on what it installs and what the user gets from it. Mark the ones exploration found already installed.
 
@@ -54,7 +54,7 @@ Only for a kitchen of its own; skip this step for a kitchen in this repo. Show t
 1. `gh repo create <owner>/<name> --private`, cloned to the settled path.
 2. In it, a `.dkitchen.toml` with `repo = "<owner>/<name>"`, `code = "<this repo>"`, and `shared = true` when this repo is shared, and a `.gitignore` listing `CLAUDE.local.md` and `.claude/settings.local.json`. Commit and push them.
 3. `ding kitchen link <this checkout>`, run in the kitchen's checkout; `ding kitchen` there then names both.
-4. The files that tie this machine's sessions to the code repo, kept out of Git: `CLAUDE.local.md` with one line, "The code repo, `<this repo>`, is checked out at `<this checkout>`.", and `.claude/settings.local.json` with `{"permissions": {"additionalDirectories": ["<this checkout>"]}}`, so the standing roles read and search the code repo without asking.
+4. The files that tie this machine's sessions to the code repo, kept out of Git: `CLAUDE.local.md` with one line, "The code repo, `<this repo>`, is checked out at `<this checkout>`.", and `.claude/settings.local.json` with `{"permissions": {"additionalDirectories": ["<this checkout>"]}}`, so Claude Code standing roles read and search the code repo without asking. Antigravity (`agy`) standing roles find the same checkout via `ding kitchen` (and can launch with `agy --add-dir <this checkout>`).
 
 From here on, every path a build skill names is in the kitchen's checkout, and its `ding` and `gh` commands run there, as [Installing](../../kitchen/README.md#installing) says. Another machine that runs sessions repeats steps 3 and 4 with its own paths.
 

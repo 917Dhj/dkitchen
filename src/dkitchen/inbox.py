@@ -1,16 +1,17 @@
-"""File inboxes for Claude Code sessions.
+"""File inboxes for Claude Code and Antigravity (agy) sessions.
 
-`ding` cannot push a message into a Claude Code session, so the session pulls: it keeps `ding inbox --wait` running
-as a background task, and Claude Code wakes the session when that task exits. Senders append to the session's inbox
-file; the waiter prints unread messages, marks them read, and exits.
+`ding` cannot push a message into a Claude Code or Antigravity session, so the session pulls: it keeps
+`ding inbox --wait` running as a background task, and the host wakes the session when that task exits. Senders append
+to the session's inbox file; the waiter prints unread messages, marks them read, and exits.
 
 Each session has, under ``$XDG_STATE_HOME/ding/inbox`` (default ``~/.local/state/ding/inbox``):
 
 - ``<id>.jsonl``: append-only events: ``message``, ``read`` (ids the waiter printed), ``withdrawn`` (ids a sender
   superseded before they were read).
 - ``<id>.lock``: held with ``flock`` by the live waiter, so liveness needs no pid check.
-- ``<id>.waiter.json``: what the session recorded: the ticket it claimed and when, and its latest waiter's pid,
-  transcript id, working directory, start, last heartbeat, and stop.
+- ``<id>.waiter.json``: what the session recorded: its kind (``claude`` or ``agy``), the ticket it claimed and when,
+  and its latest waiter's pid, transcript id (Claude) or app_data_dir (agy), working directory, start, last heartbeat,
+  and stop.
 """
 
 from __future__ import annotations
@@ -27,6 +28,9 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 PREFIX = "claude:"
+AGY_PREFIX = "agy:"
+PREFIXES = {"claude": PREFIX, "agy": AGY_PREFIX}
+LABELS = {"claude": "Claude Code", "agy": "Antigravity"}
 ACTIVE_MINUTES = 30  # a Claude owner without a waiter still counts as working this long after its last read
 HEARTBEAT_SECONDS = 60  # how often a live waiter stamps its record, so a killed waiter's last moment is known
 STAMPS = ("claimed_ns", "started_ns", "seen_ns", "stopped_ns")  # moments the session had, or took, a waiter
@@ -42,7 +46,7 @@ def valid_id(value: str) -> bool:
 
 
 def current_session(environ: dict | None = None) -> tuple[str, str] | None:
-    """The calling session as (kind, id): ("codex", thread id) or ("claude", session id); None outside both."""
+    """The calling session as (kind, id): ("codex", thread id), ("claude", session id), or ("agy", conversation id)."""
     environ = os.environ if environ is None else environ
     try:
         return "codex", str(UUID(environ.get("CODEX_THREAD_ID", "")))
@@ -52,28 +56,62 @@ def current_session(environ: dict | None = None) -> tuple[str, str] | None:
         value = environ.get(key, "").strip()
         if value and valid_id(value):
             return "claude", value
+    try:
+        return "agy", str(UUID(environ.get("ANTIGRAVITY_CONVERSATION_ID", "")))
+    except ValueError:
+        pass
+    return None
+
+
+def kind_of(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    for kind, prefix in PREFIXES.items():
+        if value.startswith(prefix):
+            return kind
     return None
 
 
 def is_target(value: object) -> bool:
-    return isinstance(value, str) and value.startswith(PREFIX)
+    return kind_of(value) is not None
 
 
-def target(session_id: str) -> str:
+def label(kind: str | None) -> str:
+    return LABELS.get(kind or "claude", "Claude Code")
+
+
+def target(session_id: str, kind: str | None = None) -> str:
+    inferred = kind_of(session_id)
+    if inferred is not None:
+        session_id = bare(session_id)
+        kind = kind or inferred
+    kind = kind or "claude"
+    if kind not in PREFIXES:
+        raise ValueError(f"unsupported inbox session kind: {kind!r}")
     if not valid_id(session_id):
-        raise ValueError(f"not a Claude Code session id: {session_id!r}")
-    return PREFIX + session_id
+        raise ValueError(f"not a {label(kind)} session id: {session_id!r}")
+    return PREFIXES[kind] + session_id
 
 
 def bare(value: str) -> str:
-    return value[len(PREFIX):] if is_target(value) else value
+    kind = kind_of(value)
+    return value[len(PREFIXES[kind]):] if kind is not None else value
+
+
+def session_kind(session_id: str, root: Path | None = None, *, default: str = "claude") -> str:
+    kind = kind_of(session_id)
+    if kind is not None:
+        return kind
+    stored = recorded(session_id, root).get("kind")
+    return stored if stored in PREFIXES else default
 
 
 def paths(session_id: str, root: Path | None = None) -> tuple[Path, Path, Path]:
     root = root or state_root()
+    kind = kind_of(session_id)
     session_id = bare(session_id)
     if not valid_id(session_id):
-        raise ValueError(f"not a Claude Code session id: {session_id!r}")
+        raise ValueError(f"not a {label(kind)} session id: {session_id!r}")
     return root / f"{session_id}.jsonl", root / f"{session_id}.lock", root / f"{session_id}.waiter.json"
 
 
@@ -273,8 +311,9 @@ def status(entry: dict, now_ns: int | None = None) -> dict:
 
 
 def describe(entry: dict, now_ns: int | None = None) -> dict:
-    """What `ding info` prints for a Claude Code session; `name` is None, since ding cannot see the title."""
-    return {"id": target(entry["id"]), "name": None, "cwd": entry.get("cwd"), "status": status(entry, now_ns),
+    """What `ding info` prints for an inbox session; `name` is None, since ding cannot see the title."""
+    kind = entry.get("kind") if entry.get("kind") in PREFIXES else "claude"
+    return {"id": target(entry["id"], kind), "name": None, "cwd": entry.get("cwd"), "status": status(entry, now_ns),
             "ticket": entry.get("ticket"), "transcript_id": entry.get("transcript_id")}
 
 
@@ -285,6 +324,30 @@ def transcript(transcript_id: str, home: Path | None = None) -> Path | None:
     base = home or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     found = sorted((base / "projects").glob(f"*/{transcript_id}.jsonl"), key=lambda path: path.stat().st_mtime)
     return found[-1] if found else None
+
+
+def agy_transcript(session_id: str, app_data_dir: str | Path | None = None) -> Path | None:
+    """The Antigravity (agy) transcript file for this conversation id, checking recorded and default app data dirs."""
+    session_id = bare(session_id)
+    if not session_id or not valid_id(session_id):
+        return None
+    roots: list[Path] = []
+    if app_data_dir:
+        roots.append(Path(app_data_dir))
+    else:
+        env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+        if env_dir:
+            roots.append(Path(env_dir))
+        roots.extend([Path.home() / ".gemini/antigravity-cli", Path.home() / ".gemini/antigravity"])
+    seen: set[Path] = set()
+    for base in roots:
+        if base in seen:
+            continue
+        seen.add(base)
+        path = base / "brain" / session_id / ".system_generated/logs/transcript.jsonl"
+        if path.is_file():
+            return path
+    return None
 
 
 def _lines_backwards(path: Path, chunk: int = 1 << 16) -> Iterator[bytes]:
@@ -326,6 +389,34 @@ def last_reply(transcript_id: str, home: Path | None = None) -> str | None:
     return None
 
 
+def agy_last_reply(session_id: str, app_data_dir: str | Path | None = None) -> str | None:
+    """The text of an Antigravity (agy) transcript's last PLANNER_RESPONSE that has content."""
+    path = agy_transcript(session_id, app_data_dir)
+    if path is None:
+        return None
+    for line in _lines_backwards(path):
+        if b'"PLANNER_RESPONSE"' not in line:
+            continue
+        try:
+            event = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "PLANNER_RESPONSE":
+            continue
+        content = event.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+    return None
+
+
+def entry_last_reply(entry: dict) -> str | None:
+    """The last assistant reply for an inbox session record, dispatching on its kind."""
+    kind = entry.get("kind") if entry.get("kind") in PREFIXES else "claude"
+    if kind == "agy":
+        return agy_last_reply(entry["id"], entry.get("app_data_dir"))
+    return last_reply(entry.get("transcript_id") or "")
+
+
 def by_transcript(transcript_id: str, root: Path | None = None) -> str | None:
     """The session whose waiter recorded this transcript id, newest first."""
     root = root or state_root()
@@ -357,10 +448,19 @@ def render(messages: list[dict]) -> str:
 
 
 def wait(session_id: str, *, block: bool = True, show_all: bool = False, poll: float = 1.0,
-         root: Path | None = None, out=None, environ: dict | None = None) -> int:
+         root: Path | None = None, out=None, environ: dict | None = None, kind: str | None = None) -> int:
     """Print unread messages and mark them read; with block, first wait until one arrives."""
     out = out or sys.stdout
     environ = os.environ if environ is None else environ
+    resolved_kind = kind or kind_of(session_id)
+    session_id = bare(session_id)
+    if resolved_kind is None:
+        stored_kind = recorded(session_id, root).get("kind")
+        if stored_kind in PREFIXES:
+            resolved_kind = stored_kind
+        else:
+            caller = current_session(environ)
+            resolved_kind = caller[0] if caller and caller[0] in PREFIXES else "claude"
     inbox, lock, _ = paths(session_id, root)
     _ensure(inbox.parent)
     if show_all:
@@ -386,8 +486,14 @@ def wait(session_id: str, *, block: bool = True, show_all: bool = False, poll: f
                     print(f"ding: another `ding inbox --wait` already runs for {bare(session_id)}", file=sys.stderr)
                     return 1
                 time.sleep(0.05)
-        _record(session_id, root, pid=os.getpid(), transcript_id=environ.get("CLAUDE_CODE_SESSION_ID"),
-                cwd=os.getcwd(), started_ns=time.time_ns(), stopped_ns=None)
+        extra = {"kind": resolved_kind}
+        if resolved_kind == "agy":
+            app_data_dir = environ.get("ANTIGRAVITY_APP_DATA_DIR")
+            if app_data_dir:
+                extra["app_data_dir"] = app_data_dir
+        else:
+            extra["transcript_id"] = environ.get("CLAUDE_CODE_SESSION_ID")
+        _record(session_id, root, pid=os.getpid(), cwd=os.getcwd(), started_ns=time.time_ns(), stopped_ns=None, **extra)
         try:
             seen, beat = None, time.monotonic()
             while True:

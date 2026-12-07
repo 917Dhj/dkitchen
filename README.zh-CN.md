@@ -41,9 +41,9 @@ dkitchen 就这样组织你的 agent。你是主厨。
 | 岗位 | 在后厨相当于 | 做什么 | 由谁担任 |
 | --- | --- | --- | --- |
 | 👑 **你** | 主厨 | 定方向，批设计和预算，判断结果对论文意味着什么。 | 你 |
-| 🤖 **总编排** | 出菜口的副主厨 | 排票、排 GPU 和并发；合并 PR、关票，向你汇报事实。 | Claude Code · Claude Opus 5.5 |
-| 🤔 **总设计** | 研发菜谱的厨师 | 写票，设计方法和所有模型会看到的文字，解读结果。 | Claude Code · Claude Opus 5.5 |
-| 🔍 **总核查** | 试菜的人 | 对照代码和数据抽查跑完的运行和产物，并审 PR。只报告查到了什么，不做决定。 | Claude Code · Claude Sonnet 5.5 |
+| 🤖 **总编排** | 出菜口的副主厨 | 排票、排 GPU 和并发；合并 PR、关票，向你汇报事实。 | Claude Code 或 Antigravity（`agy`） |
+| 🤔 **总设计** | 研发菜谱的厨师 | 写票，设计方法和所有模型会看到的文字，解读结果。 | Claude Code 或 Antigravity（`agy`） |
+| 🔍 **总核查** | 试菜的人 | 对照代码和数据抽查跑完的运行和产物，并审 PR。只报告查到了什么，不做决定。 | Claude Code 或 Antigravity（`agy`） |
 | 🔪 **执行者** | 各灶台的厨师 | 一张票一个新会话，各自一个工作树。实现、运行，并在票里汇报。 | Codex · GPT-6.1 Sol |
 
 每个岗位都有成文的规则：自己负责什么、交给谁、什么时候必须停下。哪个岗位都不归的事，agent 会来问你。
@@ -146,7 +146,7 @@ ding launch train -- python train.py                  # 在 tmux 里跑，退出
 - Linux 或其他 POSIX 系统，装有 `tmux`
 - Python 3.10 及以上
 - 一个 GitHub 仓库和 `gh` 命令行
-- Claude Code，以及在同一用户下运行着 App Server 的 Codex
+- Claude Code 或 Antigravity CLI（`agy`）用于常驻岗位（支持自由混搭），以及在同一用户下运行着 App Server 的 Codex 用于执行者
 
 ### 1. 安装 `ding`
 

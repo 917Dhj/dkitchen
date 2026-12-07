@@ -37,7 +37,7 @@ Summarize what is present and what is missing in a short list, ending with your 
 
 Ask the sections as rounds, as [Installing](../../kitchen/README.md#installing) says, and skip any section that exploration already settled. B's details for each extra line wait for B's answer, and E and F wait for D, since the modules chosen decide which gaps and scripts exist.
 
-**A. Roles.** The kitchen has an orchestrator, a designer, a verifier, and executors. Ask which model each Claude Code role runs; the defaults are the strongest available model for the orchestrator and designer and a cheaper one for the verifier.
+**A. Roles.** The kitchen has an orchestrator, a designer, a verifier, and executors. Ask which tool (Claude Code or Antigravity `agy`, which can be mixed freely) and model each standing role runs; the defaults are the strongest available model for the orchestrator and designer and a cheaper one for the verifier.
 
 **B. Design lines.** One designer holds every design area in one context. When the areas from exploration would crowd that context, recommend a separate design line for each area that has its own decisions and tickets, such as "a training designer owns the training data, training configs, and the evaluation of trained models". When the user agrees, settle for each extra line:
 
@@ -101,8 +101,8 @@ Done when every check passes, or the user has been told exactly which one fails 
 
 Tell the user, briefly:
 
-1. which sessions to open: the orchestrator, each designer line, and the verifier in Claude Code; executors in Codex, one per ticket, each in its own worktree. In a kitchen of its own, the Claude Code roles open in the kitchen's checkout and executors in worktrees of the code repo;
-2. that the first session in each role runs `ding role take <role>` before starting its watch, so peers find it with `ding role <role>`; the session names can go into the table at the top of `docs/agents/roles.md` for people to read;
-3. that each Claude Code role starts its watch at session start, as `docs/agents/watch.md` says;
+1. which sessions to open: the orchestrator, each designer line, and the verifier in Claude Code or Antigravity (`agy`, freely mixed); executors in Codex, one per ticket, each in its own worktree. In a kitchen of its own, the standing roles open in the kitchen's checkout (with `--add-dir <code checkout>` for `agy` if desired) and executors in worktrees of the code repo;
+2. that the first session in each role runs `ding role take <role>` before starting its watch, so peers reach it with `ding send --role <role>`; the session names can go into the table at the top of `docs/agents/roles.md` for people to read;
+3. that each standing role starts both its `ding watch` and `ding inbox --wait` at session start, as `docs/agents/watch.md` says;
 4. how to start: describe the first piece of work to the designer, who writes it as a ticket with `write-ticket`;
 5. that `/shift-change` hands a role over to a fresh session when its context fills up.

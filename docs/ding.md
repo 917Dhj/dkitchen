@@ -2,7 +2,7 @@
 
 `ding` is the bell in the kitchen. It creates Codex sessions, lets one agent session message another, and wakes a session when the long job it started has finished.
 
-It talks to Codex sessions through the Codex App Server. A Claude Code session can message Codex sessions with it, and when it serves as an executor it receives messages and wake-ups through a file inbox it keeps listening on (see [Claude Code executors](#claude-code-executors-claim-and-inbox)).
+It talks to Codex sessions through the Codex App Server. Claude Code and Antigravity (`agy`) sessions can message Codex sessions and each other with `ding send` (including `--role NAME` for standing roles), and receive messages and wake-ups through a file inbox they keep listening on with `ding inbox --wait` (see [Claude Code executors](#claude-code-executors-claim-and-inbox) and [Role holders](#role-holders-role)).
 
 - [Before you start](#before-you-start)
 - [A quick tour](#a-quick-tour)
@@ -111,6 +111,8 @@ Every command that talks to one session (`read`, `status`, `info`, `rename`, `se
 | --- | --- |
 | Session UUID | `019a2b3c-...` |
 | Claude Code session id | `local_…`, or `claude:<id>` for any id |
+| Antigravity (`agy`) session id | `agy:<conversation_id>` |
+| Standing role (`send`, `read`, `status`, `info`, `run`) | `--role Designer` |
 | Exact session name, as shown by `board` | `'Evaluation runner'` |
 | Issue in the current repo | `'#42'` or `--issue 42` |
 | Issue in any repo | `917Dhj/my-repo#42` |
@@ -134,11 +136,11 @@ Claude owner: local_…          # the same, for a Claude Code executor
 
 When a name matches several sessions, or none, `ding` shows the candidates instead of guessing.
 
-A bare UUID is a Codex session unless a Claude Code inbox waiter has run under that id or recorded it as its transcript id. `rename` works on Codex sessions only; `read`, `status` and `info` also read Claude Code sessions, as [below](#read-a-session-read-status-and-info).
+A bare UUID is a Codex session unless an inbox waiter (Claude Code or `agy`) has run under that id or recorded it as its transcript id. `rename` works on Codex sessions only; `read`, `status` and `info` also read Claude Code and `agy` sessions, as [below](#read-a-session-read-status-and-info).
 
 ## Claude Code executors: `claim` and `inbox`
 
-`ding` cannot push a message into a Claude Code session, so the session pulls. It keeps `ding inbox --wait` running as a background task; when a message arrives, the waiter prints it and exits, and Claude Code wakes the session. The session starts the waiter again at once, then handles what it read; a message that arrives meanwhile wakes it again.
+`ding` cannot push a message into a Claude Code or Antigravity (`agy`) session, so the session pulls. It keeps `ding inbox --wait` running as a background task; when a message arrives, the waiter prints it and exits, and the host wakes the session. The session starts the waiter again at once, then handles what it read; a message that arrives meanwhile wakes it again. Both Claude Code executors and standing roles (Claude Code or `agy`) use `ding inbox --wait`.
 
 ```bash
 ding claim '#57'            # run by the executor itself, Codex or Claude Code
@@ -218,7 +220,7 @@ data-cleanup      /work/repo/.wt/issue57  idle    #57    Merged the loader fix. 
 | `HEAD` | The first paragraph of its latest final reply; for a Claude Code session, of the last reply in its transcript |
 | `RUN` | The state of its most recent wrapped job ([states below](#job-states)) |
 
-By default the board shows loaded sessions and sessions with registered jobs in the current Git repo and its worktrees (or the current directory outside Git), and Claude Code sessions there that keep a `ding` inbox: those whose waiter runs, and those active (claimed, waiting, or reading) in the last 24 hours. Claude Code sessions show even when the App Server cannot be reached. Options:
+By default the board shows loaded sessions and sessions with registered jobs in the current Git repo and its worktrees (or the current directory outside Git), and executor inbox sessions there: those whose waiter runs, and those active (claimed, waiting, or reading) in the last 24 hours. Standing role holders without a claimed ticket are omitted from `board` and shown by `ding role` instead. Inbox sessions show even when the App Server cannot be reached. Options:
 
 - `--all` shows every non-archived session in every directory. It is slower.
 - `--status` replaces `HEAD` with the status block from the session's latest issue comment. Otherwise it falls back to the final reply.
@@ -262,7 +264,7 @@ What counts:
 - **Outside tmux**, a process must also average at least 10% of one CPU core over its lifetime.
 - Tune both with `--min-age SECONDS` and `--min-cpu PERCENT` (values over 100 are fine for multicore jobs).
 
-Editors, language servers, Codex, Claude, tmux itself, and SSH tunnels are ignored, as is the tmux session named `ssh_tunnel`.
+Editors, language servers, Codex, Claude, Antigravity (`agy`), tmux itself, and SSH tunnels are ignored, as is the tmux session named `ssh_tunnel`.
 
 This is a heuristic. Outside tmux it can miss GPU jobs that use little CPU, and it never looks at GPUs or other machines.
 
@@ -468,12 +470,12 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | `ding log --item TEXT [--pending TEXT]` | Orchestrator | Posts a signed, UTC-stamped entry to the orchestrator log ticket: one line per `--item`, then the matters waiting for the user. With `[log] issue` set, `--issue N` for any other ticket is refused (use `gh issue comment` for a note on a work ticket, or `ding relay --comment` when its executor should hear it too) unless `--force`. An entry with no items and nothing pending (no `--pending`, or only the configured "none" word) is not posted; `ding` says so on stderr and exits 0. |
 | `ding night open\|show\|close` | Orchestrator opens/closes; any role reads | Records night orders on `[log] issue`, shows the open orders and their link, or closes them. Orders expire at `--until`. Calls no model. |
 | `ding watch [--for NAME]` | A role, in the background | Waits for GitHub activity, prints it as one batch, and exits. `--for NAME` selects requests and explicit handoffs to that role. See [Watches](../kitchen/team/watch.md). |
-| `ding role take NAME`<br>`ding role [NAME]`<br>`ding role NAME --to` | The session taking a role; anyone who needs its holder | `take` records the calling session's id (Claude Code host session id or Codex thread id) as NAME's holder on this host, for this repository, and prints the previous holder. Without NAME it lists every held role; with NAME it prints only the holder's id, and exits 1 when nobody holds it. `--to` prints the address to message the holder at now, for `SendMessage`'s `to`. See [Role holders](#role-holders-role). |
+| `ding role take NAME`<br>`ding role [NAME]`<br>`ding role NAME --to` | The session taking a role; anyone who needs its holder | `take` records the calling session's id (Claude Code session id, Antigravity `agy` conversation id, or Codex thread id) as NAME's holder on this host, for this repository, and prints the previous holder. Without NAME it lists every held role with its waiter status (`waiting`, `no-waiter`, or `codex`); with NAME it prints only the holder's id, and exits 1 when nobody holds it. `--to` prints the `ding send` target (`claude:<id>`, `agy:<id>`, or Codex thread id). See [Role holders](#role-holders-role). |
 | `ding waits [--for NAME] [--minutes N] [--stalled-hours H] [--json]` | Any role | Lists overdue unanswered waits from the latest executor comment on each open ticket, oldest first, then under `stalled:` the lines that name no wait yet have not moved for H hours. Read-only; no model calls or watch state changes. |
 | `ding check [--base REF]` | Executor before hand-over; CI on every PR | Runs the repo checks set in `[check]`, or in the checkout's `pyproject.toml` `[tool.dkitchen.check]`: layout rules on the files added since `--base` (default `origin/main`), then Ruff, import-linter and the repo's own checks on the whole tree, the guard-change trailer rule, and the byte caps on the rule files. See [Repo checks](#repo-checks). |
 | `ding map [FOLDER…]` | Any role | Lists each Python module under the library areas, or the given folders, with the first line of its docstring. |
 | `ding check-refs draft.md` | Verifier | Checks every `file:line` in a draft comment, in backticks or not (a name written right next to it must appear on that line), and every `sha256`, against `origin/main` or `--root DIR`. It also asks GitHub that each `#N` ticket, `PR#N`, issue or PR link, and comment link exists, that a `PR#N` or `/pull/` link is a PR, and that a comment link's comment belongs to the ticket in the link (`--repo` for bare `#N`, `--offline` to skip). It prints how many references of each kind it checked, and lists every wrong one and every one it could not check, also in its JSON line. Exits 1 when something is wrong. Give several drafts to check them one by one: each line then names its file, the JSON lines carry a `draft` key, and the exit status is nonzero (1 for a wrong reference, 2 for an unreadable file) if any draft fails. |
-| `ding rule 42 draft.md [--reply-to LINK_OR_ID] [--notify SESSION \| --no-notify] [--force]`<br>`ding rule 42 body.md --edit-body --base base.md` | Designer | Posts the designer's ruling on ticket #42. Nothing is sent unless the draft's line 1 starts with one of `[rule] signatures`, line 2 with the `[rule] type_label` and one of `[rule] types`, and `check-refs` finds nothing wrong (it takes `--ref`, `--root`, `--tolerance`, `--repo`, `--offline`). With `--reply-to`, it stops and lists the link and first line of every comment that came after the one answered; `--force` posts anyway. Without it, it shows the latest comment's time and first line as a hint. It posts with `gh issue comment` and prints only the comment URL on stdout. Then it sends `[rule] notify` plus the draft's complete stripped first nonempty line with `ding send`: to `--notify SESSION`, a Codex session or a Claude Code executor's inbox, or, when the comment's type is in `[rule] notify_types` (default: the first type), to `'#42'`, the ticket's executor, unless `--no-notify` is given. `--notify` and `--no-notify` exclude each other. If the notification fails, it exits 1, the error says so, and the comment stays. After `no_listener` it exits 0 and says on stderr that the message waits in the executor's inbox. A `SendMessage` address (`uds:`, `bridge:`, `did:`) is not a `ding` session, so `--notify` refuses it before posting; tell those with `SendMessage`, using the printed URL. `--edit-body` replaces the ticket body instead: it stops unless the current body equals the `--base` file (line endings and trailing newlines aside), edits with `gh issue edit`, then reads the body back and fails unless it matches the draft byte for byte, ignoring trailing newlines. The line 1 and 2 check applies to comments only, and a body edit tells someone only with `--notify`. |
+| `ding rule 42 draft.md [--reply-to LINK_OR_ID] [--notify SESSION \| --notify-role ROLE \| --no-notify] [--force]`<br>`ding rule 42 body.md --edit-body --base base.md` | Designer | Posts the designer's ruling on ticket #42. Nothing is sent unless the draft's line 1 starts with one of `[rule] signatures`, line 2 with the `[rule] type_label` and one of `[rule] types`, and `check-refs` finds nothing wrong (it takes `--ref`, `--root`, `--tolerance`, `--repo`, `--offline`). With `--reply-to`, it stops and lists the link and first line of every comment that came after the one answered; `--force` posts anyway. Without it, it shows the latest comment's time and first line as a hint. It posts with `gh issue comment` and prints only the comment URL on stdout. Then it sends `[rule] notify` plus the draft's complete stripped first nonempty line with `ding send`: to `--notify-role ROLE` (resolved via `ding role` before posting), to `--notify SESSION` (a Codex session or a Claude Code / `agy` inbox), or, when the comment's type is in `[rule] notify_types` (default: the first type), to `'#42'`, the ticket's executor, unless `--no-notify` is given. `--notify`, `--notify-role`, and `--no-notify` exclude each other. If the notification fails, it exits 1, the error says so, and the comment stays. After `no_listener` it exits 0 and says on stderr that the message waits in the session's inbox. A `SendMessage` address (`uds:`, `bridge:`, `did:`) is not a `ding` session, so `--notify` refuses it before posting. `--edit-body` replaces the ticket body instead: it stops unless the current body equals the `--base` file (line endings and trailing newlines aside), edits with `gh issue edit`, then reads the body back and fails unless it matches the draft byte for byte, ignoring trailing newlines. The line 1 and 2 check applies to comments only, and a body edit tells someone only with `--notify` or `--notify-role`. |
 
 Every merge checks the repository's current default branch against the PR base. A stacked PR targeting another branch is refused with both branch names; there is no bypass.
 
@@ -591,14 +593,15 @@ Run `ding watch --help` for the timing options.
 
 ### Role holders: `role`
 
-Session names are not identities: a fork copies the name, and a handover leaves two sessions under it. `ding role take NAME`, run inside the session that takes the role, records that session's id instead. NAME is a standing role, held by one session: the orchestrator, a designer line, or the verifier, by its `[roles]` name or an alias from `[roles.aliases]`. It is stored under its configured name, so `ding role ALIAS` finds the same holder. The executor and the user are refused: executors are one per ticket and found by their claim lines, and the user is not a session. Outside a Claude Code or Codex session it refuses; nobody types an id by hand.
+Session names are not identities: a fork copies the name, and a handover leaves two sessions under it. `ding role take NAME`, run inside the session that takes the role, records that session's id instead (Claude Code session id, Antigravity `agy` conversation id, or Codex thread id). NAME is a standing role, held by one session: the orchestrator, a designer line, or the verifier, by its `[roles]` name or an alias from `[roles.aliases]`. It is stored under its configured name, so `ding role ALIAS` finds the same holder. The executor and the user are refused: executors are one per ticket and found by their claim lines, and the user is not a session. Outside a Claude Code, Antigravity (`agy`), or Codex session it refuses; nobody types an id by hand.
 
-To message a role, send to what `ding role NAME --to` prints, and look it up again for each send. To reply, copy the incoming message's `from`. The id that `ding role NAME` prints stays the holder's identity, for scripts and logs, but the desktop app delivers a `local_…` id only between sessions on the same SSH connection.
+To message a standing role, run `ding send --role NAME --message …` (which resolves the holder fresh, routes through the holder's file inbox for Claude Code and `agy` sessions or App Server for Codex, and fills `--from` automatically when the calling session uniquely holds a standing role). `ding read`, `ding status`, `ding info`, and `ding run` also accept `--role NAME`, and `ding rule` accepts `--notify-role NAME`.
 
-- **Claude Code holder.** `--to` reads `~/.claude/sessions/*.json` (under `$CLAUDE_CONFIG_DIR` when set). It keeps the records whose `hostSessionId` (or `sessionId`) is the holder's id, whose process runs, and whose `procStart` equals that process's start time in `/proc/<pid>/stat`, so files left by restarts and reused pids drop out. With exactly one left, it prints `uds:<messagingSocketPath>` once the socket exists. Every session on the host can send to that address. With none, it exits 1 with `NAME is held by ID, but no live Claude Code process has it on this host`. With more than one, it exits 1 and lists them.
-- **Codex holder.** `--to` prints the thread id, which `ding send` takes.
+- **`ding role`** lists every held role with five tab-separated columns: `role`, `kind`, `id`, `status` (`waiting` or `no-waiter` for Claude Code / `agy` inbox waiters, `codex` for Codex), and `taken_at`.
+- **`ding role NAME`** prints the holder's bare session id, for scripts and logs.
+- **`ding role NAME --to`** prints the `ding send` target for the holder: `claude:<id>`, `agy:<id>`, or a Codex thread id.
 
-A socket address is good only while its process runs, so never store one in a note or a rule.
+Standing roles on Claude Code or `agy` keep `ding inbox --wait` running as a background task alongside `ding watch` so messages from peer roles wake them immediately.
 
 Records are appended under a lock to `~/.local/state/ding/roles/OWNER-REPO.jsonl` as `{role, kind, id, taken_at, previous}`; the latest record per role wins and earlier ones stay as history. The ids are only valid on this host, and each repository keeps its own file.
 
@@ -683,7 +686,7 @@ Paths are relative and inside the repo; a path belongs to one kind only; a file 
 
 | Rule | Fails when an added file … |
 | --- | --- |
-| `root-file` | sits at the top level and is neither one of the usual names (`README*`, `LICENSE*`, `COPYING*`, `NOTICE*`, `CHANGELOG*`, `CONTRIBUTING*`, `CODE_OF_CONDUCT*`, `SECURITY*`, `CITATION*`, `AGENTS.md`, `CLAUDE.md`, `GLOSSARY.md`, `GLOSSARY-MAP.md`, `pyproject.toml`, `setup.py`, `setup.cfg`, `MANIFEST.in`, `requirements*.txt`, `*.lock`, `Makefile`, `Dockerfile`, `environment.yml`, `tox.ini`, `noxfile.py`, `conftest.py`) nor in `root_files` |
+| `root-file` | sits at the top level and is neither one of the usual names (`README*`, `LICENSE*`, `COPYING*`, `NOTICE*`, `CHANGELOG*`, `CONTRIBUTING*`, `CODE_OF_CONDUCT*`, `SECURITY*`, `CITATION*`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `GLOSSARY.md`, `GLOSSARY-MAP.md`, `pyproject.toml`, `setup.py`, `setup.cfg`, `MANIFEST.in`, `requirements*.txt`, `*.lock`, `Makefile`, `Dockerfile`, `environment.yml`, `tox.ini`, `noxfile.py`, `conftest.py`) nor in `root_files` |
 | `top-level-dir` | sits in a top-level folder no area names |
 | `no-area` | sits in a folder an area names part of, outside every area path |
 | `ticket-in-path` | has `issue12`, `ticket-12` or the like in its path (any area but vendor) |

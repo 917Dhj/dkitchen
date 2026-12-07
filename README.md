@@ -41,9 +41,9 @@ dkitchen sets up your agents the same way. You are the head chef.
 | Role | In a kitchen | What it does | Runs on |
 | --- | --- | --- | --- |
 | 👑 **You** | Head chef | Choose the direction, approve designs and budgets, decide what the results mean for your paper. | You |
-| 🤖 **Orchestrator** | Sous chef at the pass | Schedules tickets, GPUs, and concurrency. Merges PRs, closes tickets, reports facts to you. | Claude Code · Claude Opus 5.5 |
-| 🤔 **Designer** | Recipe developer | Writes tickets, designs methods and every piece of text a model will see, interprets results. | Claude Code · Claude Opus 5.5 |
-| 🔍 **Verifier** | Taster | Spot-checks finished runs and outputs against code and data, and reviews PRs. Reports what it found and never makes the call. | Claude Code · Claude Sonnet 5.5 |
+| 🤖 **Orchestrator** | Sous chef at the pass | Schedules tickets, GPUs, and concurrency. Merges PRs, closes tickets, reports facts to you. | Claude Code or Antigravity (`agy`) |
+| 🤔 **Designer** | Recipe developer | Writes tickets, designs methods and every piece of text a model will see, interprets results. | Claude Code or Antigravity (`agy`) |
+| 🔍 **Verifier** | Taster | Spot-checks finished runs and outputs against code and data, and reviews PRs. Reports what it found and never makes the call. | Claude Code or Antigravity (`agy`) |
 | 🔪 **Executors** | Line cooks | One fresh session per ticket, in its own worktree. Implements, runs, and reports on the ticket. | Codex · GPT-6.1 Sol |
 
 Each role has written rules for what it owns, what it hands off, and when it must stop. When something fits no role, the agents ask you.
@@ -146,7 +146,7 @@ The everyday skills run while the kitchen works:
 - Linux or another POSIX system, with `tmux`
 - Python 3.10 or later
 - A GitHub repo and the `gh` CLI
-- Claude Code, and Codex with its App Server running under the same user
+- Claude Code or Antigravity CLI (`agy`) for standing roles (freely mixed), and Codex with its App Server running under the same user for executors
 
 ### 1. Install `ding`
 

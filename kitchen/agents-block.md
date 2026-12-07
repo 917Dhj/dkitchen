@@ -1,6 +1,6 @@
-# Blocks for AGENTS.md and CLAUDE.md
+# Blocks for AGENTS.md, CLAUDE.md, and GEMINI.md
 
-Every session loads these lines, so each one is a pointer to a doc under `docs/agents/`, worded by when to reach it. Add the first block to `AGENTS.md`. Add the second to `CLAUDE.md`, which should also import `AGENTS.md`. The renderer keeps only the lines whose `docs/agents/` file is installed; from `.claude/CLAUDE.md`, prefix the links with `../`.
+Every session loads these lines, so each one is a pointer to a doc under `docs/agents/`, worded by when to reach it. Add the first block to `AGENTS.md`. The standing-role block goes into `CLAUDE.md` (which imports `@AGENTS.md`) and `GEMINI.md` (for Antigravity `agy`, which loads `AGENTS.md` and `GEMINI.md` automatically, keeping Codex free of standing-role instructions). The renderer keeps only the lines whose `docs/agents/` file is installed; from `.claude/CLAUDE.md`, prefix the links with `../`.
 
 ## AGENTS.md
 
@@ -16,15 +16,14 @@ Every session loads these lines, so each one is a pointer to a doc under `docs/a
 - **Waiting on the user**: before writing it, check the night orders as in [docs/agents/unattended.md](docs/agents/unattended.md#night-orders).
 ```
 
-## CLAUDE.md
+## Standing roles
 
 ```markdown
-@AGENTS.md
-
-- **Watch**: start your role's watch at session start and again after handling each batch, as a background Bash task on its own: no `&`, no output redirection, nothing chained before it (not even `ding review`). Details in [docs/agents/watch.md](docs/agents/watch.md).
+- **Watch**: start your role's watch at session start and again after handling each batch, as a background task on its own: no `&`, no output redirection, nothing chained before it (not even `ding review`). Details in [docs/agents/watch.md](docs/agents/watch.md).
+- **Inbox**: start `ding inbox --wait` at session start and again at once whenever it wakes you, as a second background task on its own (no `&`, no output redirection, nothing chained before it); peer roles message you through it ([docs/agents/messaging.md](docs/agents/messaging.md)).
 - **While the user is away** (orchestrator): move work forward as in [docs/agents/unattended.md](docs/agents/unattended.md).
 <!-- module:split -->
-- **Code repo**: the work lands in the code repo; `CLAUDE.local.md` names its checkout on this machine. Read its own `AGENTS.md` before changing or judging its code.
+- **Code repo**: the work lands in the code repo; `CLAUDE.local.md` (Claude Code) or `ding kitchen` names its checkout on this machine. Read its own `AGENTS.md` before changing or judging its code.
 <!-- /module:split -->
 
 ## Execution boundaries

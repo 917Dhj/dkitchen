@@ -1296,7 +1296,7 @@ def holder_check(config: Config, repo: str, watched: str | None):
     if role is None:
         return lambda: None
     if caller is None:
-        print(f"ding: no Claude Code or Codex session id here, so the holder of {role} is not checked",
+        print(f"ding: no Claude Code, Antigravity (agy), or Codex session id here, so the holder of {role} is not checked",
               file=sys.stderr)
         return lambda: None
     warned = False

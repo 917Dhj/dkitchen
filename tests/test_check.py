@@ -108,7 +108,7 @@ def test_a_compliant_change_passes(repo, capsys):
     change(repo, {"pkg/stats.py": '"""Summary statistics."""\n\n\ndef mean(xs):\n    return sum(xs) / len(xs)\n',
                   "tests/pkg/test_stats.py": "from pkg.stats import mean\n\n\ndef test_mean():\n    assert mean([1, 3]) == 2\n",
                   "experiments/ablation/__init__.py": "", "experiments/ablation/run.py": "print(1)\n",
-                  "docs/notes.md": "More prose.\n", "notes.md": "x"})
+                  "docs/notes.md": "More prose.\n", "GEMINI.md": "Standing role pointers.\n", "notes.md": "x"})
     code, result = run(repo, capsys)
     assert rules(result) == ["root-file"]  # notes.md at the top level is the one slip
     change(repo, {}, "Drop the top-level note", remove=["notes.md"])
