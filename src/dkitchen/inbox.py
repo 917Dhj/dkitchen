@@ -45,21 +45,77 @@ def valid_id(value: str) -> bool:
     return bool(SESSION_ID.fullmatch(value))
 
 
+PROC = Path("/proc")
+
+
+def _process_kind(argv: list[str]) -> str | None:
+    """Which agent host a process command line belongs to, or None."""
+    if not argv:
+        return None
+    names = [Path(part).name for part in argv[:4] if part and not part.startswith("-")]
+    if any(name in {"codex", "codex.js", "codex.py"} or re.fullmatch(r"codex-[A-Za-z0-9_-]+", name) for name in names):
+        return "codex"
+    if any(name in {"agy", "antigravity"} for name in names) or (
+        names and names[0] == "language_server" and any("antigravity" in part.lower() for part in argv)
+    ):
+        return "agy"
+    if any(name in {"claude", "claude.js"} for name in names) or any(
+        "claude-code" in part or "ccd-cli" in part for part in argv[:4]
+    ):
+        return "claude"
+    return None
+
+
+def _ancestor_kind(candidates: set[str], *, pid: int | None = None, proc: Path | None = None) -> str | None:
+    """Nearest ancestor process matching one of `candidates`, to break ties when a shell inherits stale env vars."""
+    proc = PROC if proc is None else proc
+    current = os.getpid() if pid is None else pid
+    seen: set[int] = set()
+    while current > 1 and current not in seen:
+        seen.add(current)
+        try:
+            stat = (proc / str(current) / "stat").read_text(encoding="utf-8", errors="replace")
+            raw = (proc / str(current) / "cmdline").read_bytes()
+        except OSError:
+            break
+        argv = [part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part]
+        kind = _process_kind(argv)
+        if kind in candidates:
+            return kind
+        fields = stat.rsplit(")", 1)[-1].split()
+        if len(fields) < 2 or not fields[1].isdigit():
+            break
+        current = int(fields[1])
+    return None
+
+
 def current_session(environ: dict | None = None) -> tuple[str, str] | None:
     """The calling session as (kind, id): ("codex", thread id), ("claude", session id), or ("agy", conversation id)."""
-    environ = os.environ if environ is None else environ
+    from_os = environ is None
+    environ = os.environ if from_os else environ
+    found: dict[str, str] = {}
     try:
-        return "codex", str(UUID(environ.get("CODEX_THREAD_ID", "")))
+        found["codex"] = str(UUID(environ.get("CODEX_THREAD_ID", "")))
     except ValueError:
         pass
     for key in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
         value = environ.get(key, "").strip()
         if value and valid_id(value):
-            return "claude", value
+            found["claude"] = value
+            break
     try:
-        return "agy", str(UUID(environ.get("ANTIGRAVITY_CONVERSATION_ID", "")))
+        found["agy"] = str(UUID(environ.get("ANTIGRAVITY_CONVERSATION_ID", "")))
     except ValueError:
         pass
+    if not found:
+        return None
+    if len(found) > 1 and from_os:
+        nearest = _ancestor_kind(set(found))
+        if nearest is not None:
+            return nearest, found[nearest]
+    for kind in ("codex", "claude", "agy"):
+        if kind in found:
+            return kind, found[kind]
     return None
 
 

@@ -1376,7 +1376,7 @@ def watch(args, config: Config) -> int:
     token = RECENT.set({})
     try:
         with ExitStack() as stack:
-            return watch_until_wake(args, config, own_inbox(stack))
+            return watch_until_wake(args, config, stack=stack)
     finally:
         RECENT.reset(token)
 
@@ -1387,7 +1387,8 @@ def print_messages(own: tuple[str, Callable[[], list[dict]]], messages: list[dic
     inbox.show(session_id, messages, sys.stdout)
 
 
-def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dict]]] | None = None) -> int:
+def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dict]]] | None = None, *,
+                     stack: ExitStack | None = None) -> int:
     try:
         discarded = os.path.samestat(os.fstat(sys.stdout.fileno()), os.stat(os.devnull))
     except (AttributeError, OSError, ValueError):
@@ -1413,6 +1414,8 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     except BlockingIOError:
         print(f"ding: another watch is using {path}; stop it before starting a new one", file=sys.stderr)
         return 3
+    if own is None and stack is not None:
+        own = own_inbox(stack)
     started = now()
     state = (json.loads(path.read_text()) if path.exists()
              else {"since": args.since or started, "seen": [], "stale": []})
@@ -1445,14 +1448,16 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
         if own is None:
             time.sleep(seconds)
             return []
-        end = time.monotonic() + seconds
+        remaining = seconds
         while True:
             if messages := own[1]():
                 return messages
-            left = end - time.monotonic()
-            if left <= 0:
+            if remaining <= 0:
                 return []
-            time.sleep(min(INBOX_POLL_SECONDS, left))
+            step = min(INBOX_POLL_SECONDS, remaining)
+            before = time.monotonic()
+            time.sleep(step)
+            remaining -= max(step, time.monotonic() - before)
 
     def woken_by_inbox(messages: list[dict]) -> int:
         if not path.exists():

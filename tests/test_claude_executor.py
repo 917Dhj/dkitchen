@@ -815,3 +815,76 @@ def test_board_hides_standing_holders_of_every_repository(tmp_path, monkeypatch)
     assert ding.main(["role", "take", "Designer"]) == 0
     monkeypatch.setattr(config, "load", lambda *args: (_ for _ in ()).throw(OSError("outside a repo")))
     assert ding.standing_holder_ids() == {AGY_ID}
+
+
+def test_current_session_prefers_nearest_host_ancestor_over_stale_env(tmp_path, monkeypatch):
+    def write_proc(chain):
+        proc = tmp_path / f"proc_{len(list(tmp_path.iterdir()))}"
+        for pid, ppid, argv in chain:
+            entry = proc / str(pid)
+            entry.mkdir(parents=True)
+            entry.joinpath("stat").write_text(f"{pid} (proc) S {ppid} 0 0 0\n")
+            entry.joinpath("cmdline").write_bytes(b"\0".join(part.encode() for part in argv) + b"\0")
+        return proc
+
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+
+    # agy CLI running inside tmux that inherited stale CLAUDE_CODE_* env vars.
+    agy_in_tmux = write_proc([
+        (30, 20, ["python3", "ding"]),
+        (20, 10, ["/root/.local/bin/agy"]),
+        (10, 5, ["tmux"]),
+        (5, 1, ["/root/.claude/remote/ccd-cli/2.1/claude"]),
+    ])
+    monkeypatch.setattr(inbox, "PROC", agy_in_tmux)
+    monkeypatch.setattr(os, "getpid", lambda: 30)
+    assert inbox.current_session() == ("agy", AGY_ID)
+
+    # Antigravity Desktop SSH hub language_server.
+    agy_hub = write_proc([
+        (30, 20, ["python3", "ding"]),
+        (20, 1, ["/root/.antigravity-hub-server/bin/2.38/language_server", "--override_ide_name", "antigravity"]),
+    ])
+    monkeypatch.setattr(inbox, "PROC", agy_hub)
+    assert inbox.current_session() == ("agy", AGY_ID)
+
+    # Claude Code running inside an agy shell.
+    claude_in_agy = write_proc([
+        (30, 20, ["python3", "ding"]),
+        (20, 10, ["node", "/lib/@anthropic-ai/claude-code/cli.js"]),
+        (10, 1, ["/root/.local/bin/agy"]),
+    ])
+    monkeypatch.setattr(inbox, "PROC", claude_in_agy)
+    assert inbox.current_session() == ("claude", CLAUDE_ID)
+
+
+def test_watch_refused_before_lock_never_touches_inbox(tmp_path, monkeypatch, capsys):
+    from dkitchen import config, watch
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    capsys.readouterr()
+
+    args = SimpleNamespace(state=tmp_path / "watch.json", checkout=tmp_path, since=None, skip_issue=[],
+                           role="Designer", interval=90, settle=0, stale_hours=6, stale_every=3600,
+                           max_errors=2, stalled_hours=48)
+    assert watch.watch(args, loaded) == 3
+    assert not inbox.known(AGY_ID)
+
+    # Same holder starting a duplicate watch on a locked state file exits 3 immediately without inbox warning.
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    lock_path = (tmp_path / "watch.json").with_suffix(".lock")
+    with open(lock_path, "w") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        started = time.monotonic()
+        assert watch.watch(args, loaded) == 3
+        elapsed = time.monotonic() - started
+    err = capsys.readouterr().err
+    assert "another watch is using" in err
+    assert "ding inbox --wait" not in err
+    assert elapsed < 1.0 and not inbox.known(CLAUDE_ID)
