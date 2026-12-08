@@ -5905,6 +5905,44 @@ def test_watch_shares_normalized_poll_cache_across_watches_and_revalidates_after
     assert 'If-None-Match: "c1"' in watch2_comment_calls[0]
 
 
+def test_watch_quiet_wake_revalidates_cached_comments_before_advancing_since(tmp_path, monkeypatch, capsys):
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "stale", lambda *args: [("2026-10-28T10:00:00Z", "#7 executor silent", 7)])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    comments = "repos/o/r/issues/comments?sort=updated&direction=desc&per_page=100&page=1"
+    # Another watch on this host cached the listing moments ago, before the user commented.
+    github.write_cache(f"rest:{comments}", [], etag='"old"')
+    late = {
+        "id": 201,
+        "issue_url": "https://api.github.com/repos/o/r/issues/12",
+        "html_url": "https://github.com/o/r/issues/12#issuecomment-201",
+        "created_at": "2026-10-28T10:31:00Z",
+        "updated_at": "2026-10-28T10:31:00Z",
+        "body": "User comment after the cached read",
+    }
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        body = json.dumps([late]) if argv[-1] == comments else "[]"
+        return subprocess.CompletedProcess(argv, 0, _http_response("200 OK", {"ETag": '"new"'}, body), "")
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    state = tmp_path / "orch.json"
+    assert ding.main(["watch", "--state", str(state), "--since", "2026-10-28T10:00:00Z",
+                      "--interval", "60", "--settle", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "#7 executor silent" in out and "User comment after the cached read" in out
+    assert any(c[-1] == comments and 'If-None-Match: "old"' in c for c in calls)
+
+
 def test_watch_sleeps_on_rate_limit_without_counting_errors(tmp_path, monkeypatch, capsys):
     loaded = config.Config(root=tmp_path, repo="o/r")
     monkeypatch.setattr(config, "load", lambda: loaded)

@@ -1655,11 +1655,13 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                 quiet += role_inbox_found
             quiet += pr_found + wait_found + close_found + job_stall_found + job_overrun_found
             if any(wakes for _, _, wakes in found) or quiet:
+                # A waking poll advances `since` to `polled_at`, so its listing must be read after that moment: a
+                # cached one may predate it and would drop comments made in between.
                 if found:
                     time.sleep(args.settle)
-                    polled_at = now()
-                    with poll_scope(0.0):
-                        found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
+                polled_at = now()
+                with poll_scope(0.0):
+                    found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
             command_found, command_pending = command_wakes(commands, checkout, command_observed, command_due,
                                                            command_failed)
             quiet += command_found
