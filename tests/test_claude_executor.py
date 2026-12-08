@@ -1011,7 +1011,10 @@ def test_new_executor_agy_fallbacks_tmux_and_print(tmp_path, monkeypatch, capsys
     tmux_cmd = launched[-1]
     assert tmux_cmd[:6] == ["/usr/bin/tmux", "new-session", "-d", "-s", "ding-agy-issue57", "-c"]
     assert "unset CLAUDE_CODE_HOST_SESSION_ID" in " ".join(tmux_cmd)
-    assert "--mode" in tmux_cmd and "auto" in tmux_cmd and "--model" in tmux_cmd and "gemini-4-neon-high" in tmux_cmd
+    assert "ANTIGRAVITY_CONVERSATION_ID" in " ".join(tmux_cmd)
+    assert "--mode" in tmux_cmd and "auto" in tmux_cmd and "--dangerously-skip-permissions" in tmux_cmd
+    assert "--model" in tmux_cmd and "gemini-4-neon-high" in tmux_cmd
+    assert json.loads(tmux_cmd[tmux_cmd.index("--settings") + 1]) == {"trustedWorkspaces": [str(work.resolve())]}
     assert tmux_cmd[tmux_cmd.index("--project") + 1] == "proj-1"
     prompt_file = Path(tmux_cmd[tmux_cmd.index("ding-agy") + 1])
     assert "Do work." in prompt_file.read_text()  # the runner deletes it once read; the fake tmux never ran it

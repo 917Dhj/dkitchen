@@ -182,7 +182,12 @@ def launch_tmux(*, cwd: Path, message: str, issue: int | None = None, name: str 
     prompt_file.write_text(message, encoding="utf-8")
     prompt_file.chmod(0o600)
 
-    agy_argv = [agy_bin, "--mode", "auto"]
+    # Unattended tmux executors run in fresh worktrees with nobody attached to answer trust or command prompts:
+    # `--settings` trusts only this session's directories (never saved), and `--dangerously-skip-permissions`
+    # keeps `ding claim`, `gh`, `ding launch`, and project tests from stalling on interactive approval.
+    trusted = [str(cwd), *(str(extra) for extra in add_dirs)]
+    settings_json = json.dumps({"trustedWorkspaces": trusted}, ensure_ascii=False)
+    agy_argv = [agy_bin, "--mode", "auto", "--dangerously-skip-permissions", "--settings", settings_json]
     if model and model.strip():
         agy_argv += ["--model", model.strip()]
     if project and project.strip():
@@ -190,7 +195,8 @@ def launch_tmux(*, cwd: Path, message: str, issue: int | None = None, name: str 
     for extra in add_dirs:
         agy_argv += ["--add-dir", str(extra)]
     runner = (
-        "unset CLAUDE_CODE_HOST_SESSION_ID CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID; "
+        "unset CLAUDE_CODE_HOST_SESSION_ID CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID "
+        "ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CSRF_TOKEN ANTIGRAVITY_PROJECT_ID; "
         'prompt=$(cat "$1") && rm -f "$1" && shift && exec "$@" -i "$prompt"'
     )
     command = [tmux, "new-session", "-d", "-s", session_name, "-c", str(cwd), "--",
