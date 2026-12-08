@@ -4,7 +4,9 @@ import pytest
 @pytest.fixture(autouse=True)
 def outside_claude_code(monkeypatch):
     """Tests may run inside a Claude Code or Antigravity (agy) session; its identity must not leak into them."""
-    for key in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"):
+    for key in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS",
+                "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_PROJECT_ID"):
         monkeypatch.delenv(key, raising=False)
 
 

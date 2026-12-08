@@ -133,6 +133,30 @@ def remove(entry: dict) -> str | None:
     return (result.stderr.strip().splitlines() or [f"git exited {result.returncode}"])[-1] if result.returncode else None
 
 
+def archive_agy_owners(repo: str, number: int) -> None:
+    """Archive any Antigravity Desktop executor conversations that owned this ticket; best effort."""
+    from dkitchen import agy
+    if not agy.available():
+        return
+    try:
+        owners = ding.ticket_owners(repo, number)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ding: could not look up agy owners to archive for {repo}#{number}: {exc}", file=sys.stderr)
+        return
+    for owner in owners:
+        if inbox.kind_of(owner) != "agy":
+            continue
+        conv = agy.get_conversation(owner)
+        if conv is not None and agy.conversation_archived(conv):
+            continue
+        try:
+            agy.archive_conversation(owner)
+        except RuntimeError as exc:
+            print(f"ding: could not archive {owner}: {exc}", file=sys.stderr)
+        else:
+            print(f"archived {owner}")
+
+
 def close(args, settings: Config) -> int:
     repo = settings.kitchen_repo()
     ticket = f"{repo}#{args.ticket}"
@@ -149,6 +173,7 @@ def close(args, settings: Config) -> int:
         if result.returncode:
             return fail(f"could not close {ticket}: {result.stderr.strip() or result.returncode}")
         print(f"closed {ticket}")
+        archive_agy_owners(repo, args.ticket)
     registered = entries()
     released = []
     for entry in (entry for entry in registered if entry["ticket"] == ticket):

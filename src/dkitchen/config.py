@@ -55,7 +55,10 @@ Every key is optional. The defaults match the English templates in kitchen/:
     # notify_types = ["actionable"]     # types that tell '#N' without --notify; default: the first type; [] for none
 
     [executor]
-    default = "codex"                    # `ding new` dispatches to this kind: "codex" or "claude"; --executor overrides
+    default = "codex"                    # `ding new` dispatches to this kind: "codex", "claude", or "agy"; --executor overrides
+    agy_model = ""                       # optional model ID for `agy` executors (e.g. "gemini-4-neon-high")
+    agy_project = ""                     # optional Antigravity Desktop projectId (default: $ANTIGRAVITY_PROJECT_ID)
+    agy_fallback = "tmux"                # outside Antigravity Desktop SSH: "tmux" (auto launch agy CLI) or "print"
 
     [launch]                             # `ding launch`
     require = []                         # flags it must be given: "progress", "expect_hours"; [] requires none
@@ -243,9 +246,13 @@ LAUNCH_REQUIRE = ("progress", "expect_hours")
 @dataclass(frozen=True)
 class Executor:
     default: str = "codex"
+    agy_model: str = ""
+    agy_project: str = ""
+    agy_fallback: str = "tmux"
 
 
-EXECUTOR_KINDS = ("codex", "claude")
+EXECUTOR_KINDS = ("codex", "claude", "agy")
+AGY_FALLBACKS = ("tmux", "print")
 
 
 @dataclass(frozen=True)
@@ -573,6 +580,13 @@ def section(cls, values: object, name: str):
         elif key == "default" and cls is Executor:
             if value not in EXECUTOR_KINDS:
                 raise ValueError(f"{FILE}: [executor] default must be one of: {', '.join(EXECUTOR_KINDS)}")
+        elif key == "agy_fallback" and cls is Executor:
+            if value not in AGY_FALLBACKS:
+                raise ValueError(f"{FILE}: [executor] agy_fallback must be one of: {', '.join(AGY_FALLBACKS)}")
+        elif key in {"agy_model", "agy_project"} and cls is Executor:
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [executor] {key} must be a single-line string")
+            value = value.strip()
         elif key == "issue":
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{FILE}: [{name}] issue must be a positive issue number")

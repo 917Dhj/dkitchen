@@ -319,9 +319,13 @@ def known(session_id: str, root: Path | None = None) -> bool:
 
 
 def note_claim(session_id: str, root: Path | None = None, *, ticket: str | None = None,
-               cwd: str | None = None) -> None:
-    """Record a claim, so the session counts as working before its first waiter starts, and which ticket it owns."""
-    fields = {key: value for key, value in (("ticket", ticket), ("cwd", cwd)) if value}
+               cwd: str | None = None, kind: str | None = None, title: str | None = None) -> None:
+    """Record a claim (or newly created session), so it counts as working before its first waiter starts."""
+    fields = {key: value for key, value in (("ticket", ticket), ("cwd", cwd), ("kind", kind), ("title", title)) if value}
+    if kind == "agy":
+        app_data_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+        if app_data_dir:
+            fields["app_data_dir"] = app_data_dir
     _record(session_id, root, claimed_ns=time.time_ns(), **fields)
 
 

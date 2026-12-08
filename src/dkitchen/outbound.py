@@ -35,7 +35,8 @@ APPROVAL_LINE = re.compile(r"(?m)^Approval: (\S+)")
 COMMENT_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)#issuecomment-(\d+)")
 CREATED_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/(pull|issues)/(\d+)")
 BARE_NUMBER = re.compile(r"(?<![\w/&#])#(\d+)(?![\w])")
-SESSION_MARKERS = ("Codex session:", "Claude session:", "Codex owner:", "Claude owner:", "PR:", "Code issue:")
+SESSION_MARKERS = ("Codex session:", "Claude session:", "Agy session:",
+                   "Codex owner:", "Claude owner:", "Agy owner:", "PR:", "Code issue:")
 
 
 @dataclass(frozen=True)
@@ -158,7 +159,8 @@ def signer(config: Config, role: str | None) -> str:
     if caller is None:
         raise ValueError("run this inside the executor's session, or name the role posting it with --from ROLE")
     kind, session_id = caller
-    return f"{'Codex' if kind == 'codex' else 'Claude'} session: {session_id}"
+    label = {"codex": "Codex", "claude": "Claude", "agy": "Agy"}.get(kind, "Claude")
+    return f"{label} session: {session_id}"
 
 
 def git(*args: str) -> str:
