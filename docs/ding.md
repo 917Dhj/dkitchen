@@ -78,7 +78,7 @@ Until the session has claimed it, `'#57'` does not resolve to the new session; p
 
 **Dependencies.** A ticket body may hold one line that starts with `[watch] depends_line` (default `Depends on:`), naming the tickets that must finish first as `#N` or `OWNER/REPO#N`. `--issue N`, `--parent N` (which reads the parent's body), and [`ding claim`](#claude-code-executors-claim-and-inbox) look each one up with `gh` and refuse while any is open, listing them; a ticket with no such line, or no references on it, is never held. A lookup that fails refuses too. `--deps-open REASON` goes ahead anyway and leaves the reason on the ticket: `claim` puts it in its claim comment, `--parent` in the new sub-ticket's body, and `--issue` adds `--deps-open REASON` to the `ding claim` command in the first message, so the executor's claim passes and records it. The check runs before anything is opened.
 
-A ticket has one executor. `--issue N` reads the ticket's owner lines first and refuses while any of those sessions is still working: a Codex session that is not archived, or a Claude Code session whose inbox waiter is running, or that claimed the ticket, started a waiter, or read its inbox in the last 30 minutes. When the Codex App Server cannot be reached, `ding` warns and checks only the Claude Code owners. Give each run its own sub-ticket instead, or pass `--replace` when the ticket really changes hands (the new owner line then wins).
+A ticket has one executor. `--issue N` reads the ticket's owner lines first and refuses while any of those sessions is still working: a Codex session that is not archived, or a Claude Code / Antigravity (`agy`) session whose inbox waiter is running, or that claimed the ticket, started a waiter, or read its inbox in the last 30 minutes (an `agy` session already marked `archived` in Antigravity Desktop counts as stopped). When the Codex App Server cannot be reached, `ding` warns and checks only the inbox owners. Give each run its own sub-ticket instead, or pass `--replace` when the ticket really changes hands (the new owner line then wins).
 
 `--parent N` opens that sub-ticket for you: a new ticket titled `--title` (default: `--name`), whose body is the `[sessions] parent` line (default `Parent: #N`), attached to `#N` as a GitHub sub-issue. The new session then owns the sub-ticket exactly as with `--issue`. This is the one form of `new` that writes to GitHub. If the ticket opens but cannot be attached, no session starts, and the error names the new ticket.
 
@@ -86,11 +86,15 @@ A ticket has one executor. `--issue N` reads the ticket's owner lines first and 
 ding new --cwd /work/worktree-57 --parent 57 --title '27B v9 run' --name '27B v9' --message-file brief.md
 ```
 
-**Which executor.** `[executor] default` in [.dkitchen.toml](#dkitchentoml) names the kind `new` dispatches to, `codex` (the default) or `claude`; `--executor codex|claude` overrides it for one dispatch. `ding` cannot open a Claude Code session, so for `claude`, and for any dispatch with `--print`, `new` runs the owner check, prints the complete first message to stdout, and creates nothing. Open a Claude Code session with that message, or hand it to the user to open. `--cwd` and `--name` are then optional; with `--cwd`, the message also says which directory to work in.
+**Which executor.** `[executor] default` in [.dkitchen.toml](#dkitchentoml) names the kind `new` dispatches to: `codex` (the default), `claude`, or `agy`; `--executor codex|claude|agy` overrides it for one dispatch.
+
+- **`claude`** (and any dispatch with `--print`): `ding` cannot open a Claude Code session, so `new` runs the owner check, prints the complete first message to stdout, and creates nothing. `--cwd` and `--name` are then optional; with `--cwd`, the message also says which directory to work in.
+- **`agy`**: inside Antigravity Desktop SSH (when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set), `new` creates a live Desktop sidebar conversation via `ConversationService/CreateConversation`, sets its title, optional model (`--model` or `[executor] agy_model`), and project (`--project`, `[executor] agy_project`, or `$ANTIGRAVITY_PROJECT_ID`), and prints `agy:<id>`. Outside Antigravity (for example from a Claude Code orchestrator), `new` follows `[executor] agy_fallback`: by default `"tmux"`, which needs `--issue` or `--parent` and launches an unattended `agy --mode auto --dangerously-skip-permissions -i` session in a dedicated tmux session (trusting `--cwd` and any `--add-dir <kitchen>` for that session only via `--settings`, and passing `--project` when one is set). It names the tmux session on stderr and prints nothing on stdout: the session has no `ding` address until it runs `ding claim`, so send to the ticket (`'#57'`), whose `Agy owner:` line then names it. The prompt reaches `agy` through a private file the session deletes once read; set `agy_fallback = "print"` (or pass `--print`) to print the first message instead.
 
 ```bash
 ding new --issue 57 --message-file brief.md                     # [executor] default = "claude": prints the message
 ding new --issue 57 --executor claude --cwd /work/wt-57 --message-file brief.md
+ding new --issue 57 --executor agy --cwd /work/wt-57 --name 'Ablation' --message-file brief.md
 ```
 
 After the App Server accepts the first turn, `new` prints only the session UUID to stdout and exits with code 0. It does not wait for the reply. Use that UUID to continue or inspect the session:
@@ -126,30 +130,31 @@ Quote `'#42'`, or your shell will treat it as a comment. Links to `/pull/42` wor
 Codex owner: 019a2b3c-...      # "this ticket is mine"
 Codex session: 019a2b3c-...    # "this comment came from me"
 Claude owner: local_…          # the same, for a Claude Code executor
+Agy owner: 5f2a2ff6-...        # the same, for an Antigravity (agy) executor
 ```
 
 `ding claim` posts the owner line, so executors do not write it by hand. `ding` looks at the issue body and every comment:
 
-1. If any owner line exists, `Codex owner:` or `Claude owner:`, the **latest** one wins. When a ticket changes hands, the new executor posts its own owner line.
+1. If any owner line exists (`Codex owner:`, `Claude owner:`, or `Agy owner:`), the **latest** one wins. When a ticket changes hands, the new executor posts its own owner line.
 2. Otherwise, all `Codex session:` lines must name the same session.
 3. If they name different sessions, `ding` refuses and lists the candidates with their status and latest comment. Pick one by UUID or name.
 
 When a name matches several sessions, or none, `ding` shows the candidates instead of guessing.
 
-A bare UUID is a Codex session unless an inbox waiter (Claude Code or `agy`) has run under that id or recorded it as its transcript id. `rename` works on Codex sessions only; `read`, `status` and `info` also read Claude Code and `agy` sessions, as [below](#read-a-session-read-status-and-info).
+A bare UUID is a Codex session unless an inbox waiter (Claude Code or `agy`) has run under that id or recorded it as its transcript id. `rename` works on Codex sessions and (inside Antigravity Desktop SSH) on `agy:<id>` sessions via `ConversationService/UpdateConversation`; `read`, `status` and `info` also read Claude Code and `agy` sessions (with `agy` sessions enriched with Desktop title, `runState`, and `archived` when `ConversationService` is reachable), as [below](#read-a-session-read-status-and-info).
 
 ## Claude Code executors: `claim` and `inbox`
 
 `ding` cannot push a message into a Claude Code or Antigravity (`agy`) session, so the session pulls. It keeps `ding inbox --wait` running as a background task; when a message arrives, the waiter prints it and exits, and the host wakes the session. The session starts the waiter again at once, then handles what it read; a message that arrives meanwhile wakes it again. A standing role (Claude Code or `agy`) needs no separate waiter: its `ding watch` holds the same listener, so it keeps one background task ([below](#role-holders-role)).
 
 ```bash
-ding claim '#57'            # run by the executor itself, Codex or Claude Code
-ding inbox --wait           # Claude Code: a background task, on its own
+ding claim '#57'            # run by the executor itself: Codex, Claude Code, or agy
+ding inbox --wait           # Claude Code / agy executor: a background task, on its own
 ding inbox                  # print unread messages without waiting
 ding inbox --all            # every message, read or not
 ```
 
-**`claim`** reads the calling session's identity (`CODEX_THREAD_ID`; else `CLAUDE_CODE_HOST_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`) and posts on the ticket a status block saying work has started, the owner line, and the session line. It refuses while another working executor owns the ticket, unless `--replace`, and while a ticket on its [dependency line](#create-a-session-new) is open, unless `--deps-open REASON`. When the session's directory is a git worktree other than the repository's main checkout, `claim` also registers it for the ticket, so [`ding close`](#closing-a-ticket-own-and-close) removes it. Then it prints the next step: for a Claude Code session, starting the waiter.
+**`claim`** reads the calling session's identity (`CODEX_THREAD_ID`, `CLAUDE_CODE_HOST_SESSION_ID`/`CLAUDE_CODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`) and posts on the ticket a status block saying work has started, the owner line, and the session line. It refuses while another working executor owns the ticket, unless `--replace`, and while a ticket on its [dependency line](#create-a-session-new) is open, unless `--deps-open REASON`. When the session's directory is a git worktree other than the repository's main checkout, `claim` also registers it for the ticket, so [`ding close`](#closing-a-ticket-own-and-close) removes it. Then it prints the next step: for a Claude Code or `agy` session, starting the waiter.
 
 **Delivery.** `send`, `relay`, the notifications of `rule` and `review --ticket`, and the exit wake of `launch` reach a Claude Code session by appending to its inbox:
 
@@ -789,7 +794,10 @@ verdict_changes = "Verdict: changes requested"   # line 2 of a failing one; wake
 notify = "#{ticket} {verdict}, see the ticket {url}"   # message to the executor; `{first_line}` is also available
 
 [executor]
-default = "codex"                    # what `ding new` dispatches to: "codex" or "claude"; --executor overrides
+default = "codex"                    # what `ding new` dispatches to: "codex", "claude", or "agy"; --executor overrides
+agy_model = ""                       # optional model ID for `agy` executors (e.g. "gemini-4-neon-high")
+agy_project = ""                     # optional Antigravity Desktop projectId (default: $ANTIGRAVITY_PROJECT_ID)
+agy_fallback = "tmux"                # outside Antigravity Desktop SSH: "tmux" (auto launch agy CLI) or "print"
 
 [launch]                             # `ding launch`
 require = []                         # flags it must be given: "progress", "expect_hours"; [] requires none

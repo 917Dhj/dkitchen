@@ -242,7 +242,7 @@ def signer(body: str, config: Config) -> str:
                    if any(first.startswith(variant) for variant in role_variants(name, config))), None)
     if signed:
         return signed
-    return roles.executor if re.search(r"(?m)^[ \t]*(?:Codex|Claude) session:", body) else roles.user
+    return roles.executor if re.search(r"(?m)^[ \t]*(?:Codex|Claude|Agy) session:", body) else roles.user
 
 
 def changes_verdict(body: str, config: Config) -> bool:
@@ -992,6 +992,8 @@ def missing_waiters(config: Config, repo: str, reported: set[int], skip: set[int
         if (minutes is None or not config.watch.executor_listener_minutes < minutes <= WAITER_LOOKBACK_DAYS * 1440
                 or not ticket or ticket[1].lower() != repo.lower() or int(ticket[2]) in skip):
             continue
+        kind = entry.get("kind") if entry.get("kind") in inbox.PREFIXES else "claude"
+        label = inbox.label(kind)
         try:
             issue = gh(f"repos/{repo}/issues/{ticket[2]}")
             if (issue.get("state") != "open" or "pull_request" in issue or not issue["comments"]
@@ -1006,14 +1008,14 @@ def missing_waiters(config: Config, repo: str, reported: set[int], skip: set[int
                     break
         except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             # One unreadable ticket in an old record must not stop the watch.
-            print(f"ding: could not check #{ticket[2]} for Claude Code session {entry['id']}: {error}", file=sys.stderr)
+            print(f"ding: could not check #{ticket[2]} for {label} session {entry['id']}: {error}", file=sys.stderr)
             continue
         owner = owner or next(reversed(owner_references(issue.get("body"))), None)
-        if (last is None or owner != inbox.target(entry["id"]) or last["id"] in reported
+        if (last is None or owner != inbox.target(entry["id"], kind) or last["id"] in reported
                 or state_and_waiting(last["body"], config)[0] != config.status.in_progress
                 or label_suppresses(config, repo, issue, last)):
             continue
-        line = (f"#{issue['number']} Claude Code executor {entry['id']} has run no `ding inbox --wait` for "
+        line = (f"#{issue['number']} {label} executor {entry['id']} has run no `ding inbox --wait` for "
                 f"{minutes:.0f} minutes while in progress, so ding messages and task-exit wakes cannot reach it "
                 f"until it starts one: {summary(last['body'], config)} {last['html_url']}")
         found.append((now(), line, last["id"]))

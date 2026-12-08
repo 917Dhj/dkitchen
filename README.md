@@ -44,7 +44,7 @@ dkitchen sets up your agents the same way. You are the head chef.
 | 🤖 **Orchestrator** | Sous chef at the pass | Schedules tickets, GPUs, and concurrency. Merges PRs, closes tickets, reports facts to you. | Claude Code or Antigravity (`agy`) |
 | 🤔 **Designer** | Recipe developer | Writes tickets, designs methods and every piece of text a model will see, interprets results. | Claude Code or Antigravity (`agy`) |
 | 🔍 **Verifier** | Taster | Spot-checks finished runs and outputs against code and data, and reviews PRs. Reports what it found and never makes the call. | Claude Code or Antigravity (`agy`) |
-| 🔪 **Executors** | Line cooks | One fresh session per ticket, in its own worktree. Implements, runs, and reports on the ticket. | Codex · GPT-6.1 Sol |
+| 🔪 **Executors** | Line cooks | One fresh session per ticket, in its own worktree. Implements, runs, and reports on the ticket. | Codex, Claude Code, or Antigravity (`agy`) |
 
 Each role has written rules for what it owns, what it hands off, and when it must stop. When something fits no role, the agents ask you.
 

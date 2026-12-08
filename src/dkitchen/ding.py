@@ -410,23 +410,24 @@ def ownership_note(repo: str, number: int, *, replace: bool = False, deps_open: 
             "and do what it prints.\n\n")
 
 
-OWNER_LINE = re.compile(r"(?m)^[ \t]*(Codex|Claude) owner:[ \t]*([^\r\n]*)$")
+OWNER_LINE = re.compile(r"(?m)^[ \t]*(Codex|Claude|Agy) owner:[ \t]*([^\r\n]*)$")
+OWNER_PREFIX = {"Codex": "", "Claude": inbox.PREFIX, "Agy": inbox.AGY_PREFIX}
 
 
 def owner_references(body: str | None) -> list[str]:
-    """Owner lines in order: a Codex thread id as written, or `claude:<id>` for a Claude Code session."""
+    """Owner lines in order: a Codex thread id as written, or `claude:<id>` / `agy:<id>` for an inbox session."""
     if body is None:
         return []
     if not isinstance(body, str):
         raise ValueError("Malformed gh issue body.")  # noqa: TRY004 - callers handle malformed gh data as ValueError
-    return [value.strip().strip("`") if kind == "Codex" else inbox.PREFIX + value.strip().strip("`")
+    return [OWNER_PREFIX[kind] + value.strip().strip("`")
             for kind, value in OWNER_LINE.findall(body.replace("\r\n", "\n"))]
 
 
 def valid_owner(value: str) -> str:
     """The owner as a canonical target, or ValueError."""
     if inbox.is_target(value):
-        return inbox.target(inbox.bare(value))
+        return inbox.target(value)
     return str(UUID(value))
 
 
@@ -456,7 +457,7 @@ def live_owners(call, owners: list[str]) -> list[dict]:
 
 
 def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
-    """The ticket's owners still working: unarchived Codex sessions, Claude Code sessions with a live waiter."""
+    """The ticket's owners still working: unarchived Codex sessions, or active Claude Code / Antigravity sessions."""
     owners = ticket_owners(repo, number)
     found = []
     codex = [owner for owner in owners if not inbox.is_target(owner)]
@@ -468,9 +469,22 @@ def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
             print(f"ding: could not check the ticket's Codex owners ({', '.join(codex)}): {exc}; "
                   "if one of them still works the ticket, stop", file=sys.stderr)
     for owner in owners:
-        if inbox.is_target(owner) and inbox.active(owner):
-            found.append({"id": owner, "name": f"Claude Code session, waiting or active in the last "
-                                               f"{inbox.ACTIVE_MINUTES} minutes"})
+        if not inbox.is_target(owner):
+            continue
+        kind = inbox.kind_of(owner) or "claude"
+        title, running = None, False
+        if kind == "agy":
+            from dkitchen import agy
+            conv = agy.get_conversation(owner)
+            if agy.conversation_archived(conv):
+                continue
+            title = agy.conversation_title(conv)
+            # A Desktop executor deep in a long turn may run no waiter for a while; it still works the ticket.
+            running = agy.conversation_run_state(conv) == "RUN_STATE_RUNNING"
+        if running or inbox.active(owner):
+            name = title or (f"{inbox.label(kind)} session, running" if running else
+                             f"{inbox.label(kind)} session, waiting or active in the last {inbox.ACTIVE_MINUTES} minutes")
+            found.append({"id": owner, "name": name})
     return found
 
 
@@ -1253,6 +1267,7 @@ def claude_rows(roots: list[Path], *, all_threads: bool) -> list[tuple[list[str]
 
     Pure standing role holders (no claimed ticket) are listed by `ding role`, not on the executor board.
     """
+    from dkitchen import agy
     rows = []
     cutoff = time.time_ns() - CLAUDE_BOARD_HOURS * 3600e9
     standing_ids = standing_holder_ids()
@@ -1268,8 +1283,18 @@ def claude_rows(roots: list[Path], *, all_threads: bool) -> list[tuple[list[str]
             continue
         kind = entry.get("kind") if entry.get("kind") in inbox.PREFIXES else "claude"
         session_target = inbox.target(entry["id"], kind)
+        display_name = entry.get("title") or session_target
+        status_type = inbox.status(entry)["type"]
+        if kind == "agy":
+            conv = agy.get_conversation(session_target)
+            if conv is not None:
+                if agy.conversation_archived(conv) and not all_threads:
+                    continue
+                display_name = agy.conversation_title(conv) or display_name
+                if agy.conversation_run_state(conv) == "RUN_STATE_RUNNING":
+                    status_type = "active"
         reply = inbox.entry_last_reply(entry)
-        rows.append(([session_target, cwd, inbox.status(entry)["type"], session_target,
+        rows.append(([display_name, cwd, status_type, session_target,
                       " ".join(reply_head(reply).splitlines()) if reply else ""], entry.get("ticket") or ""))
     return rows
 
@@ -1571,12 +1596,17 @@ def new_task(args) -> int:
     thread_id = None
     stage = "validation"
     try:
+        from dkitchen import agy
         executor = args.executor
-        printing = getattr(args, "print", False) or executor == "claude"
+        explicit_print = getattr(args, "print", False)
+        agy_desktop = executor == "agy" and not explicit_print and agy.available()
+        agy_fallback = getattr(args, "agy_fallback", "tmux")
+        agy_tmux = executor == "agy" and not explicit_print and not agy_desktop and agy_fallback == "tmux"
+        printing = explicit_print or executor == "claude" or (executor == "agy" and not agy_desktop and not agy_tmux)
         cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
-        if (cwd is None and not printing) or (cwd is not None and not cwd.is_dir()):
+        if (cwd is None and (executor == "codex" and not printing or agy_tmux)) or (cwd is not None and not cwd.is_dir()):
             raise ValueError("--cwd must name an existing directory.")
-        if not printing and not (args.name or "").strip():
+        if executor == "codex" and not printing and not (args.name or "").strip():
             raise ValueError("--name is required to create a Codex session.")
         message = message_text(args.message, args.message_file, None)
         if not message.strip():
@@ -1592,9 +1622,11 @@ def new_task(args) -> int:
         if args.issue is not None:
             note = ownership_note(args.repo, args.issue, replace=getattr(args, "replace", False),
                                   deps_open=getattr(args, "deps_open", None))
-            if printing and cwd is not None:
+            if (printing or executor == "agy") and cwd is not None:
                 note += f"Work in {cwd}.\n\n"
             message = note + message
+        elif executor == "agy" and cwd is not None:
+            message = f"Work in {cwd}.\n\n{message}"
         pointer = getattr(args, "pointer", None)
         if printing:
             if pointer:
@@ -1606,7 +1638,53 @@ def new_task(args) -> int:
                     print("ding: give that session the kitchen's checkout as an additional directory (`claude "
                           "--add-dir <kitchen>`, or add the folder to the session), so it can read the house rules",
                           file=sys.stderr)
+            elif executor == "agy" and not explicit_print:
+                print('ding: Antigravity ConversationService is unavailable here and [executor] agy_fallback = "print"; '
+                      "open an Antigravity session with the message below, or hand it to the user to open; "
+                      "nothing was created", file=sys.stderr)
             sys.stdout.write(message if message.endswith("\n") else message + "\n")
+            return 0
+        if executor == "agy":
+            if pointer:
+                message = f"{pointer}\n\n{message}"
+            agy_model = getattr(args, "agy_model", "") or ""
+            if agy_desktop:
+                stage = "ConversationService/CreateConversation"
+                tags = ["dkitchen", *([f"issue:{args.issue}"] if args.issue is not None else [])]
+                conv = agy.create_conversation(
+                    prompt=message,
+                    title=args.name,
+                    model=agy_model or None,
+                    project_id=getattr(args, "agy_project", "") or None,
+                    tags=tags,
+                )
+                cid = conv["id"]
+                thread_id = inbox.target(cid, "agy")
+                inbox.note_claim(
+                    cid,
+                    kind="agy",
+                    ticket=f"{args.repo}#{args.issue}" if args.issue is not None else None,
+                    cwd=str(cwd) if cwd is not None else None,
+                    title=args.name,
+                )
+                print(thread_id)
+                return 0
+            stage = "tmux launch"
+            kitchen_root = getattr(args, "kitchen_root", None)
+            add_dirs = (kitchen_root,) if kitchen_root is not None and kitchen_root != cwd else ()
+            session_name = agy.launch_tmux(
+                cwd=cwd,
+                message=message,
+                issue=args.issue,
+                name=args.name,
+                model=agy_model or None,
+                project=getattr(args, "agy_project", "") or None,
+                add_dirs=add_dirs,
+            )
+            # stdout stays empty: it carries a `ding send` address, and this session has none until it claims.
+            print(f"ding: started an agy executor in tmux session {session_name} (`tmux attach -t {session_name}`). "
+                  f"It has no ding address yet: once it runs `ding claim`, #{args.issue}'s `Agy owner:` line names it, "
+                  f"so send to '#{args.issue}'", file=sys.stderr)
             return 0
         stage = "connection"
         with app_server(socket_path(args.socket)) as call:
@@ -2036,11 +2114,21 @@ def status_block(settings) -> str:
 
 
 def show_claude(args) -> int:
-    """`read`, `status`, and `info` for a Claude Code or Antigravity session, from its inbox record and transcript."""
+    """`read`, `status`, `info`, and `rename` (agy) for a Claude Code or Antigravity session."""
+    from dkitchen import agy
     session_id = inbox.bare(args.thread_id)
     kind = inbox.kind_of(args.thread_id) or inbox.session_kind(session_id)
     name = inbox.label(kind)
     if args.action == "rename":
+        if kind == "agy":
+            if not agy.available():
+                raise ValueError(f"rename for Antigravity session {session_id} needs Antigravity ConversationService "
+                                 "(run inside Antigravity Desktop SSH, or rename it in Antigravity itself)")
+            agy.rename_conversation(session_id, args.name)
+            if inbox.known(session_id):
+                inbox._record(session_id, title=args.name)
+            print(inbox.target(session_id, "agy"))
+            return 0
         raise ValueError(f"rename works on Codex sessions only; rename the {name} session {session_id} "
                          f"in {name} itself")
     if not inbox.known(session_id):
@@ -2049,8 +2137,23 @@ def show_claude(args) -> int:
     entry_kind = entry.get("kind") if entry.get("kind") in inbox.PREFIXES else kind
     name = inbox.label(entry_kind)
     if args.action in {"status", "info"}:
-        print(json.dumps(inbox.status(entry) if args.action == "status" else inbox.describe(entry),
-                         ensure_ascii=False))
+        status_data = inbox.status(entry)
+        conv = agy.get_conversation(session_id) if entry_kind == "agy" else None
+        if conv is not None:
+            run_state = agy.conversation_run_state(conv)
+            if run_state == "RUN_STATE_RUNNING":
+                status_data["type"] = "active"
+            if run_state:
+                status_data["run_state"] = run_state
+            status_data["archived"] = agy.conversation_archived(conv)
+        if args.action == "status":
+            print(json.dumps(status_data, ensure_ascii=False))
+        else:
+            info_data = inbox.describe(entry)
+            info_data["status"] = status_data
+            if entry_kind == "agy":
+                info_data["name"] = agy.conversation_title(conv) or entry.get("title")
+            print(json.dumps(info_data, ensure_ascii=False))
         return 0
     if entry_kind == "agy":
         reply = inbox.agy_last_reply(session_id, entry.get("app_data_dir"))
@@ -2072,16 +2175,17 @@ def claim_task(args) -> int:
     from dkitchen import config, copies
     settings = config.load()
     caller = inbox.current_session()
-    if caller is None or caller[0] not in {"codex", "claude"}:
-        raise ValueError("claim must run inside the executor's own session: a Codex session (CODEX_THREAD_ID) "
-                         "or a Claude Code session (CLAUDE_CODE_SESSION_ID)")
+    if caller is None or caller[0] not in {"codex", "claude", "agy"}:
+        raise ValueError("claim must run inside the executor's own session: a Codex session (CODEX_THREAD_ID), "
+                         "a Claude Code session (CLAUDE_CODE_SESSION_ID), or an Antigravity session "
+                         "(ANTIGRAVITY_CONVERSATION_ID)")
     kind, session_id = caller
     target = normalize_target(args.ticket, None)
     match = re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target or "")
     if not match:
         raise ValueError("claim takes a ticket: '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     repo, number = match[1], int(match[2])
-    me = session_id if kind == "codex" else inbox.target(session_id)
+    me = session_id if kind == "codex" else inbox.target(session_id, kind)
     if not args.replace:
         others = [owner for owner in live_ticket_owners(repo, number, args.socket) if owner["id"] != me]
         if others:
@@ -2089,18 +2193,19 @@ def claim_task(args) -> int:
             raise ValueError(f"{repo}#{number} already has an executor that is still working: {named}; "
                              "pass --replace only when this session is taking the ticket over")
     override = dependency_note(settings, repo, number, args.deps_open)
-    label = "Codex" if kind == "codex" else "Claude"
+    label = {"codex": "Codex", "claude": "Claude", "agy": "Agy"}[kind]
     body = (f"{status_block(settings)}\n\n" + (f"{override}\n\n" if override else "")
             + f"{label} owner: {session_id}\n\n{label} session: {session_id}\n")
     result = subprocess.run(["gh", "issue", "comment", str(number), "--repo", repo, "--body-file", "-"],
                             input=body, capture_output=True, text=True, timeout=60, check=False)
     if result.returncode:
         raise ValueError(f"could not post the owner line: {result.stderr.strip() or result.returncode}")
-    if kind == "claude":
-        inbox.note_claim(session_id, ticket=f"{repo}#{number}", cwd=os.getcwd())
+    if kind in inbox.PREFIXES:
+        inbox.note_claim(session_id, kind=kind, ticket=f"{repo}#{number}", cwd=os.getcwd())
     copies.register_worktree(f"{repo}#{number}", Path.cwd(), session_id)
     print(f"ding: claimed {repo}#{number} as {label} owner {session_id}: {result.stdout.strip()}", file=sys.stderr)
-    if kind == "claude":
+    print(f"Sign every issue body or comment you post with the line `{label} session: {session_id}`.")
+    if kind in inbox.PREFIXES:
         print("Next: run `ding inbox --wait` as a background task, on its own (no &, no redirection, nothing "
               "chained before it). Messages and task-exit wakes for this ticket arrive through it. When it wakes "
               "you, start it again at once, then handle what it printed; keep it running whenever you are working.")
@@ -2124,14 +2229,17 @@ def main(argv=None) -> int:
         installed = "unknown"
     parser.add_argument("--version", action="version", version=f"ding {installed}")
     commands = parser.add_subparsers(dest="action", required=True)
-    sub = commands.add_parser("new", help="Dispatch an executor: create a Codex session with its first message, "
-                                          "or print the first message for a Claude Code session")
-    sub.add_argument("--cwd", help="Existing working directory for the session (required to create a Codex session)")
+    sub = commands.add_parser("new", help="Dispatch an executor: create a Codex or Antigravity (agy) session with "
+                                          "its first message, or print the first message for a Claude Code session")
+    sub.add_argument("--cwd", help="Existing working directory for the session (required for Codex and agy tmux)")
     sub.add_argument("--name", help="Session title; with --issue, filled into the [sessions] name template "
                                     "(required to create a Codex session)")
-    sub.add_argument("--executor", choices=("codex", "claude"),
+    sub.add_argument("--executor", choices=("codex", "claude", "agy"),
                      help="Executor kind for this dispatch (default: [executor] default in .dkitchen.toml, else codex); "
                           "claude implies --print")
+    sub.add_argument("--model", help="With --executor agy: model ID (default: [executor] agy_model in .dkitchen.toml)")
+    sub.add_argument("--project", help="With --executor agy: Antigravity Desktop projectId "
+                                       "(default: [executor] agy_project, else $ANTIGRAVITY_PROJECT_ID)")
     sub.add_argument("--print", action="store_true",
                      help="Check ownership and print the full first message; create no session")
     owned = sub.add_mutually_exclusive_group()
@@ -2208,8 +2316,9 @@ def main(argv=None) -> int:
             sub.epilog = ("Task command follows --, for example: launch NAME -- python task.py" if action == "launch" else
                           "Task command follows --, for example: run UUID --message TEXT --record exit.jsonl -- python task.py")
     sub = commands.add_parser("claim", help="Post this session's owner line on a ticket and print the next step",
-                              description="Run by the executor itself. Posts `Codex owner:` or `Claude owner:` with a "
-                                          "status block, refusing while another working executor owns the ticket.")
+                              description="Run by the executor itself. Posts `Codex owner:`, `Claude owner:`, or "
+                                          "`Agy owner:` with a status block, refusing while another working executor "
+                                          "owns the ticket.")
     sub.add_argument("ticket", help="'#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     sub.add_argument("--replace", action="store_true", help="Take over a ticket another working session owns")
     sub.add_argument("--deps-open", metavar="REASON",
@@ -2539,6 +2648,10 @@ def main(argv=None) -> int:
             where = Path(args.cwd).expanduser().resolve() if args.cwd and Path(args.cwd).expanduser().is_dir() else None
             settings = config.load(where)
             args.executor = args.executor or settings.executor.default
+            args.agy_model = (args.model if args.model is not None else settings.executor.agy_model).strip()
+            args.agy_project = (args.project if args.project is not None else settings.executor.agy_project).strip()
+            args.agy_fallback = settings.executor.agy_fallback
+            args.kitchen_root = settings.root if settings.split else None
             if settings.split:
                 from dkitchen import kitchens
                 if where is None:
@@ -2549,6 +2662,15 @@ def main(argv=None) -> int:
                 for flag, value in (("--cwd", args.cwd), ("--name", args.name)):
                     if value is None:
                         parser.error(f"{flag} is required to create a Codex session (or pass --print)")
+            if args.executor == "agy" and not args.print:
+                from dkitchen import agy
+                if not agy.available() and args.agy_fallback == "tmux":
+                    if args.cwd is None:
+                        parser.error("--cwd is required to launch an agy CLI session in tmux (or pass --print)")
+                    if args.issue is None and args.parent is None:
+                        # The tmux session has no address until it runs `ding claim`, which needs a ticket.
+                        parser.error("--issue or --parent is required to launch an agy CLI session in tmux: it gets "
+                                     "its address only from the owner line `ding claim` posts (or pass --print)")
             if args.issue is not None or args.parent is not None:
                 args.repo = settings.repository()
                 override = dependency_note(settings, args.repo, args.parent or args.issue, args.deps_open)

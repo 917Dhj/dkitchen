@@ -30,11 +30,9 @@ List the tickets on the `Depends on:` line as `#N` or `owner/name#N`. `ding new`
 
 ## Executor comments
 
-When you take over a ticket, post a comment with the line `Codex owner: <CODEX_THREAD_ID>`. `ding` delivers messages for the ticket to the latest owner line, so a new executor taking over posts its own.
+When you take over a ticket, run `ding claim`, which posts your owner line (`Codex owner:`, `Claude owner:`, or `Agy owner:`). `ding` delivers messages for the ticket to the latest owner line, so a new executor taking over posts its own.
 
-Every comment you post carries `Codex session: <CODEX_THREAD_ID>`, with your current session's ID.
-
-A Claude Code session working as the executor signs with `Claude session: <its session name>` instead, and posts no `Codex owner:` line, since `ding` cannot message a Claude Code session. Everything else here applies to it unchanged. When Claude Code and Codex sessions take turns on one ticket, the latest executor comment of either kind is the one that counts.
+Every comment you post carries your session line: `Codex session: <CODEX_THREAD_ID>`, or on Claude Code and `agy` the `Claude session:` or `Agy session:` line `ding claim` printed, which matches your owner line. Everything else here applies identically across Codex, Claude Code, and Antigravity (`agy`) executors; when different kinds take turns on one ticket, the latest executor comment of any kind is the one that counts.
 
 Open every comment with the status block, and put the details after it inside `<details>`:
 

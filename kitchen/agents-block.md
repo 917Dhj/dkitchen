@@ -11,14 +11,15 @@ Every session loads these lines, so each one is a pointer to a doc under `docs/a
 - **Contributing**: before writing a PR<!-- module:split -->, a code issue, or a reply<!-- /module:split --> for the code repo, read [docs/agents/contributing.md](docs/agents/contributing.md).
 - **Code**: before writing or changing code, read [docs/agents/code.md](docs/agents/code.md).
 - **Runs**: before writing or starting a run, read [docs/agents/runner.md](docs/agents/runner.md).
-- **Long-running jobs** (Codex): start every tmux job with `ding launch`; compute, storage, and shared services are in [docs/agents/long-running-jobs.md](docs/agents/long-running-jobs.md).
-- **GitHub issues** (Codex): append `Codex session: <CODEX_THREAD_ID>` to every issue body or comment you post, using your current session's ID. Open each comment with the status block<!-- module:run-budgets -->, and write run requests<!-- /module:run-budgets -->, as in [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md#executor-comments).
+- **Long-running jobs** (executors): start every tmux job with `ding launch`; compute, storage, and shared services are in [docs/agents/long-running-jobs.md](docs/agents/long-running-jobs.md).
+- **GitHub issues** (executors): append your session line to every issue body or comment you post: `Codex session: <CODEX_THREAD_ID>` with your current session's ID, or on Claude Code and `agy` the `Claude session:` or `Agy session:` line `ding claim` printed. Open each comment with the status block<!-- module:run-budgets -->, and write run requests<!-- /module:run-budgets -->, as in [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md#executor-comments).
 - **Waiting on the user**: before writing it, check the night orders as in [docs/agents/unattended.md](docs/agents/unattended.md#night-orders).
 ```
 
 ## Standing roles
 
 ```markdown
+<!-- These lines apply to standing roles (orchestrator, designers, verifier); an executor working a ticket follows AGENTS.md and its ticket instead. -->
 - **Watch**: start your role's watch at session start and again after handling each batch, as a background task on its own: no `&`, no output redirection, nothing chained before it (not even `ding review`). It also brings you the messages peer roles send you. Details in [docs/agents/watch.md](docs/agents/watch.md).
 - **While the user is away** (orchestrator): move work forward as in [docs/agents/unattended.md](docs/agents/unattended.md).
 <!-- module:split -->
