@@ -472,15 +472,18 @@ def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
         if not inbox.is_target(owner):
             continue
         kind = inbox.kind_of(owner) or "claude"
-        conv = None
+        title, running = None, False
         if kind == "agy":
             from dkitchen import agy
             conv = agy.get_conversation(owner)
             if agy.conversation_archived(conv):
                 continue
-        if inbox.active(owner):
-            title = agy.conversation_title(conv) if conv is not None else None
-            name = title or f"{inbox.label(kind)} session, waiting or active in the last {inbox.ACTIVE_MINUTES} minutes"
+            title = agy.conversation_title(conv)
+            # A Desktop executor deep in a long turn may run no waiter for a while; it still works the ticket.
+            running = agy.conversation_run_state(conv) == "RUN_STATE_RUNNING"
+        if running or inbox.active(owner):
+            name = title or (f"{inbox.label(kind)} session, running" if running else
+                             f"{inbox.label(kind)} session, waiting or active in the last {inbox.ACTIVE_MINUTES} minutes")
             found.append({"id": owner, "name": name})
     return found
 
@@ -1669,17 +1672,19 @@ def new_task(args) -> int:
             stage = "tmux launch"
             kitchen_root = getattr(args, "kitchen_root", None)
             add_dirs = (kitchen_root,) if kitchen_root is not None and kitchen_root != cwd else ()
-            session_name, prompt_file = agy.launch_tmux(
+            session_name = agy.launch_tmux(
                 cwd=cwd,
                 message=message,
                 issue=args.issue,
                 name=args.name,
                 model=agy_model or None,
+                project=getattr(args, "agy_project", "") or None,
                 add_dirs=add_dirs,
             )
-            print(f"ding: started agy executor in tmux session {session_name} "
-                  f"(attach with `tmux attach -t {session_name}`; prompt: {prompt_file})", file=sys.stderr)
-            print(session_name)
+            # stdout stays empty: it carries a `ding send` address, and this session has none until it claims.
+            print(f"ding: started an agy executor in tmux session {session_name} (`tmux attach -t {session_name}`). "
+                  f"It has no ding address yet: once it runs `ding claim`, #{args.issue}'s `Agy owner:` line names it, "
+                  f"so send to '#{args.issue}'", file=sys.stderr)
             return 0
         stage = "connection"
         with app_server(socket_path(args.socket)) as call:
@@ -2199,6 +2204,7 @@ def claim_task(args) -> int:
         inbox.note_claim(session_id, kind=kind, ticket=f"{repo}#{number}", cwd=os.getcwd())
     copies.register_worktree(f"{repo}#{number}", Path.cwd(), session_id)
     print(f"ding: claimed {repo}#{number} as {label} owner {session_id}: {result.stdout.strip()}", file=sys.stderr)
+    print(f"Sign every issue body or comment you post with the line `{label} session: {session_id}`.")
     if kind in inbox.PREFIXES:
         print("Next: run `ding inbox --wait` as a background task, on its own (no &, no redirection, nothing "
               "chained before it). Messages and task-exit wakes for this ticket arrive through it. When it wakes "
@@ -2658,8 +2664,13 @@ def main(argv=None) -> int:
                         parser.error(f"{flag} is required to create a Codex session (or pass --print)")
             if args.executor == "agy" and not args.print:
                 from dkitchen import agy
-                if not agy.available() and args.agy_fallback == "tmux" and args.cwd is None:
-                    parser.error("--cwd is required to launch an agy CLI session in tmux (or pass --print)")
+                if not agy.available() and args.agy_fallback == "tmux":
+                    if args.cwd is None:
+                        parser.error("--cwd is required to launch an agy CLI session in tmux (or pass --print)")
+                    if args.issue is None and args.parent is None:
+                        # The tmux session has no address until it runs `ding claim`, which needs a ticket.
+                        parser.error("--issue or --parent is required to launch an agy CLI session in tmux: it gets "
+                                     "its address only from the owner line `ding claim` posts (or pass --print)")
             if args.issue is not None or args.parent is not None:
                 args.repo = settings.repository()
                 override = dependency_note(settings, args.repo, args.parent or args.issue, args.deps_open)

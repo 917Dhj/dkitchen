@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+from pathlib import Path
 import subprocess
 import threading
 import time
@@ -988,7 +989,8 @@ def test_new_executor_agy_fallbacks_tmux_and_print(tmp_path, monkeypatch, capsys
     work = tmp_path / "wt57"
     work.mkdir()
     loaded = config.Config(root=tmp_path, repo="example/project",
-                           executor=config.Executor(default="agy", agy_model="gemini-4-neon-high", agy_fallback="tmux"))
+                           executor=config.Executor(default="agy", agy_model="gemini-4-neon-high", agy_project="proj-1",
+                                                    agy_fallback="tmux"))
     monkeypatch.setattr(config, "load", lambda *args: loaded)
     monkeypatch.setattr(ding, "live_ticket_owners", lambda repo, number, path: [])
     monkeypatch.setattr(agy.shutil, "which", lambda name: f"/usr/bin/{name}")
@@ -1001,12 +1003,25 @@ def test_new_executor_agy_fallbacks_tmux_and_print(tmp_path, monkeypatch, capsys
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(agy.subprocess, "run", fake_run)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     assert ding.main(["new", "--cwd", str(work), "--issue", "57", "--name", "Run", "--message", "Do work."]) == 0
-    assert capsys.readouterr().out.strip() == "ding-agy-issue57"
+    captured = capsys.readouterr()
+    assert captured.out == ""  # stdout carries a ding address, and the tmux session has none until it claims
+    assert "ding-agy-issue57" in captured.err and "'#57'" in captured.err
     tmux_cmd = launched[-1]
     assert tmux_cmd[:6] == ["/usr/bin/tmux", "new-session", "-d", "-s", "ding-agy-issue57", "-c"]
     assert "unset CLAUDE_CODE_HOST_SESSION_ID" in " ".join(tmux_cmd)
     assert "--mode" in tmux_cmd and "auto" in tmux_cmd and "--model" in tmux_cmd and "gemini-4-neon-high" in tmux_cmd
+    assert tmux_cmd[tmux_cmd.index("--project") + 1] == "proj-1"
+    prompt_file = Path(tmux_cmd[tmux_cmd.index("ding-agy") + 1])
+    assert "Do work." in prompt_file.read_text()  # the runner deletes it once read; the fake tmux never ran it
+    assert 'rm -f "$1"' in " ".join(tmux_cmd)
+
+    # Without a ticket, nothing could ever address the tmux session, so new refuses before launching.
+    launched.clear()
+    with pytest.raises(SystemExit):
+        ding.main(["new", "--cwd", str(work), "--name", "Run", "--message", "Do work."])
+    assert "--issue or --parent is required" in capsys.readouterr().err and launched == []
 
     # agy_fallback = "print" prints first message without invoking tmux.
     launched.clear()
@@ -1084,8 +1099,14 @@ def test_agy_archived_unblocks_close_and_close_auto_archives(tmp_path, monkeypat
     })
     assert ding.live_ticket_owners("example/project", 42, None) == []
 
-    # When close runs after a non-archived session timed out past ACTIVE_MINUTES, close auto-archives it.
+    # Past ACTIVE_MINUTES with no waiter, a conversation still running its turn keeps the ticket.
     inbox._record(AGY_ID, claimed_ns=time.time_ns() - int(45 * 60e9))
+    monkeypatch.setattr(agy, "get_conversation", lambda cid, **kw: {
+        "annotations": {"title": "【#42】Run", "archived": False}, "state": {"runState": "RUN_STATE_RUNNING"},
+    })
+    assert ding.live_ticket_owners("example/project", 42, None) == [{"id": f"agy:{AGY_ID}", "name": "【#42】Run"}]
+
+    # When close runs after a non-archived session timed out past ACTIVE_MINUTES, close auto-archives it.
     monkeypatch.setattr(agy, "get_conversation", lambda cid, **kw: {
         "annotations": {"title": "【#42】Run", "archived": False}, "state": {"runState": "RUN_STATE_IDLE"},
     })

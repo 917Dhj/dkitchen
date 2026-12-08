@@ -22,6 +22,7 @@ from dkitchen import inbox
 
 SERVICE = "product.v1.ConversationService"
 DEFAULT_TIMEOUT = 15
+LOOKUP_TIMEOUT = 3  # a best-effort read, made per row by `ding board`, must not stall it on a stale endpoint
 
 
 def endpoint(environ: dict | None = None) -> tuple[str, str] | None:
@@ -101,7 +102,8 @@ def get_conversation(conversation_id: str, *, environ: dict | None = None) -> di
     if not available(environ):
         return None
     try:
-        return _rpc("GetConversation", {"conversationId": inbox.bare(conversation_id)}, environ=environ)
+        return _rpc("GetConversation", {"conversationId": inbox.bare(conversation_id)}, environ=environ,
+                    timeout=LOOKUP_TIMEOUT)
     except RuntimeError:
         return None
 
@@ -158,9 +160,12 @@ def _unique_tmux_name(tmux: str, base: str) -> str:
 
 
 def launch_tmux(*, cwd: Path, message: str, issue: int | None = None, name: str | None = None,
-                model: str | None = None, add_dirs: tuple[Path, ...] = (),
-                state_root: Path | None = None) -> tuple[str, Path]:
-    """Start an interactive `agy` CLI session in a dedicated tmux session with the initial prompt."""
+                model: str | None = None, project: str | None = None, add_dirs: tuple[Path, ...] = (),
+                state_root: Path | None = None) -> str:
+    """Start an interactive `agy` CLI session in a dedicated tmux session with the initial prompt; its name.
+
+    The prompt goes through a private file, which the runner deletes once it has read it.
+    """
     tmux = shutil.which("tmux")
     if tmux is None:
         raise ValueError("tmux executable not found in PATH; install tmux or pass --print")
@@ -180,11 +185,13 @@ def launch_tmux(*, cwd: Path, message: str, issue: int | None = None, name: str 
     agy_argv = [agy_bin, "--mode", "auto"]
     if model and model.strip():
         agy_argv += ["--model", model.strip()]
+    if project and project.strip():
+        agy_argv += ["--project", project.strip()]
     for extra in add_dirs:
         agy_argv += ["--add-dir", str(extra)]
     runner = (
         "unset CLAUDE_CODE_HOST_SESSION_ID CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID; "
-        'prompt=$(cat "$1"); shift; exec "$@" -i "$prompt"'
+        'prompt=$(cat "$1") && rm -f "$1" && shift && exec "$@" -i "$prompt"'
     )
     command = [tmux, "new-session", "-d", "-s", session_name, "-c", str(cwd), "--",
                "sh", "-c", runner, "ding-agy", str(prompt_file), *agy_argv]
@@ -193,5 +200,6 @@ def launch_tmux(*, cwd: Path, message: str, issue: int | None = None, name: str 
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("tmux launch of agy timed out; inspect tmux before retrying") from exc
     if result.returncode:
+        prompt_file.unlink(missing_ok=True)
         raise ValueError(f"tmux launch of agy failed: {result.stderr.strip() or result.returncode}")
-    return session_name, prompt_file
+    return session_name
