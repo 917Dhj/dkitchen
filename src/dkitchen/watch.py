@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
 import fcntl
 import itertools
@@ -51,7 +51,9 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
+from types import SimpleNamespace
 import unicodedata
 from urllib.parse import quote
 
@@ -63,7 +65,7 @@ PR_NAMED = re.compile(r"(?<![A-Za-z])PR\s*#?\s*(\d+)|https://github\.com/([\w.-]
                       r"|(?<![A-Za-z])PR\s+([\w.-]+/[\w.-]+)#(\d+)")
 VIEWER: list[str] = []  # the gh login, read once: in a split kitchen, the user's and the agents' code repo account
 COMMAND_TIMEOUT = 120  # seconds a [watch] commands entry may run before it counts as failed
-INBOX_POLL_SECONDS = 1.0  # how often a watch holding its session's inbox looks for peer messages between polls
+INBOX_POLL_SECONDS = 1.0  # how often a watch holding its session's inbox looks for peer messages, during polls too
 STALLED_EVERY_HOURS = 24  # the orchestrator's watch reports each stalled item at most once a day
 WAITER_LOOKBACK_DAYS = 7  # older inbox records are not rechecked; a silent executor was reported long before
 TICKET_NAMED = re.compile(r"(?<![A-Za-z0-9_/#])#([1-9]\d*)(?!\d)")
@@ -1467,6 +1469,34 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
         print("After handling them, start the watch again with the same command.")
         return 0
 
+    def read_while(poll: Callable[[], SimpleNamespace]) -> tuple[SimpleNamespace | None, list[dict]]:
+        """Run one poll; with an inbox, return its messages as soon as any arrive, without waiting for the poll.
+
+        An orchestrator's poll can take minutes. A poll cut short leaves the state as it was, so the next watch
+        finds the same GitHub activity again; the abandoned daemon thread dies with the process.
+        """
+        if own is None:
+            return poll(), []
+        outcome: dict = {}
+
+        def run() -> None:
+            try:
+                outcome["result"] = context.run(poll)
+            except BaseException as error:  # re-raised in the watch's own thread
+                outcome["error"] = error
+        context = copy_context()
+        worker = threading.Thread(target=run, name="ding-watch-poll", daemon=True)
+        worker.start()
+        while True:
+            worker.join(INBOX_POLL_SECONDS)
+            if not worker.is_alive():
+                break
+            if messages := own[1]():
+                return None, messages
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["result"], []
+
     if own and (messages := own[1]()):
         return woken_by_inbox(messages)
     role_inbox_reported = set(state.get("role_inbox_reported", []))
@@ -1482,7 +1512,9 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             return 3
         polled = now()
         RECENT.get().clear()
-        try:
+
+        def poll(polled_at=polled, observed=observed, pr_observed=pr_observed, stalled_reported=stalled_reported,
+                 command_observed=command_observed, next_stale=next_stale, next_idle=next_idle) -> SimpleNamespace:
             found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
             pr_found, pr_pending = pr_wakes(config, config.code_repo(), role, pr_reported, pr_observed,
                                             set() if config.split else skip)
@@ -1520,12 +1552,23 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             if any(wakes for _, _, wakes in found) or quiet:
                 if found:
                     time.sleep(args.settle)
-                    polled = now()
+                    polled_at = now()
                     RECENT.get().clear()
                     found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
             command_found, command_pending = command_wakes(commands, checkout, command_observed, command_due,
                                                            command_failed)
             quiet += command_found
+            return SimpleNamespace(
+                polled=polled_at, found=found, quiet=quiet, pending=pending, pr_pending=pr_pending,
+                command_pending=command_pending, stale_ids=stale_ids, stalled_found=stalled_found,
+                stalled_current=stalled_current, idle_found=idle_found, design_found=design_found,
+                unrouted_found=unrouted_found, waiter_found=waiter_found, role_inbox_found=role_inbox_found,
+                wait_found=wait_found, close_found=close_found, pr_found=pr_found,
+                job_stall_found=job_stall_found, job_overrun_found=job_overrun_found,
+                checked_at=checked_at, checked_stale=checked_stale, checked_idle=checked_idle)
+
+        try:
+            result, messages = read_while(poll)
             errors = 0
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             errors += 1
@@ -1537,6 +1580,16 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             if messages := nap(min(args.interval, idle_every)):
                 return woken_by_inbox(messages)
             continue
+        if messages:
+            return woken_by_inbox(messages)
+        polled, found, quiet, pending = result.polled, result.found, result.quiet, result.pending
+        pr_pending, command_pending, stale_ids = result.pr_pending, result.command_pending, result.stale_ids
+        stalled_found, stalled_current = result.stalled_found, result.stalled_current
+        idle_found, design_found, unrouted_found = result.idle_found, result.design_found, result.unrouted_found
+        waiter_found, role_inbox_found = result.waiter_found, result.role_inbox_found
+        wait_found, close_found, pr_found = result.wait_found, result.close_found, result.pr_found
+        job_stall_found, job_overrun_found = result.job_stall_found, result.job_overrun_found
+        checked_at, checked_stale, checked_idle = result.checked_at, result.checked_stale, result.checked_idle
         if checked_stale:
             next_stale = time.monotonic() + args.stale_every
         if checked_idle:
