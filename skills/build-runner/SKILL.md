@@ -83,11 +83,12 @@ Each part below is one guarantee. Keep all six; shape the code to the repo.
 
 ### Run identity
 
-The identity is a digest of the spec without its operational fields, plus a content digest of every input: the item source, the spec's input files, and each task module's `INPUTS`. `run.json` holds it, written when the run starts.
+The identity is a digest of the spec without its operational fields, plus a content digest of every input: the item source, the spec's input files, and each task module's `INPUTS`. `run.json` holds it, written when the run starts, with each input's size and modification time beside its digest.
 
 - Every later job compares before starting any item. On a mismatch, stop and name what changed; the output stays as it was.
 - Code is outside the identity. A job on different code appends a segment to `run.json` (commit, and a digest of the task modules for uncommitted edits), warns in the log, and goes on. Each result records its segment. This is what lets code change in place: no copies to keep old runs reproducible.
-- Pitfalls: digest content, never paths or modification times; `INPUTS` misses files a task reads indirectly, such as a template included by another; excluding a field from identity is a decision, not a convenience.
+- Hash once: a later job re-reads an input only when its size or modification time differs from what `run.json` recorded, and otherwise compares the recorded digest. Re-hashing every input on every start costs a full read of the inputs per resume and protects nothing the size and time do not.
+- Pitfalls: the identity is the content digest, never paths or modification times, which only decide whether to re-read; `INPUTS` misses files a task reads indirectly, such as a template included by another; excluding a field from identity is a decision, not a convenience. Concurrency, endpoints, and worker counts stay out of it, so raising a limit needs no new run.
 
 ### One writer
 
@@ -108,7 +109,8 @@ The original command resumes. After the identity check, load every committed res
 
 A failure of one item never stops the run. Retry the same input a bounded number of times (3 in the reference), then commit the item as failed, with its error kind, message, and traceback, and go on. A failed item counts as wrong and stays in the denominator; the next job retries it.
 
-- Only an error that makes every item wrong stops the run: the task function raises `StopRun`, such as on an authentication error.
+- Only an error that makes every item wrong stops the run: the task function raises `StopRun`, such as on an authentication error. Error rates, slow services, or quality fractions are logged and summarised, not stops.
+- An item cut off by a stop or a signal was never committed, so it is pending, not failed, and the next job does it with the rest.
 - Pitfall: when the runner is started as `python -m pkg.runner`, the module runs as `__main__`, and a task function's `from pkg.runner import StopRun` gets a second class that `except StopRun` never catches. Keep `StopRun` in a module that is never `__main__`, or have `__main__` call into the imported module, as the reference does.
 
 ### Progress and summary

@@ -107,22 +107,30 @@ def task_function(reference: str):
     return importlib.import_module(module_name), name
 
 
-def identity(spec: dict) -> dict:
-    """Config digest plus input digests. Content, never paths or times, so a copied or touched file is still the same.
+def identity(spec: dict, seen: dict | None = None) -> tuple[dict, dict]:
+    """Config digest plus input digests, and the size, modification time, and digest each input had when read.
 
+    The identity is content, never paths or times, so a copied or touched file is still the same. An input whose size
+    and modification time match `seen` keeps its recorded digest and is not read again: hash once, re-hash on change.
     Inputs are the item source, the spec's own inputs, and each task module's INPUTS: every text file it reads that a
     model sees or that changes its results, including templates it reads indirectly."""
     config = {key: value for key, value in spec.items() if key not in OPERATIONAL}
     files = [spec["items"]["source"], *spec.get("inputs", [])]
     for arm in spec["arms"]:
         files += getattr(task_function(arm["task"])[0], "INPUTS", [])
-    inputs = {}
+    inputs, stats = {}, {}
     for name in sorted(set(files)):
         try:
-            inputs[name] = digest(Path(name).read_bytes())
+            stat = Path(name).stat()
+            known = (seen or {}).get(name)
+            if known and known[:2] == [stat.st_size, stat.st_mtime_ns]:
+                inputs[name] = known[2]
+            else:
+                inputs[name] = digest(Path(name).read_bytes())
         except OSError as error:
             raise RunError(f"input {name}: {error}") from error
-    return {"config": digest(json.dumps(config, sort_keys=True).encode()), "inputs": inputs}
+        stats[name] = [stat.st_size, stat.st_mtime_ns, inputs[name]]
+    return {"config": digest(json.dumps(config, sort_keys=True).encode()), "inputs": inputs}, stats
 
 
 def code_version(spec: dict) -> dict:
@@ -140,12 +148,13 @@ def bind(output: Path, spec: dict, say) -> int:
 
     A different identity stops here, before any task runs. Different code only starts a new segment and warns:
     code may change in place, and every result records the segment that produced it."""
-    wanted, version = identity(spec), code_version(spec)
     record_path = output / "run.json"
-    if not record_path.exists():
-        write_atomic(record_path, {"identity": wanted, "segments": [{**version, "started": now()}]})
+    record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else None
+    (wanted, stats), version = identity(spec, record and record.get("input_stats")), code_version(spec)
+    if record is None:
+        segments = [{**version, "started": now()}]
+        write_atomic(record_path, {"identity": wanted, "input_stats": stats, "segments": segments})
         return 0
-    record = json.loads(record_path.read_text(encoding="utf-8"))
     if record["identity"] != wanted:
         changed = ["config"] if record["identity"]["config"] != wanted["config"] else []
         changed += sorted(
@@ -157,6 +166,8 @@ def bind(output: Path, spec: dict, say) -> int:
             f"{output} holds a different run (changed: {', '.join(changed)}); "
             "for an intended change, use a new output folder"
         )
+    changed = record.get("input_stats") != stats
+    record["input_stats"] = stats
     last = record["segments"][-1]
     if {key: last.get(key) for key in version} != version:
         say(
@@ -164,6 +175,8 @@ def bind(output: Path, spec: dict, say) -> int:
             f"({last.get('commit')} -> {version['commit']}); continuing as a new segment"
         )
         record["segments"].append({**version, "started": now()})
+        changed = True
+    if changed:
         write_atomic(record_path, record)
     return len(record["segments"]) - 1
 

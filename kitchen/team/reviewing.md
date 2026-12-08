@@ -14,6 +14,8 @@ Publish the verdict with `ding review <PR> <sha> pass|changes --body-file <file>
 
 In this shared code repo the PR is left alone: add `--ticket <N>`, the ticket whose `PR:` line names it. The verdict goes on the ticket, as a run-stage verdict does, with a line naming the reviewed HEAD, and no review comment or status reaches the PR. The file opens with your signature.<!-- /module:shared -->
 
+A finding that asks for a new check, stop, limit, or re-verification says what it protects, what happens without it, and what that would cost to fix; without the three it is a suggestion, not a reason to hold the PR. Code that re-hashes unchanged files on read, or stops a whole job for anything the Long jobs section of `code.md` does not list, goes back.
+
 Run the full test suite only when the change crosses packages, such as a change to a shared interface; otherwise run the tests the change touches.<!-- module:model-text --> When the ticket gives prompt text, also run `scripts/check_prompt_in_issue.py` ([model-text.md](model-text.md)).<!-- /module:model-text -->
 
 ## Merging: the orchestrator
