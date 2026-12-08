@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dkitchen import config, ding, night, orchestrate, refs, rule, ticket, watch
+from dkitchen import config, ding, github, night, orchestrate, refs, rule, ticket, watch
 
 
 CHINESE = """
@@ -5394,3 +5394,416 @@ def test_a_failed_gh_close_removes_nothing(copies_kitchen, monkeypatch, capsys):
                         if list(argv[:3]) == ["gh", "issue", "close"] else run(argv, *a, **k))
     assert ding.main(["close", "42"]) == 1
     assert "boom" in capsys.readouterr().err and scratch.exists()
+
+def _http_response(status: str, headers: dict[str, str], body: str = "") -> str:
+    head = "\r\n".join(f"{name}: {value}" for name, value in headers.items())
+    return f"HTTP/2.0 {status}\n{head}\r\n\r\n{body}"
+
+
+def test_github_parse_http_response_handles_mixed_crlf_redirects_304_and_plain_json():
+    raw = (
+        "HTTP/2.0 301 Moved Permanently\r\nLocation: /new\r\n\r\n"
+        + _http_response("200 OK", {"ETag": '"v1"', "X-RateLimit-Remaining": "4999"}, '[{"id": 1}]')
+    )
+    status, headers, body = github.parse_http_response(raw)
+    assert status == 200
+    assert headers == {"etag": '"v1"', "x-ratelimit-remaining": "4999"}
+    assert body == '[{"id": 1}]'
+
+    status304, headers304, body304 = github.parse_http_response(
+        _http_response("304 Not Modified", {"Etag": '"v1"', "X-Ratelimit-Remaining": "4999"}),
+    )
+    assert status304 == 304 and headers304["etag"] == '"v1"' and body304 == ""
+
+    assert github.parse_http_response('{"plain": true}') == (None, {}, '{"plain": true}')
+
+
+def test_github_rest_get_caches_revalidates_304_updates_200_and_self_heals_corrupt_cache(monkeypatch):
+    t0 = 1_790_000_000.0
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response(
+                "200 OK",
+                {
+                    "ETag": '"e1"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": str(int(t0 + 3600)),
+                    "X-RateLimit-Resource": "core",
+                },
+                '[{"id": 1}]',
+            ),
+            "",
+        ),
+        subprocess.CompletedProcess(
+            [], 1,
+            _http_response(
+                "304 Not Modified",
+                {
+                    "ETag": '"e1"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": str(int(t0 + 3600)),
+                },
+            ),
+            "gh: HTTP 304\n",
+        ),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response(
+                "200 OK",
+                {
+                    "ETag": '"e2"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4997",
+                    "X-RateLimit-Reset": str(int(t0 + 3600)),
+                },
+                '[{"id": 2}]',
+            ),
+            "",
+        ),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response("200 OK", {"ETag": '"e3"'}, '[{"id": 3}]'),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    path = "repos/o/r/issues/comments?sort=updated&direction=desc&per_page=100&page=1"
+
+    assert github.rest_get(path, ttl=45.0, now=t0) == [{"id": 1}]
+    assert len(calls) == 1
+    assert calls[0] == ["gh", "api", "-i", path]
+
+    root = github.state_root()
+    cache_files = list((root / "cache").glob("*.json"))
+    assert len(cache_files) == 1
+    assert (root.stat().st_mode & 0o777) == 0o700
+    assert (cache_files[0].stat().st_mode & 0o777) == 0o600
+    cached_limit = github.cached_rate_limit("core")
+    assert cached_limit is not None and cached_limit.remaining == 4998 and cached_limit.limit == 5000
+
+    assert github.rest_get(path, ttl=45.0, now=t0 + 20.0) == [{"id": 1}]
+    assert len(calls) == 1
+
+    assert github.rest_get(path, ttl=45.0, now=t0 + 60.0) == [{"id": 1}]
+    assert len(calls) == 2
+    assert calls[1] == ["gh", "api", "-i", "-H", 'If-None-Match: "e1"', path]
+    assert github.rest_get(path, ttl=45.0, now=t0 + 80.0) == [{"id": 1}]
+    assert len(calls) == 2
+
+    assert github.rest_get(path, ttl=45.0, now=t0 + 120.0) == [{"id": 2}]
+    assert len(calls) == 3
+    assert calls[2] == ["gh", "api", "-i", "-H", 'If-None-Match: "e1"', path]
+
+    cache_files[0].write_text("{truncated", encoding="utf-8")
+    assert github.rest_get(path, ttl=45.0, now=t0 + 125.0) == [{"id": 3}]
+    assert len(calls) == 4
+    assert calls[3] == ["gh", "api", "-i", path]
+
+
+def test_github_rest_get_rate_limit_short_circuits_and_resumes_after_reset(monkeypatch):
+    t0 = 1_790_000_000.0
+    reset_at = t0 + 1800.0
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess(
+            [], 1,
+            _http_response(
+                "403 Forbidden",
+                {
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(int(reset_at)),
+                    "X-RateLimit-Resource": "core",
+                },
+                '{"message": "API rate limit exceeded"}',
+            ),
+            "gh: API rate limit exceeded (HTTP 403)\n",
+        ),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response(
+                "200 OK",
+                {
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4999",
+                    "X-RateLimit-Reset": str(int(reset_at + 3600)),
+                },
+                '{"ok": true}',
+            ),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(github.RateLimitError) as exc_info:
+        github.rest_get("repos/o/r/issues", now=t0)
+    assert exc_info.value.resource == "core"
+    assert exc_info.value.reset_at == reset_at
+    assert exc_info.value.limit == 5000
+    assert github.format_utc_hm(reset_at) in str(exc_info.value)
+    assert len(calls) == 1
+
+    with pytest.raises(github.RateLimitError) as second:
+        github.rest_get("repos/o/r/pulls", now=t0 + 600.0)
+    assert second.value.reset_at == reset_at
+    assert len(calls) == 1
+
+    assert github.rest_get("repos/o/r/pulls", now=reset_at + 1.0) == {"ok": True}
+    assert len(calls) == 2
+
+
+def test_github_rate_limit_resolution_fallbacks_and_non_rate_limit_403(monkeypatch):
+    t0 = 1_790_000_000.0
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        if argv == ["gh", "api", "rate_limit"]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 0, "reset": int(t0 + 900)},
+                        "graphql": {"limit": 5000, "remaining": 4800, "reset": int(t0 + 1200)},
+                    },
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1,
+            _http_response("403 Forbidden", {"X-RateLimit-Remaining": "4990"}, '{"message": "Resource not accessible"}'),
+            "gh: Resource not accessible (HTTP 403)\n",
+        )
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as plain:
+        github.rest_get("repos/o/r/secret", now=t0)
+    assert not isinstance(plain.value, github.RateLimitError)
+
+    retry_err = github.resolve_rate_limit_error(429, {"retry-after": "120"}, "too many requests", now=t0)
+    assert retry_err.reset_at == t0 + 120.0
+    assert calls == [["gh", "api", "-i", "repos/o/r/secret"]]
+
+    fetched_err = github.resolve_rate_limit_error(None, {}, "gh: API rate limit exceeded", now=t0)
+    assert fetched_err.reset_at == t0 + 900.0 and fetched_err.limit == 5000
+    assert github.cached_rate_limit("graphql") is not None
+    assert github.cached_rate_limit("graphql").remaining == 4800
+
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "", "offline"),
+    )
+    cached_err = github.resolve_rate_limit_error(None, {}, "gh: API rate limit exceeded", now=t0 + 10.0)
+    assert cached_err.reset_at == t0 + 900.0
+    fallback_err = github.resolve_rate_limit_error(
+        None, {}, "gh: API rate limit exceeded", default_resource="search", now=t0 + 10.0,
+    )
+    assert fallback_err.reset_at == t0 + 70.0
+
+
+def test_github_cached_graphql_and_cli_rate_limit_detection(monkeypatch):
+    t0 = 1_790_000_000.0
+    fetches = 0
+
+    def ok_fetch():
+        nonlocal fetches
+        fetches += 1
+        return subprocess.CompletedProcess([], 0, '[{"data": {"ok": 1}}]', "")
+
+    assert github.cached_graphql("pr-waits:o/r", ok_fetch, ttl=30.0, now=t0) == [{"data": {"ok": 1}}]
+    assert github.cached_graphql("pr-waits:o/r", ok_fetch, ttl=30.0, now=t0 + 10.0) == [{"data": {"ok": 1}}]
+    assert fetches == 1
+
+    with pytest.raises(RuntimeError) as err:
+        github.cached_graphql(
+            "pr-waits:o/other",
+            lambda: subprocess.CompletedProcess([], 0, '[{"errors": [{"message": "Could not resolve"}]}]', ""),
+            ttl=30.0,
+            now=t0,
+        )
+    assert not isinstance(err.value, github.RateLimitError)
+
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0,
+            json.dumps({"resources": {"graphql": {"limit": 5000, "remaining": 0, "reset": int(t0 + 600)}}}),
+            "",
+        ),
+    )
+    with pytest.raises(github.RateLimitError) as gql_err:
+        github.cached_graphql(
+            "pr-waits:o/r",
+            lambda: subprocess.CompletedProcess(
+                [], 0, '[{"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}]', "",
+            ),
+            ttl=0.0,
+            now=t0 + 40.0,
+        )
+    assert gql_err.value.resource == "graphql" and gql_err.value.reset_at == t0 + 600.0
+
+    with pytest.raises(github.RateLimitError):
+        github.cached_graphql("pr-waits:o/new", ok_fetch, ttl=0.0, now=t0 + 50.0)
+    assert fetches == 1
+
+    github.check_cli_rate_limit(subprocess.CompletedProcess([], 1, "", "gh: HTTP 404 Not Found"), now=t0)
+    with pytest.raises(github.RateLimitError):
+        github.check_cli_rate_limit(
+            subprocess.CompletedProcess([], 1, "", "gh: API rate limit exceeded for user ID 1 (HTTP 403)"),
+            now=t0,
+        )
+
+
+def test_github_secondary_rate_limit_backs_off_shortly_and_ignores_hourly_reset(monkeypatch):
+    t0 = 1_790_000_000.0
+    rate_limit_fetches = 0
+
+    def fake_run(argv, **kwargs):
+        nonlocal rate_limit_fetches
+        if list(argv) == ["gh", "api", "rate_limit"]:
+            rate_limit_fetches += 1
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 4950, "reset": int(t0 + 3300)},
+                    },
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1,
+            _http_response(
+                "403 Forbidden",
+                {
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4950",
+                    "X-RateLimit-Reset": str(int(t0 + 3300)),
+                    "X-RateLimit-Resource": "core",
+                },
+                '{"message": "You have exceeded a secondary rate limit"}',
+            ),
+            "gh: You have exceeded a secondary rate limit (HTTP 403)\n",
+        )
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(github.RateLimitError) as secondary:
+        github.rest_get("repos/o/r/issues", now=t0)
+    assert secondary.value.reset_at == t0 + 60.0
+    assert secondary.value.limit == 5000
+    assert rate_limit_fetches == 0
+    cached = github.cached_rate_limit("core")
+    assert cached is not None and cached.remaining == 0 and cached.reset_at == t0 + 60.0
+
+    with_retry = github.resolve_rate_limit_error(
+        403,
+        {
+            "X-RateLimit-Limit": "5000",
+            "X-RateLimit-Remaining": "4950",
+            "X-RateLimit-Reset": str(int(t0 + 3300)),
+            "Retry-After": "90",
+        },
+        "secondary rate limit",
+        now=t0 + 1.0,
+    )
+    assert with_retry.reset_at == t0 + 91.0
+    assert rate_limit_fetches == 0
+
+    cli_err = github.resolve_rate_limit_error(
+        None, {}, "gh: You have exceeded a secondary rate limit", now=t0 + 2.0,
+    )
+    assert rate_limit_fetches == 1
+    assert cli_err.limit == 5000
+    assert cli_err.reset_at == t0 + 62.0
+
+
+def test_github_cache_and_rate_limit_ignore_regressions_tolerate_oserror_and_prune(monkeypatch):
+    t0 = 1_790_000_000.0
+    github.write_cache("k", {"v": 2}, etag='"e2"', now=t0 + 10.0)
+    github.write_cache("k", {"v": 1}, etag='"e1"', now=t0 + 5.0)
+    entry = github.read_cache("k", ttl=60.0, now=t0 + 15.0)
+    assert entry == github.CacheEntry(body={"v": 2}, etag='"e2"', fresh=True)
+
+    github.record_rate_limit(github.RateLimit("core", 5000, 4900, t0 + 3600.0, t0 + 10.0))
+    github.record_rate_limit(github.RateLimit("core", 5000, 4800, t0 + 3600.0, t0 + 5.0))
+    assert github.cached_rate_limit("core").remaining == 4900
+    github.record_rate_limit(github.RateLimit("core", 5000, 4950, t0 + 3600.0, t0 + 15.0))
+    assert github.cached_rate_limit("core").remaining == 4900
+    github.record_rate_limit(github.RateLimit("core", 5000, 4850, t0 + 3600.0, t0 + 20.0))
+    assert github.cached_rate_limit("core").remaining == 4850
+    github.record_rate_limit(github.RateLimit("core", 5000, 4999, t0 + 7200.0, t0 + 3605.0))
+    assert github.cached_rate_limit("core").remaining == 4999
+
+    cache_dir = github.state_root() / "cache"
+    old_file = cache_dir / "stale-entry.json"
+    old_file.write_text("{}", encoding="utf-8")
+    old_mtime = time.time() - 15 * 86400.0
+    os.utime(old_file, (old_mtime, old_mtime))
+    marker = cache_dir / ".last-prune"
+    if marker.exists():
+        marker.unlink()
+    github.write_cache("fresh-key", {"ok": True}, now=t0 + 30.0)
+    assert not old_file.exists()
+    assert github.read_cache("fresh-key", ttl=60.0, now=t0 + 35.0) is not None
+
+    monkeypatch.setattr(github, "_atomic_write_json", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0,
+            _http_response(
+                "200 OK",
+                {
+                    "ETag": '"ro"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": str(int(t0 + 7200)),
+                },
+                '{"ok": true}',
+            ),
+            "",
+        ),
+    )
+    assert github.rest_get("repos/o/r/readonly", now=t0 + 3610.0) == {"ok": True}
+
+
+def test_github_parse_int_unicode_abuse_detection_and_cached_null(monkeypatch):
+    t0 = 1_790_000_000.0
+    assert github._parse_int("²") is None
+    assert github._parse_int(" 42 ") == 42
+    assert github._parse_int("-5") == -5
+    assert github._parse_int(True) is None
+
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "", "offline"),
+    )
+    with pytest.raises(github.RateLimitError) as abuse_err:
+        github.check_cli_rate_limit(
+            subprocess.CompletedProcess([], 1, "", "gh: You have triggered an abuse detection mechanism (HTTP 403)"),
+            now=t0,
+        )
+    assert abuse_err.value.reset_at == t0 + 60.0
+
+    assert github.read_cache("missing", ttl=60.0, now=t0) is None
+    github.write_cache("null-key", None, etag='"n1"', now=t0)
+    assert github.read_cache("null-key", ttl=60.0, now=t0 + 10.0) == github.CacheEntry(
+        body=None, etag='"n1"', fresh=True,
+    )
+
