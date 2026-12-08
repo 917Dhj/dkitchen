@@ -736,6 +736,47 @@ def test_watch_prints_inbox_messages_with_a_github_batch(tmp_path, monkeypatch, 
     assert inbox.pending(AGY_ID) == []
 
 
+def test_watch_wakes_on_a_peer_message_in_the_middle_of_a_slow_poll(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    monkeypatch.setattr(watch, "INBOX_POLL_SECONDS", 0.01)
+    polling, release = threading.Event(), threading.Event()
+
+    def collect(*args, **kwargs):
+        polling.set()
+        assert release.wait(10), "the test never released the poll"
+        return [(watch.now(), "late comment", True)]
+
+    def send_when_polling():
+        assert polling.wait(10)
+        inbox.deliver(AGY_ID, "[from Verifier]\nurgent", "Verifier")
+
+    sender = threading.Thread(target=send_when_polling)
+    sender.start()
+    try:
+        code, _ = designer_watch(tmp_path, monkeypatch, collect)
+    finally:
+        release.set()
+        sender.join()
+    out = capsys.readouterr().out
+    assert code == 0 and "urgent" in out and "late comment" not in out
+    assert inbox.pending(AGY_ID) == [] and inbox.listener(AGY_ID) is None
+    state = json.loads(watch.default_state("example/project", "Designer").read_text())
+    assert state["seen"] == []  # the cut poll advanced nothing, so the next watch finds the comment again
+
+
+def test_watch_raises_a_poll_error_from_its_poll_thread(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: None)
+
+    def collect(*args, **kwargs):
+        raise RuntimeError("gh: rate limited")
+
+    code, calls = designer_watch(tmp_path, monkeypatch, collect)
+    captured = capsys.readouterr()
+    assert code == 2 and len(calls) == 2
+    assert "gh: rate limited" in captured.err and "polls failed in a row" in captured.out
+
+
 def test_watch_leaves_the_inbox_to_a_separate_waiter(tmp_path, monkeypatch, waiter, capsys):
     from dkitchen import watch
     waiter(AGY_ID)
