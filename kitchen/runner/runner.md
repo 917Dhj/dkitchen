@@ -26,7 +26,7 @@ Every parameter lives in the spec: items, arms, model and generation settings, t
 
 ## Run identity
 
-A run's identity is its spec's configuration and the content of its inputs. Concurrency and the output folder stay outside it<!-- fill: any other field this repo's runner leaves outside identity; or remove -->.
+A run's identity is its spec's configuration and the content of its inputs. An input is hashed when the run starts and again only when its size or modification time changes. Concurrency and the output folder stay outside it<!-- fill: any other field this repo's runner leaves outside identity; or remove -->.
 
 - **A changed identity** stops the job before any item starts, and the output stays as it was. For an intended change, use a new output folder, `<study>/<run>/`, where `<run>` names what varies.
 - **Changed code** does not stop it: the job continues as a new segment in `run.json` and warns in the log. Every result records its segment, so the report can list the items each commit produced.

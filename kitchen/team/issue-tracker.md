@@ -24,6 +24,8 @@ Code issue: <the code repo issue it comes from, as owner/name#N, or leave the li
 <the tier and budget, who executes, and the role that answers questions on the ticket>
 ```
 
+A ticket adds no stop, limit, gate, or read-time re-check the user did not ask for. One it does need says what it protects, what happens without it, and what that would cost to fix (for long jobs, the Long jobs section of `code.md`).
+
 List the tickets on the `Depends on:` line as `#N` or `owner/name#N`. `ding new` and `ding claim` refuse the ticket while any of them is open; `--deps-open REASON` goes ahead and leaves the reason on the ticket, for the designer's call.
 
 ## Executor comments

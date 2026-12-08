@@ -21,7 +21,7 @@ Add `--progress /absolute/path/progress.json` so a hung job shows on the board a
 Every long job is resumable: rerunning the original command continues it. This is what lets the kitchen recover from a crash or reboot without asking anyone.
 
 - A result counts only once it is durably on disk, written atomically. A killed job loses no committed result and counts none twice.
-- On resume, the job first checks that its inputs and config still match the existing outputs. On a mismatch or corrupt output, it keeps the originals and stops with a clear error. Otherwise it skips committed results and redoes only unfinished work.
+- On resume, the job compares its config and the recorded digests of its inputs with the current ones, re-hashing an input only when its size or modification time changed. A real change, or a committed result that does not parse, keeps the originals and stops with a clear error. Otherwise it skips committed results and redoes only unfinished work, including items a stop or a signal cut off.
 - A clear failure of one sample is final: record it, move on, and keep it in the evaluation's denominator. Service, environment, resource, and unknown failures are retried a bounded number of times, then the job pauses with the work left pending, ready for a rerun.
 
 ## Compute
