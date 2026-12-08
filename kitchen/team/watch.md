@@ -14,6 +14,8 @@ Start the watch as a background task, on its own: no `&`, no output redirection,
 
 A closed session or a host reboot stops a watch silently. When the user is back, each role's background tasks show whether its watch still runs.
 
+Watches on the same host share a GitHub poll cache with ETag revalidation under `~/.local/state/ding/github/`, and the orchestrator watch persists `last_idle_at` and `last_stale_at` so restarts do not repeat recent scans. On a GitHub rate limit, a watch prints one line on stderr and sleeps until the UTC reset plus jitter without counting toward `--max-errors`. Messages in its inbox still wake it at once. `ding waits` prints the remaining GitHub core API budget on stderr without changing stdout, and rate-limited `ding send` or `ding new` calls report the UTC reset time.
+
 ## What wakes the orchestrator
 
 The watch exits about 5 minutes after the first of these appears, so related changes arrive as one batch:

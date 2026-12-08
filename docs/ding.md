@@ -542,6 +542,8 @@ PR watches read open PR facts and HEAD check rollups in one paginated GraphQL re
 
 Watch calls `ding board --no-issue-lookup`: only session names matching the configured `[sessions] name` template are attributed to tickets. Other session names remain unattributed, and watch never requests the whole-repository ownership scan. Plain `ding board` retains GitHub owner/candidate attribution for unmatched names. Nonzero board exits, failed GitHub calls, and timeouts, including a re-collect after `--settle`, use the same bounded retry loop. Only `--max-errors` consecutive failed polls stop it with exit 2; its reporting cursor is not advanced. A failed re-collect prints no partial batch and retries from the same cursor.
 
+**Shared GitHub cache, periodic cadence, and rate limits.** Watches on the same host share GitHub REST and PR GraphQL poll responses under `~/.local/state/ding/github/cache/`. A fresh entry within `min(0.8 * interval, 60)` seconds is reused without spawning `gh`. Stale entries and post-`--settle` re-collects revalidate with `If-None-Match` ETags so unchanged endpoints return HTTP 304 without spending core quota. The orchestrator watch also persists `last_idle_at` and `last_stale_at` in its state file so restarts skip idle and stale scans whose cadence has not elapsed. When GitHub reports a rate limit, the watch records the reset time under `~/.local/state/ding/github/`, prints one line on stderr, and sleeps until the reset plus 2 to 15 seconds of jitter without counting toward `--max-errors` or advancing its state. The session inbox and role handovers stay active during the sleep. Direct GitHub lookups in `ding send '#N'` and `ding new --issue N` exit 1 and print `GitHub core API rate limited until HH:MMZ` on stderr when rate limited.
+
 A designer or another role can run its own watch:
 
 ```bash
@@ -630,7 +632,7 @@ For each open ticket, `ding waits` considers only the latest executor comment. I
 
 The threshold defaults to `[watch] design_answer_minutes`; `--minutes` accepts a nonnegative finite number. For `waits`, 0 lists any positive-duration wait, including when the periodic backstop is disabled. `--for NAME` keeps only waits on that role or its aliases. A design-state comment with no role named in its waiting field belongs only to the existing watch fallback, not this list.
 
-Text output is one line per unanswered role, with ticket, role, minutes, summary, and comment URL, oldest first. Empty text output is blank; both empty and nonempty lists exit 0. `--json` emits an array (empty: `[]`) whose objects contain `ticket`, `role`, `minutes`, `summary`, `url`, `comment_id`, and `created_at`. Each object also carries `station`, equal to `role`; it is deprecated and will be removed in 0.7.0. GitHub/query errors exit nonzero rather than returning an empty list.
+Text output is one line per unanswered role, with ticket, role, minutes, summary, and comment URL, oldest first. Empty text output is blank; both empty and nonempty lists exit 0. `--json` emits an array (empty: `[]`) whose objects contain `ticket`, `role`, `minutes`, `summary`, `url`, `comment_id`, and `created_at`. Each object also carries `station`, equal to `role`; it is deprecated and will be removed in 0.7.0. GitHub/query errors exit nonzero rather than returning an empty list. When an unexpired GitHub rate-limit snapshot exists, `ding waits` prints the remaining core API calls and UTC reset time on stderr without changing stdout. It appends the GraphQL budget when an unexpired GraphQL snapshot exists.
 
 **Waits on finished PRs.** The waiting field can name PRs of this repository as `PR #N`, `PRN` (any width of `#`, spaces allowed), or a `/pull/N` link. If every PR it names is merged or closed and belongs to the ticket, the rows for the roles that review and merge it are dropped: the orchestrator, the verifier, and each PR's `review:<NAME>` reviewer. Rows for other roles the same status names, such as the user, stay. A PR belongs to ticket N when its body cites `#N` or the ticket's link, or its head branch contains `issueN`. A finished PR of another ticket is a dependency that is now ready, so the rows stay and the summary ends with `(PR #M merged)` or `(PR #M closed)`. A `PR #N` that GitHub does not know as a PR keeps its rows. The orchestrator's unanswered-request backstop uses the same rule. Waits on an open PR, and waits that name no PR, are listed as before.
 
@@ -894,7 +896,9 @@ Everything lives under `${XDG_STATE_HOME:-~/.local/state}/ding/`, readable only 
 | `launch-records/<id>.jsonl` | Default record for each `launch`: optional `preflight`, then `task_exit` and `notification` events |
 | `launch-records/<id>.message.txt` | The wake-up message for that launch |
 | `launch-records/<name>-<id>.log` | Everything the launch's pane showed; deleted after `[launch] keep_days` |
-| `watch/OWNER-REPO.json` | Where `ding watch` left off |
+| `watch/OWNER-REPO.json` | Where `ding watch` left off, including `last_idle_at` and `last_stale_at` |
+| `github/cache/<hash>.json` | Shared GitHub REST (with ETags) and GraphQL poll cache |
+| `github/rate-limit-<resource>.json` | Latest GitHub rate-limit snapshot per resource, such as `core` or `graphql` |
 | `run-locks/<run id>.lock` | Held while a wrapper is alive; this is how `board` tells `running` from `lost` |
 | `copies.jsonl` | The worktrees and directories each ticket owns: `ticket`, `path`, `kind` (`worktree` or `dir`), `recorded_by`; `close` removes them |
 | `inbox/<session>.jsonl` | A Claude Code session's inbox: `message`, `read`, and `withdrawn` events |

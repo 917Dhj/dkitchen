@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dkitchen import config, ding, night, orchestrate, refs, rule, ticket, watch
+from dkitchen import config, ding, github, night, orchestrate, refs, rule, ticket, watch
 
 
 CHINESE = """
@@ -2939,7 +2939,7 @@ def test_pr_watch_persists_deduplication_and_new_head_wakes(review_pr, monkeypat
     monkeypatch.setattr(watch, 'idle', lambda *args: ([], {}))
     monkeypatch.setattr(watch.time, 'sleep', lambda seconds: None)
     path = ticket.config.root / 'prs.json'
-    args = ['watch', '--state', str(path), '--settle', '0'] + (['--for', target] if target else [])
+    args = ['watch', '--state', str(path), '--interval', '0', '--settle', '0'] + (['--for', target] if target else [])
     assert ding.main(args) == 0
     assert json.loads(path.read_text())['pr_reported'] == [f'7:abc123:{expected}']
     monkeypatch.setattr(watch, 'collect', lambda *args, **kwargs: [(watch.now(), 'other event', True)])
@@ -3017,6 +3017,7 @@ def test_unrouted_watch_persists_once_per_comment(idle_ticket, monkeypatch, caps
     assert ding.main(args) == 0
     assert capsys.readouterr().out.count('unrouted wait') == 1
     ticket.last['id'] = 2602
+    ticket.clock.moment += timedelta(minutes=16)
     assert ding.main(args) == 0
     assert json.loads(path.read_text())['unrouted_reported'] == [2601, 2602]
 
@@ -4358,7 +4359,7 @@ def waiting_board(tmp_path, monkeypatch):
 
     def gh(path):
         state.calls.append(path)
-        if "/issues/comments?since" in path:
+        if "/issues/comments?" in path:
             return state.recent if "page=1" in path else []
         if "/issues/events?" in path:
             return state.events if "page=1" in path else []
@@ -4552,7 +4553,7 @@ def test_the_comment_and_event_listings_are_fetched_once_per_poll(waiting_board)
     finally:
         watch.RECENT.reset(token)
     assert len([call for call in waiting_board.calls
-                if "/issues/comments?since" in call or "/issues/events?" in call]) == 2
+                if "/issues/comments?" in call or "/issues/events?" in call]) == 2
 
 
 THREAD = "00000000-0000-4000-8000-000000000001"
@@ -4770,7 +4771,7 @@ def test_the_watch_reports_each_job_once_and_not_again_after_a_restart(jobs, mon
     with pytest.raises(Stop):
         ding.main(arguments)
     assert "no progress" not in capsys.readouterr().out
-    assert len(jobs.asks) == 2
+    assert len(jobs.asks) == 1
 
 
 def test_a_role_watch_never_checks_jobs(jobs, monkeypatch):
@@ -4812,7 +4813,7 @@ def closing(tmp_path, monkeypatch):
 
     def gh(path):
         state.calls.append(path)
-        if "/issues/comments?since" in path:
+        if "/issues/comments?" in path:
             return state.recent if "page=1" in path else []
         if "/issues/events?" in path:
             return []
@@ -5394,3 +5395,1090 @@ def test_a_failed_gh_close_removes_nothing(copies_kitchen, monkeypatch, capsys):
                         if list(argv[:3]) == ["gh", "issue", "close"] else run(argv, *a, **k))
     assert ding.main(["close", "42"]) == 1
     assert "boom" in capsys.readouterr().err and scratch.exists()
+
+
+def _http_response(status: str, headers: dict[str, str], body: str = "") -> str:
+    head = "\r\n".join(f"{name}: {value}" for name, value in headers.items())
+    return f"HTTP/2.0 {status}\n{head}\r\n\r\n{body}"
+
+
+def test_github_parse_http_response_handles_mixed_crlf_redirects_304_and_plain_json():
+    raw = (
+        "HTTP/2.0 301 Moved Permanently\r\nLocation: /new\r\n\r\n"
+        + _http_response("200 OK", {"ETag": '"v1"', "X-RateLimit-Remaining": "4999"}, '[{"id": 1}]')
+    )
+    status, headers, body = github.parse_http_response(raw)
+    assert status == 200
+    assert headers == {"etag": '"v1"', "x-ratelimit-remaining": "4999"}
+    assert body == '[{"id": 1}]'
+
+    status304, headers304, body304 = github.parse_http_response(
+        _http_response("304 Not Modified", {"Etag": '"v1"', "X-Ratelimit-Remaining": "4999"}),
+    )
+    assert status304 == 304 and headers304["etag"] == '"v1"' and body304 == ""
+
+    assert github.parse_http_response('{"plain": true}') == (None, {}, '{"plain": true}')
+
+
+def test_github_rest_get_caches_revalidates_304_updates_200_and_self_heals_corrupt_cache(monkeypatch):
+    t0 = 1_790_000_000.0
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response(
+                "200 OK",
+                {
+                    "ETag": '"e1"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": str(int(t0 + 3600)),
+                    "X-RateLimit-Resource": "core",
+                },
+                '[{"id": 1}]',
+            ),
+            "",
+        ),
+        subprocess.CompletedProcess(
+            [], 1,
+            _http_response(
+                "304 Not Modified",
+                {
+                    "ETag": '"e1"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": str(int(t0 + 3600)),
+                },
+            ),
+            "gh: HTTP 304\n",
+        ),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response(
+                "200 OK",
+                {
+                    "ETag": '"e2"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4997",
+                    "X-RateLimit-Reset": str(int(t0 + 3600)),
+                },
+                '[{"id": 2}]',
+            ),
+            "",
+        ),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response("200 OK", {"ETag": '"e3"'}, '[{"id": 3}]'),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    path = "repos/o/r/issues/comments?sort=updated&direction=desc&per_page=100&page=1"
+
+    assert github.rest_get(path, ttl=45.0, now=t0) == [{"id": 1}]
+    assert len(calls) == 1
+    assert calls[0] == ["gh", "api", "-i", path]
+
+    root = github.state_root()
+    cache_files = list((root / "cache").glob("*.json"))
+    assert len(cache_files) == 1
+    assert (root.stat().st_mode & 0o777) == 0o700
+    assert (cache_files[0].stat().st_mode & 0o777) == 0o600
+    cached_limit = github.cached_rate_limit("core")
+    assert cached_limit is not None and cached_limit.remaining == 4998 and cached_limit.limit == 5000
+
+    assert github.rest_get(path, ttl=45.0, now=t0 + 20.0) == [{"id": 1}]
+    assert len(calls) == 1
+
+    assert github.rest_get(path, ttl=45.0, now=t0 + 60.0) == [{"id": 1}]
+    assert len(calls) == 2
+    assert calls[1] == ["gh", "api", "-i", "-H", 'If-None-Match: "e1"', path]
+    assert github.rest_get(path, ttl=45.0, now=t0 + 80.0) == [{"id": 1}]
+    assert len(calls) == 2
+
+    assert github.rest_get(path, ttl=45.0, now=t0 + 120.0) == [{"id": 2}]
+    assert len(calls) == 3
+    assert calls[2] == ["gh", "api", "-i", "-H", 'If-None-Match: "e1"', path]
+
+    cache_files[0].write_text("{truncated", encoding="utf-8")
+    assert github.rest_get(path, ttl=45.0, now=t0 + 125.0) == [{"id": 3}]
+    assert len(calls) == 4
+    assert calls[3] == ["gh", "api", "-i", path]
+
+
+def test_github_rest_get_rate_limit_short_circuits_and_resumes_after_reset(monkeypatch):
+    t0 = 1_790_000_000.0
+    reset_at = t0 + 1800.0
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess(
+            [], 1,
+            _http_response(
+                "403 Forbidden",
+                {
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(int(reset_at)),
+                    "X-RateLimit-Resource": "core",
+                },
+                '{"message": "API rate limit exceeded"}',
+            ),
+            "gh: API rate limit exceeded (HTTP 403)\n",
+        ),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response(
+                "200 OK",
+                {
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4999",
+                    "X-RateLimit-Reset": str(int(reset_at + 3600)),
+                },
+                '{"ok": true}',
+            ),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(github.RateLimitError) as exc_info:
+        github.rest_get("repos/o/r/issues", now=t0)
+    assert exc_info.value.resource == "core"
+    assert exc_info.value.reset_at == reset_at
+    assert exc_info.value.limit == 5000
+    assert github.format_utc_hm(reset_at) in str(exc_info.value)
+    assert len(calls) == 1
+
+    with pytest.raises(github.RateLimitError) as second:
+        github.rest_get("repos/o/r/pulls", now=t0 + 600.0)
+    assert second.value.reset_at == reset_at
+    assert len(calls) == 1
+
+    assert github.rest_get("repos/o/r/pulls", now=reset_at + 1.0) == {"ok": True}
+    assert len(calls) == 2
+
+
+def test_github_rate_limit_resolution_fallbacks_and_non_rate_limit_403(monkeypatch):
+    t0 = 1_790_000_000.0
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        if argv == ["gh", "api", "rate_limit"]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 0, "reset": int(t0 + 900)},
+                        "graphql": {"limit": 5000, "remaining": 4800, "reset": int(t0 + 1200)},
+                    },
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1,
+            _http_response("403 Forbidden", {"X-RateLimit-Remaining": "4990"}, '{"message": "Resource not accessible"}'),
+            "gh: Resource not accessible (HTTP 403)\n",
+        )
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as plain:
+        github.rest_get("repos/o/r/secret", now=t0)
+    assert not isinstance(plain.value, github.RateLimitError)
+
+    retry_err = github.resolve_rate_limit_error(429, {"retry-after": "120"}, "too many requests", now=t0)
+    assert retry_err.reset_at == t0 + 120.0
+    assert calls == [["gh", "api", "-i", "repos/o/r/secret"]]
+
+    fetched_err = github.resolve_rate_limit_error(None, {}, "gh: API rate limit exceeded", now=t0)
+    assert fetched_err.reset_at == t0 + 900.0 and fetched_err.limit == 5000
+    assert github.cached_rate_limit("graphql") is not None
+    assert github.cached_rate_limit("graphql").remaining == 4800
+
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "", "offline"),
+    )
+    cached_err = github.resolve_rate_limit_error(None, {}, "gh: API rate limit exceeded", now=t0 + 10.0)
+    assert cached_err.reset_at == t0 + 900.0
+    fallback_err = github.resolve_rate_limit_error(
+        None, {}, "gh: API rate limit exceeded", default_resource="search", now=t0 + 10.0,
+    )
+    assert fallback_err.reset_at == t0 + 70.0
+
+
+def test_github_cached_graphql_and_cli_rate_limit_detection(monkeypatch):
+    t0 = 1_790_000_000.0
+    fetches = 0
+
+    def ok_fetch():
+        nonlocal fetches
+        fetches += 1
+        return subprocess.CompletedProcess([], 0, '[{"data": {"ok": 1}}]', "")
+
+    assert github.cached_graphql("pr-waits:o/r", ok_fetch, ttl=30.0, now=t0) == [{"data": {"ok": 1}}]
+    assert github.cached_graphql("pr-waits:o/r", ok_fetch, ttl=30.0, now=t0 + 10.0) == [{"data": {"ok": 1}}]
+    assert fetches == 1
+
+    with pytest.raises(RuntimeError) as err:
+        github.cached_graphql(
+            "pr-waits:o/other",
+            lambda: subprocess.CompletedProcess([], 0, '[{"errors": [{"message": "Could not resolve"}]}]', ""),
+            ttl=30.0,
+            now=t0,
+        )
+    assert not isinstance(err.value, github.RateLimitError)
+
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0,
+            json.dumps({"resources": {"graphql": {"limit": 5000, "remaining": 0, "reset": int(t0 + 600)}}}),
+            "",
+        ),
+    )
+    with pytest.raises(github.RateLimitError) as gql_err:
+        github.cached_graphql(
+            "pr-waits:o/r",
+            lambda: subprocess.CompletedProcess(
+                [], 0, '[{"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}]', "",
+            ),
+            ttl=0.0,
+            now=t0 + 40.0,
+        )
+    assert gql_err.value.resource == "graphql" and gql_err.value.reset_at == t0 + 600.0
+
+    with pytest.raises(github.RateLimitError):
+        github.cached_graphql("pr-waits:o/new", ok_fetch, ttl=0.0, now=t0 + 50.0)
+    assert fetches == 1
+
+    github.check_cli_rate_limit(subprocess.CompletedProcess([], 1, "", "gh: HTTP 404 Not Found"), now=t0)
+    with pytest.raises(github.RateLimitError):
+        github.check_cli_rate_limit(
+            subprocess.CompletedProcess([], 1, "", "gh: API rate limit exceeded for user ID 1 (HTTP 403)"),
+            now=t0,
+        )
+
+
+def test_github_secondary_rate_limit_backs_off_shortly_and_ignores_hourly_reset(monkeypatch):
+    t0 = 1_790_000_000.0
+    rate_limit_fetches = 0
+
+    def fake_run(argv, **kwargs):
+        nonlocal rate_limit_fetches
+        if list(argv) == ["gh", "api", "rate_limit"]:
+            rate_limit_fetches += 1
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 4950, "reset": int(t0 + 3300)},
+                    },
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1,
+            _http_response(
+                "403 Forbidden",
+                {
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4950",
+                    "X-RateLimit-Reset": str(int(t0 + 3300)),
+                    "X-RateLimit-Resource": "core",
+                },
+                '{"message": "You have exceeded a secondary rate limit"}',
+            ),
+            "gh: You have exceeded a secondary rate limit (HTTP 403)\n",
+        )
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(github.RateLimitError) as secondary:
+        github.rest_get("repos/o/r/issues", now=t0)
+    assert secondary.value.reset_at == t0 + 60.0
+    assert secondary.value.limit == 5000
+    assert rate_limit_fetches == 0
+    cached = github.cached_rate_limit("core")
+    assert cached is not None and cached.remaining == 0 and cached.reset_at == t0 + 60.0
+
+    with_retry = github.resolve_rate_limit_error(
+        403,
+        {
+            "X-RateLimit-Limit": "5000",
+            "X-RateLimit-Remaining": "4950",
+            "X-RateLimit-Reset": str(int(t0 + 3300)),
+            "Retry-After": "90",
+        },
+        "secondary rate limit",
+        now=t0 + 1.0,
+    )
+    assert with_retry.reset_at == t0 + 91.0
+    assert rate_limit_fetches == 0
+
+    cli_err = github.resolve_rate_limit_error(
+        None, {}, "gh: You have exceeded a secondary rate limit", now=t0 + 2.0,
+    )
+    assert rate_limit_fetches == 1
+    assert cli_err.limit == 5000
+    assert cli_err.reset_at == t0 + 62.0
+
+
+def test_github_cache_and_rate_limit_ignore_regressions_tolerate_oserror_and_prune(monkeypatch):
+    t0 = 1_790_000_000.0
+    github.write_cache("k", {"v": 2}, etag='"e2"', now=t0 + 10.0)
+    github.write_cache("k", {"v": 1}, etag='"e1"', now=t0 + 5.0)
+    entry = github.read_cache("k", ttl=60.0, now=t0 + 15.0)
+    assert entry == github.CacheEntry(body={"v": 2}, etag='"e2"', fresh=True)
+
+    github.record_rate_limit(github.RateLimit("core", 5000, 4900, t0 + 3600.0, t0 + 10.0))
+    github.record_rate_limit(github.RateLimit("core", 5000, 4800, t0 + 3600.0, t0 + 5.0))
+    assert github.cached_rate_limit("core").remaining == 4900
+    github.record_rate_limit(github.RateLimit("core", 5000, 4950, t0 + 3600.0, t0 + 15.0))
+    assert github.cached_rate_limit("core").remaining == 4900
+    github.record_rate_limit(github.RateLimit("core", 5000, 4850, t0 + 3600.0, t0 + 20.0))
+    assert github.cached_rate_limit("core").remaining == 4850
+    github.record_rate_limit(github.RateLimit("core", 5000, 4999, t0 + 7200.0, t0 + 3605.0))
+    assert github.cached_rate_limit("core").remaining == 4999
+
+    cache_dir = github.state_root() / "cache"
+    old_file = cache_dir / "stale-entry.json"
+    old_file.write_text("{}", encoding="utf-8")
+    old_mtime = time.time() - 15 * 86400.0
+    os.utime(old_file, (old_mtime, old_mtime))
+    marker = cache_dir / ".last-prune"
+    if marker.exists():
+        marker.unlink()
+    github.write_cache("fresh-key", {"ok": True}, now=t0 + 30.0)
+    assert not old_file.exists()
+    assert github.read_cache("fresh-key", ttl=60.0, now=t0 + 35.0) is not None
+
+    monkeypatch.setattr(github, "_atomic_write_json", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0,
+            _http_response(
+                "200 OK",
+                {
+                    "ETag": '"ro"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": str(int(t0 + 7200)),
+                },
+                '{"ok": true}',
+            ),
+            "",
+        ),
+    )
+    assert github.rest_get("repos/o/r/readonly", now=t0 + 3610.0) == {"ok": True}
+
+
+def test_github_parse_int_unicode_abuse_detection_and_cached_null(monkeypatch):
+    t0 = 1_790_000_000.0
+    assert github._parse_int("²") is None
+    assert github._parse_int(" 42 ") == 42
+    assert github._parse_int("-5") == -5
+    assert github._parse_int(True) is None
+
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "", "offline"),
+    )
+    with pytest.raises(github.RateLimitError) as abuse_err:
+        github.check_cli_rate_limit(
+            subprocess.CompletedProcess([], 1, "", "gh: You have triggered an abuse detection mechanism (HTTP 403)"),
+            now=t0,
+        )
+    assert abuse_err.value.reset_at == t0 + 60.0
+
+    assert github.read_cache("missing", ttl=60.0, now=t0) is None
+    github.write_cache("null-key", None, etag='"n1"', now=t0)
+    assert github.read_cache("null-key", ttl=60.0, now=t0 + 10.0) == github.CacheEntry(
+        body=None, etag='"n1"', fresh=True,
+    )
+
+
+def test_watch_shares_normalized_poll_cache_across_watches_and_revalidates_after_settle(tmp_path, monkeypatch, capsys):
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "stale", lambda *args: [])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+
+    first_comment = {
+        "id": 101,
+        "issue_url": "https://api.github.com/repos/o/r/issues/12",
+        "html_url": "https://github.com/o/r/issues/12#issuecomment-101",
+        "created_at": "2026-10-28T10:30:00Z",
+        "updated_at": "2026-10-28T10:30:00Z",
+        "body": executor("Status: blocked\nWaiting on: Designer\nKey numbers: 1\nNext: wait"),
+    }
+    second_comment = {
+        "id": 102,
+        "issue_url": "https://api.github.com/repos/o/r/issues/12",
+        "html_url": "https://github.com/o/r/issues/12#issuecomment-102",
+        "created_at": "2026-10-28T10:31:00Z",
+        "updated_at": "2026-10-28T10:31:00Z",
+        "body": "User followup during settle",
+    }
+    phase = {"settled": False}
+    gh_calls: list[list[str]] = []
+
+    def fake_sleep(seconds):
+        if seconds == 5:
+            phase["settled"] = True
+
+    def fake_run(argv, **kwargs):
+        gh_calls.append(list(argv))
+        path = argv[-1]
+        has_etag = any(arg.startswith("If-None-Match:") for arg in argv)
+        if "/issues/comments?" in path:
+            assert "since=" not in path
+            if phase["settled"] and has_etag:
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    _http_response("200 OK", {"ETag": '"c2"'}, json.dumps([second_comment, first_comment])),
+                    "",
+                )
+            if has_etag:
+                return subprocess.CompletedProcess(
+                    argv, 1,
+                    _http_response("304 Not Modified", {"ETag": '"c1"'}),
+                    "gh: HTTP 304\n",
+                )
+            return subprocess.CompletedProcess(
+                argv, 0,
+                _http_response("200 OK", {"ETag": '"c1"'}, json.dumps([first_comment])),
+                "",
+            )
+        if has_etag:
+            return subprocess.CompletedProcess(
+                argv, 1,
+                _http_response("304 Not Modified", {"ETag": '"empty"'}),
+                "gh: HTTP 304\n",
+            )
+        return subprocess.CompletedProcess(
+            argv, 0,
+            _http_response("200 OK", {"ETag": '"empty"'}, "[]"),
+            "",
+        )
+
+    monkeypatch.setattr(watch.time, "sleep", fake_sleep)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    role_state = tmp_path / "designer.json"
+    assert ding.main([
+        "watch", "--for", "Designer", "--state", str(role_state),
+        "--since", "2026-10-28T10:00:00Z", "--interval", "60", "--settle", "0",
+    ]) == 0
+    assert "#12 Executor comment" in capsys.readouterr().out
+    watch1_comment_calls = [c for c in gh_calls if "/issues/comments?" in c[-1]]
+    assert len(watch1_comment_calls) == 2
+    assert 'If-None-Match: "c1"' in watch1_comment_calls[1]
+
+    gh_calls.clear()
+    orch_state = tmp_path / "orch.json"
+    assert ding.main([
+        "watch", "--state", str(orch_state),
+        "--since", "2026-10-28T09:00:00Z", "--interval", "60", "--settle", "5",
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "#12 User comment" in out and "User followup during settle" in out
+    watch2_comment_calls = [c for c in gh_calls if "/issues/comments?" in c[-1]]
+    assert len(watch2_comment_calls) == 1
+    assert 'If-None-Match: "c1"' in watch2_comment_calls[0]
+
+
+def test_watch_quiet_wake_revalidates_cached_comments_before_advancing_since(tmp_path, monkeypatch, capsys):
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "stale", lambda *args: [("2026-10-28T10:00:00Z", "#7 executor silent", 7)])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    comments = "repos/o/r/issues/comments?sort=updated&direction=desc&per_page=100&page=1"
+    # Another watch on this host cached the listing moments ago, before the user commented.
+    github.write_cache(f"rest:{comments}", [], etag='"old"')
+    late = {
+        "id": 201,
+        "issue_url": "https://api.github.com/repos/o/r/issues/12",
+        "html_url": "https://github.com/o/r/issues/12#issuecomment-201",
+        "created_at": "2026-10-28T10:31:00Z",
+        "updated_at": "2026-10-28T10:31:00Z",
+        "body": "User comment after the cached read",
+    }
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        body = json.dumps([late]) if argv[-1] == comments else "[]"
+        return subprocess.CompletedProcess(argv, 0, _http_response("200 OK", {"ETag": '"new"'}, body), "")
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    state = tmp_path / "orch.json"
+    assert ding.main(["watch", "--state", str(state), "--since", "2026-10-28T10:00:00Z",
+                      "--interval", "60", "--settle", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "#7 executor silent" in out and "User comment after the cached read" in out
+    assert any(c[-1] == comments and 'If-None-Match: "old"' in c for c in calls)
+
+
+def test_watch_sleeps_on_rate_limit_without_counting_errors(tmp_path, monkeypatch, capsys):
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "stale", lambda *args: [])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+    monkeypatch.setattr(watch, "rate_limit_jitter", lambda: 5.0)
+
+    now_ts = [1_790_000_000.0]
+    reset_at = now_ts[0] + 120.0
+    slept: list[float] = []
+    attempts = 0
+
+    def fake_time():
+        return now_ts[0]
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        if len(slept) > 5:
+            raise AssertionError(f"watch did not wake after sleeping {slept}")
+        now_ts[0] += seconds
+
+    def fake_run(argv, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return subprocess.CompletedProcess(
+                argv, 1,
+                _http_response(
+                    "403 Forbidden",
+                    {
+                        "X-RateLimit-Limit": "5000",
+                        "X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": str(int(reset_at)),
+                    },
+                    '{"message": "API rate limit exceeded"}',
+                ),
+                "gh: API rate limit exceeded (HTTP 403)\n",
+            )
+        if "/issues/comments?" in argv[-1]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                _http_response(
+                    "200 OK",
+                    {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4999",
+                     "X-RateLimit-Reset": str(int(reset_at + 3600))},
+                    json.dumps([{
+                        "id": 301,
+                        "issue_url": "https://api.github.com/repos/o/r/issues/5",
+                        "html_url": "https://github.com/o/r/issues/5#issuecomment-301",
+                        "created_at": "2026-10-28T10:05:00Z",
+                        "updated_at": "2026-10-28T10:05:00Z",
+                        "body": "User: @Designer recovered after reset",
+                    }]),
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, _http_response("200 OK", {}, "[]"), "")
+
+    monkeypatch.setattr(watch.time, "time", fake_time)
+    monkeypatch.setattr(github.time, "time", fake_time)
+    monkeypatch.setattr(watch.time, "sleep", fake_sleep)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    state = tmp_path / "rl.json"
+    assert ding.main([
+        "watch", "--for", "Designer", "--state", str(state),
+        "--since", "2026-10-28T10:00:00Z", "--interval", "60", "--settle", "0", "--max-errors", "1",
+    ]) == 0
+    captured = capsys.readouterr()
+    assert "#5 User comment" in captured.out and "recovered after reset" in captured.out
+    assert f"GitHub core API rate limited until {github.format_utc_hm(reset_at)}" in captured.err
+    assert "sleeping 125s before resuming\n" in captured.err
+    assert "(inbox still active)" not in captured.err
+    assert "poll failed" not in captured.err
+    assert slept == [60.0, 60.0, 5.0, 0.0]
+    assert sum(slept[:-1]) == 125.0
+
+
+def test_watch_rate_limit_sleep_wakes_on_inbox_message(tmp_path, monkeypatch, capsys):
+    import threading
+
+    from dkitchen import inbox
+
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "INBOX_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(watch, "rate_limit_jitter", lambda: 2.0)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "rl-inbox-session")
+    inbox_state = tmp_path / "rl-inbox.json"
+    initial = json.dumps({"since": "2026-10-28T10:00:00Z", "seen": [], "stale": []})
+    inbox_state.write_text(initial)
+
+    future_reset = time.time() + 1800.0
+    monkeypatch.setattr(
+        watch, "collect",
+        lambda *args, **kwargs: (_ for _ in ()).throw(github.RateLimitError("core", future_reset)),
+    )
+
+    def send_later():
+        time.sleep(0.15)
+        inbox.deliver("rl-inbox-session", "urgent peer ping", "Orchestrator")
+
+    sender = threading.Thread(target=send_later, daemon=True)
+    started = time.monotonic()
+    sender.start()
+    code = ding.main([
+        "watch", "--for", "Designer", "--state", str(inbox_state),
+        "--interval", "60", "--settle", "0", "--max-errors", "1",
+    ])
+    elapsed = time.monotonic() - started
+    sender.join(timeout=2)
+    captured = capsys.readouterr()
+    assert code == 0
+    assert elapsed < 1.0
+    assert "urgent peer ping" in captured.out
+    assert "(inbox still active)" in captured.err
+    assert inbox_state.read_text() == initial
+
+
+def test_watch_poll_deduplicates_open_issues_comments_events_issue_map_and_skips_closed_waiters(
+    idle_ticket, monkeypatch,
+):
+    from dkitchen import inbox
+
+    ticket = idle_ticket
+    ticket.issues[0]["labels"] = [{"name": "status:active"}]
+    ticket.issues[0]["updated_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["created_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["updated_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["body"] = executor(
+        "Status: in progress\nWaiting on: UnknownTeam\nKey numbers: 1\nNext: wait",
+    )
+    ticket.panes = "worker-pane|0|python|4242\n"
+    monkeypatch.setattr(
+        ding, "registered_runs",
+        lambda: [{"pid": 4242, "thread_id": "t-1", "cwd": str(ticket.config.root)}],
+    )
+    monkeypatch.setattr(ding, "run_state", lambda run: "running")
+    monkeypatch.setattr(watch, "own_run", lambda run, cfg: True)
+
+    issue_map_calls = 0
+
+    def fake_issue_map(repo=None, *, raise_errors=False):
+        nonlocal issue_map_calls
+        issue_map_calls += 1
+        return {"t-1": {999}}
+
+    monkeypatch.setattr(ding, "issue_map", fake_issue_map)
+
+    old_ns = time.time_ns() - int(45 * 60 * 1e9)
+    monkeypatch.setattr(
+        inbox, "sessions",
+        lambda: [
+            {"id": "open-sess", "kind": "claude", "ticket": "o/r#26", "stopped_ns": old_ns},
+            {"id": "closed-sess", "kind": "claude", "ticket": "o/r#99", "stopped_ns": old_ns},
+        ],
+    )
+    monkeypatch.setattr(inbox, "silent_minutes", lambda entry, moment: 45.0)
+
+    calls: list[str] = []
+
+    def fake_gh(path):
+        calls.append(path)
+        if "/issues?state=open&per_page=100" in path:
+            return ticket.issues
+        if "/issues/26/comments?" in path:
+            return ticket.comments
+        if "/issues/26/events?" in path:
+            return []
+        if "/pulls?state=open" in path:
+            return []
+        if "/issues/events?" in path:
+            return []
+        raise AssertionError(f"unexpected gh call: {path}")
+
+    monkeypatch.setattr(watch, "gh", fake_gh)
+
+    token = watch.RECENT.set({})
+    try:
+        watch.stale(ticket.config, "o/r", ticket.config.root, 6, set(), set())
+        watch.stalled(ticket.config, "o/r", ticket.config.root, 48, set())
+        watch.idle(ticket.config, "o/r", ticket.config.root, {}, set(), set())
+        watch.unanswered_design(ticket.config, "o/r", set(), set())
+        watch.unrouted_waits(ticket.config, "o/r", ticket.config.root, set(), set())
+        watch.missing_waiters(ticket.config, "o/r", set(), set())
+        watch.recent_events("o/r", "2026-10-28T11:00:00Z")
+        watch.recent_events("o/r", "2026-10-28T09:00:00Z")
+    finally:
+        watch.RECENT.reset(token)
+
+    assert len([p for p in calls if "/issues?state=open" in p]) == 1
+    assert len([p for p in calls if "/issues/26/comments?" in p]) == 1
+    assert not any("per_page=1&" in p for p in calls)
+    assert len([p for p in calls if "/issues/26/events?" in p]) == 1
+    assert not any("/issues/99" in p for p in calls)
+    assert len([p for p in calls if "/issues/events?" in p]) == 1
+    assert issue_map_calls == 1
+
+    monkeypatch.setattr(
+        watch, "gh",
+        lambda path: (_ for _ in ()).throw(github.RateLimitError("core", time.time() + 60)),
+    )
+    with pytest.raises(github.RateLimitError):
+        watch.missing_waiters(ticket.config, "o/r", set(), set())
+
+
+def test_watch_persists_last_idle_at_and_last_stale_at_across_restarts(idle_ticket, monkeypatch):
+    ticket = idle_ticket
+    monkeypatch.setattr(config, "load", lambda: ticket.config)
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+
+    stale_runs, idle_runs = [], []
+    monkeypatch.setattr(watch, "stale", lambda *args: stale_runs.append(ticket.clock.moment) or [])
+    monkeypatch.setattr(watch, "idle", lambda *args: idle_runs.append(ticket.clock.moment) or ([], {}))
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: [(watch.now(), f"ev-{ticket.clock.moment.isoformat()}", True)])
+
+    path = ticket.config.root / "cadence.json"
+    args = ["watch", "--state", str(path), "--interval", "60", "--stale-every", "3600", "--settle", "0"]
+
+    assert ding.main(args) == 0
+    saved = json.loads(path.read_text())
+    assert saved["last_stale_at"] == "2026-10-28T12:00:00Z"
+    assert saved["last_idle_at"] == "2026-10-28T12:00:00Z"
+    assert len(stale_runs) == 1 and len(idle_runs) == 1
+
+    ticket.clock.moment += timedelta(minutes=5)
+    assert ding.main(args) == 0
+    assert len(stale_runs) == 1 and len(idle_runs) == 1
+
+    ticket.clock.moment += timedelta(minutes=11)
+    assert ding.main(args) == 0
+    assert len(stale_runs) == 1 and len(idle_runs) == 2
+
+    ticket.clock.moment += timedelta(minutes=45)
+    assert ding.main(args) == 0
+    assert len(stale_runs) == 2 and len(idle_runs) == 3
+
+
+def test_outside_comments_caches_issue_authors_across_polls(tmp_path, monkeypatch):
+    loaded = settings(tmp_path, SPLIT)
+    asked = fake_watch_github(monkeypatch, [
+        (("org/code/issues/comments",), [code_comment(45, "First note.", login="alice", repo="org/code"),
+                                         code_comment(46, "Foreign thread.", login="bob", repo="org/code")]),
+        (("org/code/issues/45",), {"user": {"login": "me"}}),
+        (("org/code/issues/46",), {"user": {"login": "carol"}}),
+    ])
+    first = watch.outside_comments(loaded, SINCE)
+    assert len(first) == 1 and "org/code#45" in first[0][1]
+    assert [p for p in asked if "org/code/issues/4" in p] == ["repos/org/code/issues/45", "repos/org/code/issues/46"]
+
+    asked.clear()
+    second = watch.outside_comments(loaded, SINCE)
+    assert len(second) == 1 and "org/code#45" in second[0][1]
+    assert not any("org/code/issues/4" in p for p in asked)
+
+
+def test_ding_send_new_and_issue_map_report_github_rate_limit_reset(tmp_path, monkeypatch, capsys):
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setattr(ding, "github_repository", lambda: "o/r")
+    reset_at = time.time() + 900.0
+    expected_hm = github.format_utc_hm(reset_at)
+    github.record_rate_limit(github.RateLimit("core", 5000, 0, reset_at, time.time()))
+
+    def fake_run(argv, **kwargs):
+        if list(argv) == ["gh", "api", "rate_limit"]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({"resources": {"core": {"limit": 5000, "remaining": 0, "reset": int(reset_at)}}}),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1, "", "gh: API rate limit exceeded for user ID 1 (HTTP 403)\n",
+        )
+
+    monkeypatch.setattr(ding.subprocess, "run", fake_run)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    assert ding.main(["send", "#42", "--message", "ping"]) == 1
+    assert f"GitHub core API rate limited until {expected_hm}" in capsys.readouterr().err
+
+    assert ding.main([
+        "new", "--issue", "42", "--executor", "claude", "--cwd", str(tmp_path), "--message", "Start",
+    ]) == 1
+    assert f"GitHub core API rate limited until {expected_hm}" in capsys.readouterr().err
+
+    assert ding.issue_map("o/r") == {}
+    assert f"issue lookup failed: GitHub core API rate limited until {expected_hm}" in capsys.readouterr().err
+
+
+def test_waits_prints_github_rate_limit_budget_on_stderr_without_changing_stdout(idle_ticket, monkeypatch, capsys):
+    ticket = idle_ticket
+    ticket.last["body"] = executor("Status: blocked\nWaiting on: Designer\nKey numbers: 1\nNext: wait")
+    monkeypatch.setattr(config, "load", lambda: ticket.config)
+    now_ts = time.time()
+    reset_core = now_ts + 1800.0
+    reset_gql = now_ts + 2400.0
+    github.record_rate_limit(github.RateLimit("core", 5000, 4321, reset_core, now_ts))
+    github.record_rate_limit(github.RateLimit("graphql", 5000, 4900, reset_gql, now_ts))
+
+    assert ding.main(["waits"]) == 0
+    captured = capsys.readouterr()
+    assert "#26 waiting on Designer" in captured.out
+    assert "GitHub core API:" not in captured.out
+    assert (
+        f"GitHub core API: 4321/5000 remaining (resets {github.format_utc_hm(reset_core)}); "
+        f"graphql: 4900/5000 (resets {github.format_utc_hm(reset_gql)})"
+    ) in captured.err
+
+    assert ding.main(["waits", "--json"]) == 0
+    captured_json = capsys.readouterr()
+    items = json.loads(captured_json.out)
+    assert len(items) == 1 and items[0]["ticket"] == 26
+    assert f"GitHub core API: 4321/5000 remaining (resets {github.format_utc_hm(reset_core)})" in captured_json.err
+
+
+def test_ding_gh_json_issue_view_rate_limit_uses_graphql_without_poisoning_core(monkeypatch):
+    now_ts = time.time()
+    core_reset = now_ts + 3600.0
+    gql_reset = now_ts + 900.0
+    github.record_rate_limit(github.RateLimit("core", 5000, 4900, core_reset, now_ts))
+
+    def fake_run(argv, **kwargs):
+        if list(argv) == ["gh", "api", "rate_limit"]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 4900, "reset": int(core_reset)},
+                        "graphql": {"limit": 5000, "remaining": 0, "reset": int(gql_reset)},
+                    },
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1, "", "GraphQL: API rate limit already exceeded for user ID 1\n",
+        )
+
+    monkeypatch.setattr(ding.subprocess, "run", fake_run)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(github.RateLimitError) as exc_info:
+        ding.gh_json(["issue", "view", "42", "--repo", "o/r", "--json", "comments"])
+    assert exc_info.value.resource == "graphql"
+    assert exc_info.value.reset_at == float(int(gql_reset))
+
+    core = github.cached_rate_limit("core")
+    gql = github.cached_rate_limit("graphql")
+    assert core is not None and core.remaining == 4900
+    assert gql is not None and gql.remaining == 0 and gql.reset_at == float(int(gql_reset))
+
+
+def test_ding_board_status_ready_to_close_and_create_sub_issue_handle_rate_limit(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/r"\n[status]\nclose_ok = "close ok"\n')
+    monkeypatch.setattr(ding, "github_repository", lambda: "o/r")
+    reset_at = time.time() + 600.0
+    rate_err = github.RateLimitError("graphql", reset_at, limit=5000)
+
+    def raise_rate_limit(arguments):
+        raise rate_err
+
+    monkeypatch.setattr(ding, "gh_json", raise_rate_limit)
+    assert ding.executor_comment_heads({THREAD: {42}}, loaded.status.fields) == {}
+    assert "executor comment lookup failed for #42:" in capsys.readouterr().err
+
+    assert ding.ready_to_close({THREAD: {42}}, loaded) == set()
+    assert "ready-to-close lookup failed for #42:" in capsys.readouterr().err
+
+    calls = []
+
+    def create_then_limit(arguments):
+        calls.append(arguments)
+        if len(calls) == 1:
+            return {"number": 77, "id": 7700}
+        raise github.RateLimitError("core", reset_at, limit=5000)
+
+    monkeypatch.setattr(ding, "gh_json", create_then_limit)
+    with pytest.raises(ValueError) as exc_info:
+        ding.create_sub_issue("o/r", 10, "Child", "Body")
+    message = str(exc_info.value)
+    assert "opened #77" in message and "attach it to #10" in message and "--issue 77" in message
+    assert "GitHub core API rate limited until" in message
+
+
+def test_pr_waits_records_graphql_rate_limit_and_does_not_cache_moved_head(review_pr, monkeypatch):
+    ticket = review_pr
+    calls = []
+    moved_head = {"active": True}
+
+    def fake_call(settings_arg, *args):
+        calls.append(args)
+        pr = {
+            "number": 7, "state": "OPEN", "isDraft": False,
+            "baseRefName": "main", "headRefOid": "new999",
+            "updatedAt": "2026-10-28T10:00:00Z", "url": "https://github.com/o/r/pull/7",
+            "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+            "commits": {"nodes": [{"commit": {
+                "oid": "old111" if moved_head["active"] else "new999",
+                "statusCheckRollup": {"contexts": {"nodes": [], "pageInfo": {"hasNextPage": False}}},
+            }}]},
+        }
+        payload = [{
+            "data": {
+                "rateLimit": {"limit": 5000, "remaining": 4987, "resetAt": "2026-10-28T13:00:00Z"},
+                "repository": {
+                    "defaultBranchRef": {"name": "main"},
+                    "pullRequests": {"nodes": [pr], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+                },
+            },
+        }]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(orchestrate, "call", fake_call)
+
+    with watch.poll_scope(60.0), pytest.raises(RuntimeError, match="HEAD moved"):
+        watch.pr_waits(ticket.config, "o/r", set())
+    assert github.read_cache("graphql:pr-waits:o/r", ttl=60.0) is None
+    gql = github.cached_rate_limit("graphql")
+    assert gql is not None and gql.limit == 5000 and gql.remaining == 4987 and gql.format_reset() == "13:00Z"
+
+    moved_head["active"] = False
+    with watch.poll_scope(60.0):
+        found = watch.pr_waits(ticket.config, "o/r", set())
+    assert len(found) == 1 and found[0]["head"] == "new999"
+    assert len(calls) == 2
+    assert github.read_cache("graphql:pr-waits:o/r", ttl=60.0) is not None
+
+
+def test_waits_omits_expired_rate_limit_snapshots(idle_ticket, monkeypatch, capsys):
+    ticket = idle_ticket
+    ticket.last["body"] = executor("Status: blocked\nWaiting on: Designer\nKey numbers: 1\nNext: wait")
+    monkeypatch.setattr(config, "load", lambda: ticket.config)
+    now_ts = time.time()
+
+    github.record_rate_limit(github.RateLimit("core", 5000, 100, now_ts - 60.0, now_ts - 120.0))
+    github.record_rate_limit(github.RateLimit("graphql", 5000, 200, now_ts - 60.0, now_ts - 120.0))
+    assert ding.main(["waits"]) == 0
+    assert capsys.readouterr().err == ""
+
+    github.record_rate_limit(github.RateLimit("core", 5000, 4500, now_ts + 1800.0, now_ts))
+    assert ding.main(["waits"]) == 0
+    err = capsys.readouterr().err
+    assert "GitHub core API: 4500/5000 remaining" in err
+    assert "graphql" not in err
+
+
+def test_next_due_handles_inf_naive_non_string_and_settle_drift(idle_ticket, monkeypatch):
+    assert watch.next_due("2026-10-28T12:00:00Z", float("inf")) == float("inf")
+    assert watch.next_due(None, float("inf")) == float("inf")
+    assert watch.next_due("2026-10-28T12:00:00", 900.0) == 0.0
+    assert watch.next_due(12345, 900.0) == 0.0
+    assert watch.next_due("not-a-timestamp", 900.0) == 0.0
+    assert watch.next_due("2026-10-28T12:00:00Z", 0.0) == 0.0
+    assert watch.next_due("2026-10-28T12:00:00Z", -10.0) == 0.0
+
+    ticket = idle_ticket
+    monkeypatch.setattr(config, "load", lambda: ticket.config)
+    monkeypatch.setattr(watch, "stale", lambda *args: [])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: [(watch.now(), "event", True)])
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: setattr(ticket.clock, "moment", ticket.clock.moment + timedelta(seconds=seconds)))
+
+    state = ticket.config.root / "settle-drift.json"
+    assert ding.main(["watch", "--state", str(state), "--interval", "60", "--stale-every", "3600", "--settle", "300"]) == 0
+    saved = json.loads(state.read_text())
+    assert saved["since"] == "2026-10-28T12:05:00Z"
+    assert saved["last_stale_at"] == "2026-10-28T12:00:00Z"
+    assert saved["last_idle_at"] == "2026-10-28T12:00:00Z"
+
+
+def test_role_handover_interrupts_long_rate_limit_sleep(tmp_path, monkeypatch, capsys):
+    take_role(tmp_path, monkeypatch, FIRST)
+    loaded = settings(tmp_path, ROLE_CONFIG)
+    monkeypatch.setattr(watch, "rate_limit_jitter", lambda: 5.0)
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    monkeypatch.setattr(
+        watch, "collect",
+        lambda *args, **kwargs: (_ for _ in ()).throw(github.RateLimitError("core", time.time() + 1800.0)),
+    )
+
+    slept: list[float] = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 1:
+            take_role(tmp_path, monkeypatch, SECOND)
+            as_session(monkeypatch, FIRST)
+
+    monkeypatch.setattr(watch.time, "sleep", fake_sleep)
+    state_path = tmp_path / "handover.json"
+    initial = json.dumps({"since": "2026-10-28T10:00:00Z", "seen": [], "stale": []})
+    state_path.write_text(initial)
+
+    args = SimpleNamespace(
+        state=state_path, checkout=None, since=None, skip_issue=[], role="总设计",
+        interval=60, settle=0, stale_hours=6, stale_every=3600, max_errors=1, stalled_hours=48,
+    )
+    assert watch.watch(args, loaded) == 3
+    assert sum(slept) == 60.0
+    assert f"role 总设计师 is held by {SECOND} since" in capsys.readouterr().out
+    assert state_path.read_text() == initial
+
+
+def test_tmux_issues_propagates_rate_limit_error(launched_job, kitchen, monkeypatch):
+    pane = launched_job()
+    now_ts = time.time()
+    reset_at = now_ts + 600.0
+
+    github.record_rate_limit(github.RateLimit("core", 5000, 0, reset_at, now_ts))
+    with pytest.raises(github.RateLimitError) as preflight:
+        watch.tmux_issues(pane, config.Config(root=kitchen), "o/r")
+    assert preflight.value.resource == "core" and preflight.value.reset_at == reset_at
+    assert launched_job.lookups == []
+
+    github._rate_limit_path("core").unlink()
+    monkeypatch.setattr(
+        ding, "gh_records",
+        lambda resource: (_ for _ in ()).throw(github.RateLimitError("core", reset_at, limit=5000))
+        if github.record_rate_limit(github.RateLimit("core", 5000, 0, reset_at, now_ts)) is None
+        else [],
+    )
+    with pytest.raises(github.RateLimitError) as post_lookup:
+        watch.tmux_issues(pane, config.Config(root=kitchen), "o/r")
+    assert post_lookup.value.resource == "core" and post_lookup.value.reset_at == reset_at
