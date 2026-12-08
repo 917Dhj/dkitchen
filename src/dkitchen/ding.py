@@ -337,8 +337,20 @@ def worktrees(checkout: Path | None) -> list[Path]:
 
 
 def gh_json(arguments: list[str]):
+    from dkitchen import github
+
     result = subprocess.run(["gh", *arguments], capture_output=True, text=True, timeout=60)
     if result.returncode:
+        default_resource = (
+            "graphql"
+            if (
+                list(arguments[:2]) == ["api", "graphql"]
+                or list(arguments[:1]) == ["issue"]
+                or "graphql:" in (result.stderr or "").lower()
+            )
+            else "core"
+        )
+        github.check_cli_rate_limit(result, default_resource=default_resource)
         raise ValueError(f"gh failed: {result.stderr.strip()}")
     return json.loads(result.stdout)
 
@@ -495,7 +507,7 @@ def create_sub_issue(repo: str, parent: int, title: str, body: str, rerun: bool 
         raise ValueError("Malformed gh issue.")
     try:
         gh_json(["api", f"repos/{repo}/issues/{parent}/sub_issues", "-X", "POST", "-F", f"sub_issue_id={child['id']}"])
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         raise ValueError(f"opened #{child['number']} but could not attach it to #{parent} ({exc}); attach it by hand"
                          + (f", then rerun with --issue {child['number']}" if rerun else "")) from exc
     print(f"ding: opened #{child['number']} under #{parent}", file=sys.stderr)
@@ -605,7 +617,7 @@ def issue_map(repo: str | None = None, *, raise_errors: bool = False) -> dict[st
             for thread_id in candidates:
                 mapping.setdefault(thread_id, set()).add(number)
         return mapping
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
         if raise_errors:
             raise
         print(f"ding: issue lookup failed: {' '.join(str(exc).split())}", file=sys.stderr)
@@ -885,7 +897,7 @@ def executor_comment_heads(mapping: dict[str, set[int]], fields: tuple[str, ...]
                     or not isinstance(comment.get("body"), str) for comment in comments)):
                 raise ValueError("Malformed gh comments.")
             return number, comments
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"ding: executor comment lookup failed for #{number}: {exc}", file=sys.stderr)
             return number, None
 
@@ -949,7 +961,7 @@ def ready_to_close(mapping: dict[str, set[int]], settings) -> set[int]:
             latest = next((comment for comment in reversed(issue["comments"])
                            if watch.signer(comment["body"], settings) == settings.roles.designer), None)
             return latest is not None and watch.clears_ticket(latest["body"], settings)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             print(f"ding: ready-to-close lookup failed for #{number}: {exc}", file=sys.stderr)
             return False
 
