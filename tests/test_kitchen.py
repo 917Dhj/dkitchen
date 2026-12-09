@@ -1553,6 +1553,44 @@ def test_watch_reads_seen_list_from_older_state(tmp_path, monkeypatch, capsys):
     assert "#27 User comment" in out and "#26 User comment" not in out
 
 
+@pytest.mark.parametrize("action", [None, "pr_wakes", "finished_waits", "closable_tickets",
+                                    "stalled_jobs", "overrun_jobs"])
+def test_watch_settles_only_without_an_actionable_item(idle_ticket, monkeypatch, capsys, action):
+    loaded, clock = idle_ticket.config, idle_ticket.clock
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "stale", lambda *args: [])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    for name in ("unanswered_design", "unrouted_waits", "missing_waiters", "unread_roles"):
+        monkeypatch.setattr(watch, name, lambda *args: [])
+    monkeypatch.setattr(ding, "registered_runs", lambda: [])
+    marker = ("2026-10-28T12:00:00Z", "Action ready", "action-key")
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([marker] if action == "pr_wakes" else [], {}))
+    for name in ("finished_waits", "closable_tickets", "stalled_jobs", "overrun_jobs"):
+        monkeypatch.setattr(watch, name, lambda *args, name=name: [marker] if action == name else [])
+    reads, sleeps = [], []
+
+    def collect(*args, **kwargs):
+        reads.append((clock.moment, watch.CACHE_TTL.get()))
+        return [(watch.now(), "User comment" if len(reads) == 1 else "Fresh user comment", True)]
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock.moment += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(watch, "collect", collect)
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    state = loaded.root / "watch-settle.json"
+    assert ding.main(["watch", "--state", str(state), "--settle", "600"]) == 0
+    assert sleeps == ([600] if action is None else [])
+    assert [ttl for _, ttl in reads] == [24, 0]
+    assert reads[1][0] - reads[0][0] == timedelta(seconds=600 if action is None else 0)
+    out = capsys.readouterr().out
+    assert out.count("Fresh user comment") == 1
+    assert ("Action ready" in out) is (action is not None)
+    assert json.loads(state.read_text())["since"] == watch.now()
+
+
 @pytest.mark.parametrize("recover", [True, False])
 def test_watch_post_settle_timeout_is_retried_without_losing_batch(tmp_path, monkeypatch, capsys, recover):
     import subprocess
@@ -5903,6 +5941,50 @@ def test_watch_shares_normalized_poll_cache_across_watches_and_revalidates_after
     watch2_comment_calls = [c for c in gh_calls if "/issues/comments?" in c[-1]]
     assert len(watch2_comment_calls) == 1
     assert 'If-None-Match: "c1"' in watch2_comment_calls[0]
+
+
+def test_watch_default_interval_revalidates_unchanged_listing_without_core_quota(role_settings, monkeypatch, capsys):
+    monkeypatch.setattr(config, "load", lambda: role_settings)
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    t0 = 1_790_000_000.0
+    moment = t0
+    calls = []
+    remaining = 5000
+    etag = None
+    item = comment(30, executor("状态：进行中\n在等：总设计\n关键数字：1\n下一步：等"))
+
+    def sleep(seconds):
+        nonlocal moment
+        moment += seconds
+
+    def fake_run(argv, **kwargs):
+        nonlocal remaining, etag
+        assert len(calls) < 5, "expected the change at 90s to wake the watch"
+        assert "/issues/comments?" in argv[-1]
+        elapsed = moment - t0
+        if etag is not None:
+            assert f"If-None-Match: {etag}" in argv
+        next_etag = '"v2"' if elapsed >= 90 else '"v1"'
+        changed = etag != next_etag
+        if changed:
+            remaining -= 1
+        etag = next_etag
+        headers = {"ETag": etag, "X-RateLimit-Limit": "5000",
+                   "X-RateLimit-Remaining": str(remaining), "X-RateLimit-Reset": str(int(t0 + 3600)),
+                   "X-RateLimit-Resource": "core"}
+        calls.append((elapsed, remaining))
+        if changed:
+            body = json.dumps([item] if elapsed >= 90 else [])
+            return subprocess.CompletedProcess(argv, 0, _http_response("200 OK", headers, body), "")
+        return subprocess.CompletedProcess(argv, 1, _http_response("304 Not Modified", headers), "gh: HTTP 304\n")
+
+    monkeypatch.setattr(watch.time, "time", lambda: moment)
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    assert ding.main(["watch", "--for", "总设计", "--since", "2026-10-14T08:00:00Z", "--settle", "0"]) == 0
+    assert calls == [(0, 4999), (30, 4999), (60, 4999), (90, 4998), (90, 4998)]
+    assert github.cached_rate_limit("core").remaining == 4998
+    assert capsys.readouterr().out.count("#30 执行者 comment") == 1
 
 
 def test_watch_quiet_wake_revalidates_cached_comments_before_advancing_since(tmp_path, monkeypatch, capsys):

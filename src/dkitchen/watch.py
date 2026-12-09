@@ -1653,11 +1653,12 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                 quiet += waiter_found
                 role_inbox_found = unread_roles(config, repo, role_inbox_reported) if role is None else []
                 quiet += role_inbox_found
-            quiet += pr_found + wait_found + close_found + job_stall_found + job_overrun_found
+            actionable = pr_found + wait_found + close_found + job_stall_found + job_overrun_found
+            quiet += actionable
             if any(wakes for _, _, wakes in found) or quiet:
                 # A waking poll advances `since` to `polled_at`, so its listing must be read after that moment: a
                 # cached one may predate it and would drop comments made in between.
-                if found:
+                if found and not actionable:
                     time.sleep(args.settle)
                 polled_at = now()
                 with poll_scope(0.0):

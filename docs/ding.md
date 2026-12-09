@@ -544,6 +544,8 @@ Watch calls `ding board --no-issue-lookup`: only session names matching the conf
 
 **Shared GitHub cache, periodic cadence, and rate limits.** Watches on the same host share GitHub REST and PR GraphQL poll responses under `~/.local/state/ding/github/cache/`. A fresh entry within `min(0.8 * interval, 60)` seconds is reused without spawning `gh`. Stale entries and post-`--settle` re-collects revalidate with `If-None-Match` ETags so unchanged endpoints return HTTP 304 without spending core quota. The orchestrator watch also persists `last_idle_at` and `last_stale_at` in its state file so restarts skip idle and stale scans whose cadence has not elapsed. When GitHub reports a rate limit, the watch records the reset time under `~/.local/state/ding/github/`, prints one line on stderr, and sleeps until the reset plus 2 to 15 seconds of jitter without counting toward `--max-errors` or advancing its state. The session inbox and role handovers stay active during the sleep. Direct GitHub lookups in `ding send '#N'` and `ding new --issue N` exit 1 and print `GitHub core API rate limited until HH:MMZ` on stderr when rate limited.
 
+The default poll interval is 30 seconds. The comment batching delay (`--settle`, default 300 seconds) is skipped when the same poll finds an actionable PR, a finished wait, a closable ticket, or a stalled or overdue job. The watch still re-reads the listing before reporting the batch.
+
 A designer or another role can run its own watch:
 
 ```bash

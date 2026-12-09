@@ -2472,8 +2472,9 @@ def main(argv=None) -> int:
     sub.add_argument("--skip-issue", type=int, action="append", default=[],
                        help="Ticket to ignore; the orchestrator log ticket is always ignored")
     sub.add_argument("--checkout", type=Path, help="Checkout where `ding board` lists ticket sessions (default: this repository)")
-    sub.add_argument("--interval", type=float, default=90, help="Seconds between polls (default: 90)")
-    sub.add_argument("--settle", type=float, default=300, help="After the first trigger, seconds to wait to batch more (default: 300)")
+    sub.add_argument("--interval", type=float, default=30, help="Seconds between polls (default: 30)")
+    sub.add_argument("--settle", type=float, default=300,
+                     help="Seconds to batch comments unless an actionable item is ready (default: 300)")
     sub.add_argument("--stale-hours", type=float, default=6, help="Executor silence that counts as stale (default: 6)")
     sub.add_argument("--stale-every", type=float, default=3600, help="Seconds between stale checks (default: 3600)")
     sub.add_argument("--stalled-hours", type=nonnegative_number, default=48,
