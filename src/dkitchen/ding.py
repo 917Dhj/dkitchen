@@ -23,7 +23,7 @@ from uuid import UUID, uuid4
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Iterator
 
 import fcntl
@@ -35,6 +35,7 @@ ISSUE_REPOSITORY = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 STATUS_FIELDS = "Status,Waiting on,Key numbers,Next"
 SHELL_PROGRAMS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
 NO_LISTENER_EXIT = 3  # `ding send`: queued in a Claude Code inbox that no `ding inbox --wait` reads yet
+MAX_TARGET_CANDIDATES = 20
 
 
 class AppServerError(ValueError):
@@ -721,53 +722,21 @@ def resolve_target(target: str | None, issue: int | None, path: str | None, *, r
     if target and (match := re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target)):
         return issue_session(int(match[2]), path, repo=match[1])
     sockets = socket_candidates(path)
-    if len(sockets) == 1:
-        with app_server(sockets[0]) as call:
-            threads = list_threads(call)
-        matches = [thread for thread in threads if display_cell(thread["name"]) == target]
-        if len(matches) == 1:
-            return matches[0]["id"]
-        candidates = matches or threads
-        listing = "\n".join(f"  {display_cell(thread['name'])} ({thread['id']}) {display_cell(thread['cwd'])}"
-                            for thread in candidates) or "  none"
-        raise ValueError(f"Found {len(matches)} sessions named {target!r}. Candidates:\n{listing}")
-    socket_matches: list[tuple[str, dict]] = []
-    all_threads: list[tuple[str, dict]] = []
-    errors: list[tuple[str, str]] = []
-    for sock in sockets:
-        try:
-            with app_server(sock) as call:
-                threads = list_threads(call)
-        except (OSError, ValueError) as exc:
-            errors.append((sock, str(exc) or type(exc).__name__))
-            continue
-        for thread in threads:
-            all_threads.append((sock, thread))
-            if display_cell(thread["name"]) == target:
-                socket_matches.append((sock, thread))
-    chosen = _unique_socket_match(socket_matches)
-    if chosen is not None:
-        for sock, message in errors:
-            print(f"ding: could not probe App Server socket {sock}: {message}", file=sys.stderr)
-        return chosen[1]["id"]
-    if len(socket_matches) > 1:
-        listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in socket_matches)
-        hint = ("pass --socket or specify a session UUID"
-                if len({sock for sock, _ in socket_matches}) > 1 else "specify a session UUID")
-        raise ValueError(
-            f"Found {len(socket_matches)} matches for session {target!r} across live App Server sockets; "
-            f"{hint}:\n{listing}"
-        )
-    probed = _format_probed_sockets(sockets, errors)
-    shown = all_threads[:20]
-    candidates_listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in shown) or "  none"
-    if len(all_threads) > 20:
-        candidates_listing += (f"\n  ... and {len(all_threads) - 20} more "
-                               "(run 'ding board --all' to list all sessions)")
-    raise ValueError(
-        f"Found 0 sessions named {target!r} across {len(sockets)} live App Server sockets.\n"
-        f"Probed sockets:\n{probed}\nCandidates:\n{candidates_listing}"
-    )
+    if len(sockets) > 1:
+        return _resolve_target_across_sockets(target, sockets)
+    with app_server(sockets[0]) as call:
+        threads = list_threads(call)
+    matches = [thread for thread in threads if display_cell(thread["name"]) == target]
+    if len(matches) == 1:
+        return matches[0]["id"]
+    candidates = matches or threads
+    shown = candidates[:MAX_TARGET_CANDIDATES]
+    listing = "\n".join(f"  {display_cell(thread['name'])} ({thread['id']}) {display_cell(thread['cwd'])}"
+                        for thread in shown) or "  none"
+    if len(candidates) > MAX_TARGET_CANDIDATES:
+        listing += (f"\n  ... and {len(candidates) - MAX_TARGET_CANDIDATES} more "
+                    "(run 'ding board --all' to list all sessions)")
+    raise ValueError(f"Found {len(matches)} sessions named {target!r}. Candidates:\n{listing}")
 
 
 def reply_head(text: str) -> str:
@@ -1514,18 +1483,67 @@ def _format_probed_sockets(sockets: list[str], errors: list[tuple[str, str]]) ->
 def _unique_socket_match(matches: list[tuple[str, dict]]) -> tuple[str, dict] | None:
     """Return the unique (socket, thread) match, or None when zero or ambiguous.
 
-    When multiple live daemons share a Codex state DB, the same thread UUID may appear as
-    loaded (idle/active) on one daemon and notLoaded on peers; route only if exactly one
-    daemon has that single UUID loaded. Distinct UUIDs or multiple loaded/unloaded matches
-    are always refused as ambiguous.
+    When multiple live daemons share a Codex session store, the same thread UUID appears as
+    loaded (idle/active) on its owning daemon and notLoaded on peers; route only if exactly
+    one daemon has that single UUID loaded and every other matching daemon reports notLoaded.
+    Distinct UUIDs, unexpected statuses, or multiple loaded/unloaded matches are refused.
     """
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1 and len({thread["id"] for _, thread in matches}) == 1:
         loaded = [(sock, thread) for sock, thread in matches if thread["status"]["type"] in {"idle", "active"}]
-        if len(loaded) == 1:
+        unloaded = [(sock, thread) for sock, thread in matches if thread["status"]["type"] == "notLoaded"]
+        if len(loaded) == 1 and len(loaded) + len(unloaded) == len(matches):
             return loaded[0]
     return None
+
+
+def _resolve_target_across_sockets(target: str | None, sockets: list[str]) -> str:
+    socket_matches: list[tuple[str, dict]] = []
+    all_threads: list[tuple[str, dict]] = []
+    errors: list[tuple[str, str]] = []
+    for sock in sockets:
+        try:
+            with app_server(sock) as call:
+                threads = list_threads(call)
+        except (OSError, ValueError) as exc:
+            errors.append((sock, str(exc) or type(exc).__name__))
+            continue
+        for thread in threads:
+            all_threads.append((sock, thread))
+            if display_cell(thread["name"]) == target:
+                socket_matches.append((sock, thread))
+    if errors:
+        probed = _format_probed_sockets(sockets, errors)
+        detail = ("\nMatches found on reachable sockets:\n"
+                  + "\n".join(_format_socket_thread(sock, thread) for sock, thread in socket_matches)
+                  if socket_matches else "")
+        raise ValueError(
+            f"Could not probe all {len(sockets)} live App Server sockets for session {target!r}; "
+            f"refusing to route on partial results (pass --socket to pick one).\n"
+            f"Probed sockets:\n{probed}{detail}"
+        )
+    chosen = _unique_socket_match(socket_matches)
+    if chosen is not None:
+        return chosen[1]["id"]
+    if len(socket_matches) > 1:
+        listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in socket_matches)
+        hint = ("pass --socket or specify a session UUID"
+                if len({sock for sock, _ in socket_matches}) > 1 else "specify a session UUID")
+        raise ValueError(
+            f"Found {len(socket_matches)} matches for session {target!r} across live App Server sockets; "
+            f"{hint}:\n{listing}"
+        )
+    probed = _format_probed_sockets(sockets, errors)
+    shown = all_threads[:MAX_TARGET_CANDIDATES]
+    candidates_listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in shown) or "  none"
+    if len(all_threads) > MAX_TARGET_CANDIDATES:
+        candidates_listing += (f"\n  ... and {len(all_threads) - MAX_TARGET_CANDIDATES} more "
+                               "(run 'ding board --all' to list all sessions)")
+    raise ValueError(
+        f"Found 0 sessions named {target!r} across {len(sockets)} live App Server sockets.\n"
+        f"Probed sockets:\n{probed}\nCandidates:\n{candidates_listing}"
+    )
 
 
 def socket_for_thread(thread_id: str, explicit: str | None) -> str:
@@ -1537,18 +1555,27 @@ def socket_for_thread(thread_id: str, explicit: str | None) -> str:
     for sock in sockets:
         try:
             with app_server(sock) as call:
-                result = call("thread/read", {"threadId": thread_id, "includeTurns": False})
+                try:
+                    result = call("thread/read", {"threadId": thread_id, "includeTurns": False})
+                except AppServerError:
+                    continue
                 thread = thread_metadata(result.get("thread"))
                 if thread["id"] == thread_id:
                     matches.append((sock, thread))
-        except AppServerError:
-            continue
         except (OSError, ValueError) as exc:
             errors.append((sock, str(exc) or type(exc).__name__))
+    if errors:
+        probed = _format_probed_sockets(sockets, errors)
+        detail = ("\nMatches found on reachable sockets:\n"
+                  + "\n".join(_format_socket_thread(sock, thread) for sock, thread in matches)
+                  if matches else "")
+        raise ValueError(
+            f"Could not probe all {len(sockets)} live App Server sockets for session {thread_id}; "
+            f"refusing to route on partial results (pass --socket to pick one).\n"
+            f"Probed sockets:\n{probed}{detail}"
+        )
     chosen = _unique_socket_match(matches)
     if chosen is not None:
-        for sock, message in errors:
-            print(f"ding: could not probe App Server socket {sock}: {message}", file=sys.stderr)
         return chosen[0]
     if len(matches) > 1:
         listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in matches)
@@ -2003,10 +2030,8 @@ def send_task(args) -> int:
     warning = "; do not blindly resend" if event["outcome"] in {"queued", "unknown"} else ""
     detail = f"; {event['error']}" if event["error"] else ""
     print(f"ding: {event['outcome']}{warning}{detail}; record: {record}", file=sys.stderr)
-    if (event["outcome"] == "queued_behind_active" and not modes.get("steer")
-            and not modes.get("interrupt") and not getattr(args, "queue", False)):
-        print("ding: hint: session is active; pass --steer to insert into the current turn "
-              "(or --queue to suppress this hint)", file=sys.stderr)
+    if event["outcome"] == "queued_behind_active" and not modes.get("steer") and not modes.get("interrupt"):
+        print("ding: hint: session is active; pass --steer to insert into the current turn", file=sys.stderr)
     return 0 if event["outcome"] in {"started", "steered", "queued_behind_active"} else (
         130 if event["error"] == "KeyboardInterrupt" else 1)
 
@@ -2351,27 +2376,48 @@ def show_claude(args) -> int:
     return 0
 
 
-def recent_open_issues(repo: str, *, hours: float = 24) -> list[dict]:
-    """Open issues (excluding PRs) created or updated within the last `hours`; best-effort."""
-    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    result = subprocess.run(
-        ["gh", "api", f"repos/{repo}/issues?state=open&since={since}&per_page=50&sort=updated&direction=desc"],
-        capture_output=True, text=True, timeout=15, check=False,
+def _parse_iso_timestamp(value: object) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def recent_open_issues(repo: str, *, hours: float = 24, now: float | None = None) -> list[dict]:
+    """Open issues (excluding PRs) created or updated within the last `hours` via `github.rest_get`."""
+    from dkitchen import github
+
+    moment = time.time() if now is None else float(now)
+    cutoff = moment - hours * 3600.0
+    items = github.rest_get(
+        f"repos/{repo}/issues?state=open&per_page=50&sort=updated&direction=desc",
+        ttl=0.0,
+        timeout=15.0,
+        now=moment,
     )
-    if result.returncode:
-        return []
-    items = json.loads(result.stdout)
     if not isinstance(items, list):
         return []
-    return [issue for issue in items
-            if isinstance(issue, dict) and "pull_request" not in issue and isinstance(issue.get("number"), int)]
+    recent: list[dict] = []
+    for issue in items:
+        if not isinstance(issue, dict) or "pull_request" in issue or not isinstance(issue.get("number"), int):
+            continue
+        stamp = _parse_iso_timestamp(issue.get("updated_at") or issue.get("created_at"))
+        if stamp is not None and stamp >= cutoff:
+            recent.append(issue)
+    return recent
 
 
 def print_recent_open_issues(repo: str, *, hours: float = 24, exclude: int | None = None) -> None:
     """Print a compact 1-line-per-issue stderr list of recent open issues to prevent duplicate tickets."""
     try:
         issues = [issue for issue in recent_open_issues(repo, hours=hours) if issue["number"] != exclude]
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"ding: could not list recent open issues in {repo}: {exc}", file=sys.stderr)
         return
     if not issues:
         return
@@ -2517,11 +2563,8 @@ def main(argv=None) -> int:
             message.add_argument("--message-file", help="UTF-8 message file")
             sub.add_argument("--from", dest="sender", help="Prefix the message with '[from NAME]' on its own line")
         if action == "send":
-            delivery_mode = sub.add_mutually_exclusive_group()
-            delivery_mode.add_argument("--steer", action="store_true",
-                                       help="If the session is busy, insert the message into its current turn instead of queueing it")
-            delivery_mode.add_argument("--queue", action="store_true",
-                                       help="Queue behind an active turn without printing the --steer hint")
+            sub.add_argument("--steer", action="store_true",
+                             help="If the session is busy, insert the message into its current turn instead of queueing it")
             sub.add_argument("--supersede", action="store_true",
                              help="First delete this --from sender's earlier messages still queued for the session")
             sub.add_argument("--interrupt", action="store_true",

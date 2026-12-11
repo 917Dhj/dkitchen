@@ -43,7 +43,7 @@ python3 -m venv ~/.venvs/dkitchen
 export PATH="$HOME/.venvs/dkitchen/bin:$PATH"
 ```
 
-`ding` finds the App Server under `/tmp/codex-daemon-<your uid>`, ignoring stale sockets. When multiple live daemons exist, commands targeting an existing session (`send`, `run`, `read`, `status`, `info`, `rename`) probe every live socket and route only on a unique match, refusing and listing sockets when zero or multiple daemons match; pass `--socket PATH` to pick one explicitly (and for `new` or `board`; for `run` and `launch`, put it before the `--`). For sessions on another machine, SSH there and run `ding` on that machine.
+`ding` finds the App Server under `/tmp/codex-daemon-<your uid>`, ignoring dead/stale sockets that refuse connections. When multiple live daemons exist, commands targeting an existing session (`send`, `run`, `read`, `status`, `info`, `rename`) probe every live socket and route only when all live sockets probe cleanly and yield a unique target: either a single matching daemon, or the same session UUID loaded (`idle`/`active`) on exactly one daemon and `notLoaded` on peers sharing the Codex session store. If any live socket fails to probe, or if zero daemons, distinct UUIDs, or multiple loaded/unloaded daemons match, `ding` refuses and lists the probed sockets and matches; pass `--socket PATH` to pick one explicitly (and for `new` or `board`; for `run` and `launch`, put it before the `--`). For sessions on another machine, SSH there and run `ding` on that machine.
 
 ## A quick tour
 
@@ -319,7 +319,7 @@ Neither `started` nor `queued_behind_active` means the work is done. Look for th
 
 When a new decision replaces what the receiver is busy with, three options change how a busy receiver gets it:
 
-- `--steer` inserts the message into the receiver's current turn (App Server `turn/steer`), so it is read at the model's next step instead of after the turn ends. The result is `steered` (exit 0). Long shell commands are polled every few seconds, so the message usually lands within seconds even mid-command; the receiver may then abandon that command. If the turn ends just before the insertion, the message is queued as usual. Without `--steer`, `--interrupt`, or `--queue`, a `queued_behind_active` send prints a neutral `--steer` hint on stderr (`--queue` suppresses the hint).
+- `--steer` inserts the message into the receiver's current turn (App Server `turn/steer`), so it is read at the model's next step instead of after the turn ends. The result is `steered` (exit 0). Long shell commands are polled every few seconds, so the message usually lands within seconds even mid-command; the receiver may then abandon that command. If the turn ends just before the insertion, the message is queued as usual. Without `--steer` or `--interrupt`, a `queued_behind_active` send prints a neutral `--steer` hint on stderr.
 - `--supersede` (needs `--from`) first deletes this sender's earlier messages to the same session that are still waiting in its queue, found through the `queued_submission_id`s in the send log. Each deletion is logged as a `superseded` event. Messages from other senders and the user's own queue are left alone.
 - `--interrupt` first stops the current turn, waits for the session to become idle, then starts the message as a new turn. Use it only when the current work is known to be obsolete.
 

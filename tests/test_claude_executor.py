@@ -131,6 +131,21 @@ def test_send_allow_no_listener_still_fails_on_write_error(monkeypatch, capsys):
     assert "failed" in err and "disk full" in err
 
 
+def test_send_allow_no_listener_with_role(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    monkeypatch.setattr(config, "load", lambda *args: config.Config(root=tmp_path, repo="example/project"))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    capsys.readouterr()
+
+    assert ding.main(["send", "--role", "Designer", "--message", "default"]) == ding.NO_LISTENER_EXIT
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["default"]
+    assert ding.main(["send", "--role", "Designer", "--allow-no-listener", "--message", "allowed"]) == 0
+    assert "inbox_queued" in capsys.readouterr().err
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["allowed"]
+
+
 def test_bare_uuid_is_claude_only_after_a_waiter_ran(waiter):
     assert ding.resolve_target(TRANSCRIPT_ID, None, None) == TRANSCRIPT_ID
     waiter(TRANSCRIPT_ID)
@@ -699,9 +714,6 @@ def test_send_does_not_guess_from_when_one_session_holds_two_roles(tmp_path, mon
 
     assert ding.main(["send", "--role", "Designer", "--message", "hello"]) == ding.NO_LISTENER_EXIT
     assert [event["text"] for event in inbox.take(AGY_ID)] == ["hello"]
-    assert ding.main(["send", "--role", "Designer", "--allow-no-listener", "--message", "allowed"]) == 0
-    assert "inbox_queued" in capsys.readouterr().err
-    assert [event["text"] for event in inbox.take(AGY_ID)] == ["allowed"]
 
 
 def designer_watch(tmp_path, monkeypatch, collect=lambda *args, **kwargs: []):

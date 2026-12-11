@@ -227,6 +227,16 @@ def test_multi_socket_probes_all_daemons_for_name_uuid_role_and_run(tmp_path, mo
     assert ding.main(["send", "Beta", "--message", "hi loaded name"]) == 0
     assert delivered[-1] == (OTHER_ID, "hi loaded name", s2)
 
+    # Ambiguous UUID: loaded on one daemon, unexpected status (not notLoaded) on peer -> refuse.
+    daemons[s1][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "systemError")
+    daemons[s2][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "active")
+    delivered.clear()
+    capsys.readouterr()
+    assert ding.main(["send", OTHER_ID, "--message", "unexpected peer status"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert s1 in err and s2 in err
+
     # Ambiguous UUID: both daemons have OTHER_ID loaded -> refuse and list both sockets.
     daemons[s1][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "idle")
     delivered.clear()
@@ -282,6 +292,30 @@ def test_multi_socket_probes_all_daemons_for_name_uuid_role_and_run(tmp_path, mo
     monkeypatch.setattr(ding, "task_exit_code", lambda cmd, env=None: (0, None))
     assert ding.main(["run", third_id, "--message", "done", "--record", str(record), "--", "true"]) == 0
     assert delivered[-1] == (third_id, "done", s2)
+
+    # Probe failure on one live socket must fail closed (refuse to route) for both name and UUID lookups.
+    daemons[s1] = {THREAD_ID: thread(THREAD_ID, "Alpha", "/repo-a", "idle")}
+    daemons[s2] = {third_id: thread(third_id, "Beta", "/repo-b", "idle")}
+
+    def flaky_server(path, *, deadline=None):
+        if path == s1:
+            raise TimeoutError("daemon timed out")
+        return fake_server(path, deadline=deadline)
+
+    monkeypatch.setattr(ding, "app_server", flaky_server)
+    delivered.clear()
+    capsys.readouterr()
+    assert ding.main(["send", "Beta", "--message", "partial name"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert "refusing to route on partial results" in err
+    assert f"{s1} (probe failed: daemon timed out)" in err and s2 in err
+
+    assert ding.main(["send", third_id, "--message", "partial uuid"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert "refusing to route on partial results" in err
+    assert f"{s1} (probe failed: daemon timed out)" in err and s2 in err
 
 
 def test_invalid_issue_before_connect(capsys, monkeypatch):
@@ -1863,61 +1897,6 @@ def test_name_search_fallback_keeps_global_candidates(monkeypatch, target):
     assert THREAD_ID in str(exc.value)
     assert "searchTerm" not in calls[-1]
     assert len(calls) == 1
-
-
-def test_send_queued_behind_active_neutral_steer_hint(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
-    monkeypatch.setattr(ding, "resolve_target", lambda *a, **k: THREAD_ID)
-    monkeypatch.setattr(ding, "socket_path", lambda explicit: "/s")
-    monkeypatch.setattr(ding, "deliver_message", lambda tid, msg, path, cid, **modes: (
-        {"outcome": "queued_behind_active", "error": None}))
-
-    assert ding.main(["send", "#42", "--message", "hello"]) == 0
-    err = capsys.readouterr().err
-    assert "--steer" in err
-    assert "--supersede" not in err
-
-    assert ding.main(["send", "#42", "--queue", "--message", "quiet hello"]) == 0
-    err = capsys.readouterr().err
-    assert "--steer" not in err and "--supersede" not in err
-
-    assert ding.main(["send", "#42", "--steer", "--message", "steer hello"]) == 0
-    err = capsys.readouterr().err
-    assert "hint:" not in err and "--supersede" not in err
-
-
-def test_new_show_recent_is_opt_in(tmp_path, monkeypatch, capsys):
-    from dkitchen import config
-    monkeypatch.setattr(config, "load", lambda *a: config.Config(root=tmp_path, repo="example/project"))
-    monkeypatch.setattr(ding, "live_ticket_owners", lambda *a: [])
-    monkeypatch.setattr(ding, "dependency_note", lambda *a: None)
-    monkeypatch.setattr(ding, "create_sub_issue", lambda *a: 77)
-    recent_calls = []
-    recent = [
-        {"number": 2527, "title": "Sibling task", "updated_at": "2026-12-10T10:00:00Z"},
-        {"number": 5, "title": "Parent ticket", "updated_at": "2026-12-10T09:00:00Z"},
-    ]
-    monkeypatch.setattr(ding, "recent_open_issues", lambda repo, *, hours=24: (
-        recent_calls.append((repo, hours)) or recent))
-
-    # Default `ding new` must NOT call recent_open_issues (0s latency).
-    assert ding.main(["new", "--print", "--issue", "5", "--message", "start"]) == 0
-    assert recent_calls == []
-    assert "recent open issues" not in capsys.readouterr().err
-
-    assert ding.main(["new", "--print", "--parent", "5", "--title", "Child", "--message", "start"]) == 0
-    assert recent_calls == []
-    assert "recent open issues" not in capsys.readouterr().err
-
-    # Opt-in `--show-recent` prints 24h open issues on stderr, excluding the parent/issue itself.
-    assert ding.main(["new", "--print", "--parent", "5", "--title", "Child", "--show-recent",
-                      "--message", "start"]) == 0
-    assert recent_calls == [("example/project", 24)]
-    err = capsys.readouterr().err
-    assert "recent open issues in example/project (last 24h):" in err
-    assert "#2527 Sibling task" in err
-    assert "#5 Parent ticket" not in err
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError("gh"), ValueError("bad JSON\nmore detail"),
@@ -4027,3 +4006,110 @@ def test_board_all_does_not_use_another_repositories_template_name(tmp_path, mon
         if method == "thread/list" else {"data": []}))
     assert ding.main(["board", "--all", "--socket", "/test.sock"]) == 0
     assert capsys.readouterr().out.splitlines()[1].split("\t")[3] == ""
+
+
+def test_resolve_target_single_and_multi_socket_cap_candidates(tmp_path, monkeypatch):
+    many = [thread(f"019d79cf-2377-74a1-8c84-00000000{i:04x}", f"Session-{i}") for i in range(35)]
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(lambda method, params: {"data": many}))
+    with pytest.raises(ValueError, match="Found 0") as exc:
+        ding.resolve_target("Nonexistent", None, "/test.sock")
+    msg = str(exc.value)
+    assert "Session-0" in msg and "Session-19" in msg and "Session-20" not in msg
+    assert "... and 15 more" in msg
+
+    s1, s2 = str(tmp_path / "a.sock"), str(tmp_path / "b.sock")
+    monkeypatch.setattr(ding, "discover_socket", lambda directory: (_ for _ in ()).throw(
+        ding.MultipleSocketsError(f"Found 2 live App Server sockets: {s1}, {s2}", [s1, s2])))
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(
+        lambda method, params: {"data": many[:15] if path == s1 else many[15:]}))
+    with pytest.raises(ValueError, match="Found 0") as multi_exc:
+        ding.resolve_target("Nonexistent", None, None)
+    multi_msg = str(multi_exc.value)
+    assert "Session-0" in multi_msg and "Session-19" in multi_msg and "Session-20" not in multi_msg
+    assert "... and 15 more" in multi_msg
+
+
+def test_send_queued_behind_active_neutral_steer_hint(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    monkeypatch.setattr(ding, "resolve_target", lambda *a, **k: THREAD_ID)
+    monkeypatch.setattr(ding, "socket_path", lambda explicit: "/s")
+    monkeypatch.setattr(ding, "deliver_message", lambda tid, msg, path, cid, **modes: (
+        {"outcome": "queued_behind_active", "error": None}))
+
+    assert ding.main(["send", "#42", "--message", "hello"]) == 0
+    err = capsys.readouterr().err
+    assert "--steer" in err
+    assert "--supersede" not in err and "--queue" not in err
+
+    assert ding.main(["send", "#42", "--steer", "--message", "steer hello"]) == 0
+    err = capsys.readouterr().err
+    assert "hint:" not in err and "--supersede" not in err
+
+    assert ding.main(["send", "#42", "--interrupt", "--message", "interrupt hello"]) == 0
+    err = capsys.readouterr().err
+    assert "hint:" not in err and "--supersede" not in err
+
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["send", "#42", "--queue", "--message", "removed flag"])
+    assert exc.value.code == 2
+
+
+def test_new_show_recent_is_opt_in(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    monkeypatch.setattr(config, "load", lambda *a: config.Config(root=tmp_path, repo="example/project"))
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *a: [])
+    monkeypatch.setattr(ding, "dependency_note", lambda *a: None)
+    monkeypatch.setattr(ding, "create_sub_issue", lambda *a: 77)
+    recent_calls = []
+    recent = [
+        {"number": 2527, "title": "Sibling task", "updated_at": "2026-12-10T10:00:00Z"},
+        {"number": 5, "title": "Parent ticket", "updated_at": "2026-12-10T09:00:00Z"},
+    ]
+    monkeypatch.setattr(ding, "recent_open_issues", lambda repo, *, hours=24: (
+        recent_calls.append((repo, hours)) or recent))
+
+    # Default `ding new` must NOT call recent_open_issues (0s latency).
+    assert ding.main(["new", "--print", "--issue", "5", "--message", "start"]) == 0
+    assert recent_calls == []
+    assert "recent open issues" not in capsys.readouterr().err
+
+    assert ding.main(["new", "--print", "--parent", "5", "--title", "Child", "--message", "start"]) == 0
+    assert recent_calls == []
+    assert "recent open issues" not in capsys.readouterr().err
+
+    # Opt-in `--show-recent` prints 24h open issues on stderr, excluding the parent/issue itself.
+    assert ding.main(["new", "--print", "--parent", "5", "--title", "Child", "--show-recent",
+                      "--message", "start"]) == 0
+    assert recent_calls == [("example/project", 24)]
+    err = capsys.readouterr().err
+    assert "recent open issues in example/project (last 24h):" in err
+    assert "#2527 Sibling task" in err
+    assert "#5 Parent ticket" not in err
+
+
+def test_recent_open_issues_uses_github_rest_get(monkeypatch, capsys):
+    from dkitchen import github
+    now = ding.datetime.fromisoformat("2026-12-11T12:00:00+00:00").timestamp()
+    monkeypatch.setattr(ding.subprocess, "run", lambda *a, **k: pytest.fail("must go through github.rest_get"))
+    rest_calls = []
+    payload = [
+        {"number": 101, "title": "Fresh issue", "updated_at": "2026-12-11T10:00:00Z"},
+        {"number": 102, "title": "Fresh PR", "updated_at": "2026-12-11T11:00:00Z", "pull_request": {}},
+        {"number": 103, "title": "Stale issue", "updated_at": "2026-12-09T11:59:59Z"},
+    ]
+
+    def fake_rest_get(path, *, ttl=0.0, timeout=60.0, now=None):
+        rest_calls.append((path, ttl, timeout))
+        return payload
+
+    monkeypatch.setattr(github, "rest_get", fake_rest_get)
+    items = ding.recent_open_issues("example/project", hours=24, now=now)
+    assert [item["number"] for item in items] == [101]
+    assert rest_calls == [("repos/example/project/issues?state=open&per_page=50&sort=updated&direction=desc", 0.0, 15.0)]
+
+    # RateLimitError from github.rest_get warns on stderr and does not abort callers.
+    monkeypatch.setattr(github, "rest_get", lambda *a, **k: (_ for _ in ()).throw(
+        github.RateLimitError("core", now + 600)))
+    ding.print_recent_open_issues("example/project")
+    assert "could not list recent open issues in example/project" in capsys.readouterr().err
