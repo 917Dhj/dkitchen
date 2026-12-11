@@ -563,7 +563,11 @@ def close(args, settings: Config) -> int:
     try:
         owner_status = ding.inspect_ticket_owners(repo, args.ticket, args.socket)
         if owner_status.codex_unreachable:
-            unverified_reason = "could not check Codex owners (App Server unreachable)"
+            if owner_status.probe_errors:
+                failed = "; ".join(owner_status.probe_errors)
+                unverified_reason = f"could not verify Codex owners (failed sockets: {failed})"
+            else:
+                unverified_reason = "could not check Codex owners (App Server unreachable)"
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"ding: could not look up owners for {ticket}: {exc}", file=sys.stderr)
         owner_status = ding.TicketOwnerStatus(owners=[], working=[], idle_codex=[], codex_unreachable=True)

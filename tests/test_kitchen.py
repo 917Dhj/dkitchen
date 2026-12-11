@@ -6217,6 +6217,78 @@ def test_close_reports_codex_archive_failure_and_ignores_unreachable_peer_socket
     assert not scratch.exists() and registered() == []
 
 
+def test_close_partial_probe_with_unfound_codex_owner_keeps_copies_and_archives_found_idle(
+    copies_kitchen, monkeypatch, capsys
+):
+    idle_id = "00000000-0000-4000-8000-000000000051"
+    missing_id = "00000000-0000-4000-8000-000000000052"
+    tree = copies_kitchen.worktree("wt-42")
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    capsys.readouterr()
+    archived = _codex_close_env(
+        monkeypatch,
+        [idle_id, missing_id],
+        {
+            "/sock/ok": [
+                {"id": idle_id, "name": "【#42】Idle run", "cwd": str(tree), "status": {"type": "idle"}},
+            ],
+            "/sock/desktop-401": ding.AppServerUnavailable("Handshake status 401 Unauthorized\nwith details"),
+        },
+    )
+    expected_keep = (
+        f"kept worktree {tree}: could not verify Codex owners "
+        "(failed sockets: /sock/desktop-401: Handshake status 401 Unauthorized with details)"
+    )
+
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    dry = capsys.readouterr()
+    assert "would close example/project#42" in dry.out
+    assert f"would archive {idle_id} (【#42】Idle run)" in dry.out
+    assert expected_keep in dry.out
+    dry_err = [line for line in dry.err.splitlines() if line]
+    assert len(dry_err) == 1 and missing_id in dry_err[0] and "/sock/desktop-401" in dry_err[0]
+    assert copies_kitchen.closed == [] and archived == [] and tree.exists()
+
+    assert ding.main(["close", "42"]) == 0
+    live = capsys.readouterr()
+    assert "closed example/project#42" in live.out
+    assert f"archived {idle_id} (【#42】Idle run)" in live.out
+    assert expected_keep in live.out
+    live_err = [line for line in live.err.splitlines() if line]
+    assert len(live_err) == 1 and missing_id in live_err[0] and "/sock/desktop-401" in live_err[0]
+    assert copies_kitchen.closed == [["42", "--repo", "example/project"]]
+    assert archived == [("/sock/ok", idle_id)]
+    assert tree.exists() and len(registered()) == 1
+
+
+def test_close_partial_probe_with_no_codex_owners_found_keeps_copies(copies_kitchen, monkeypatch, capsys):
+    missing_id = "00000000-0000-4000-8000-000000000053"
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    capsys.readouterr()
+    archived = _codex_close_env(
+        monkeypatch,
+        [missing_id],
+        {
+            "/sock/ok": [],
+            "/sock/desktop-401": ding.AppServerUnavailable("Handshake status 401 Unauthorized"),
+        },
+    )
+
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "closed example/project#42" in captured.out
+    assert (
+        f"kept dir {scratch.resolve()}: could not verify Codex owners "
+        "(failed sockets: /sock/desktop-401: Handshake status 401 Unauthorized)"
+    ) in captured.out
+    err_lines = [line for line in captured.err.splitlines() if line]
+    assert len(err_lines) == 1 and missing_id in err_lines[0] and "/sock/desktop-401" in err_lines[0]
+    assert copies_kitchen.closed == [["42", "--repo", "example/project"]]
+    assert archived == [] and scratch.exists() and len(registered()) == 1
+
+
 def test_close_never_touches_a_path_that_is_not_registered_to_the_ticket(copies_kitchen, monkeypatch):
     other, bystander = copies_kitchen.tmp / "other", copies_kitchen.tmp / "bystander"
     other.mkdir()

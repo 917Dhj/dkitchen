@@ -3808,10 +3808,11 @@ def owned_ticket_server(monkeypatch, owners, live, *, status="active"):
 
 @pytest.mark.parametrize("live, status, replace, code", [
     ([OTHER_ID], "active", False, 1),
-    ([OTHER_ID], "idle", False, 0),
-    ([OTHER_ID], "notLoaded", False, 0),
+    ([OTHER_ID], "idle", False, 1),
+    ([OTHER_ID], "notLoaded", False, 1),
     ([], "active", False, 0),
     ([OTHER_ID], "active", True, 0),
+    ([OTHER_ID], "idle", True, 0),
 ])
 def test_new_issue_refuses_a_second_live_executor_unless_replacing(tmp_path, monkeypatch, capsys,
                                                                   live, status, replace, code):
@@ -3827,11 +3828,11 @@ def test_new_issue_refuses_a_second_live_executor_unless_replacing(tmp_path, mon
 
 @pytest.mark.parametrize("status, replace, code", [
     ("active", False, 1),
-    ("idle", False, 0),
-    ("notLoaded", False, 0),
-    ("active", True, 0),
+    ("idle", False, 1),
+    ("notLoaded", False, 1),
+    ("idle", True, 0),
 ])
-def test_claim_checks_codex_owner_active_status(tmp_path, monkeypatch, capsys, status, replace, code):
+def test_claim_blocks_on_unarchived_codex_owner_unless_replacing(tmp_path, monkeypatch, capsys, status, replace, code):
     cwd = ticket_repo(tmp_path, None)
     monkeypatch.chdir(cwd)
     monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
@@ -3853,7 +3854,7 @@ def test_claim_checks_codex_owner_active_status(tmp_path, monkeypatch, capsys, s
         assert "still working" in capsys.readouterr().err
 
 
-def test_live_owners_filters_to_active_codex_threads():
+def test_live_owners_counts_all_unarchived_codex_threads():
     third_id = "00000000-0000-4000-8000-000000000003"
 
     def call(method, params):
@@ -3865,7 +3866,7 @@ def test_live_owners_filters_to_active_codex_threads():
         ], "nextCursor": None}
 
     found = ding.live_owners(call, [THREAD_ID, OTHER_ID, third_id])
-    assert [t["id"] for t in found] == [THREAD_ID]
+    assert [t["id"] for t in found] == [THREAD_ID, OTHER_ID, third_id]
 
 
 def test_new_parent_opens_a_sub_ticket_and_owns_it(tmp_path, monkeypatch, capsys):
