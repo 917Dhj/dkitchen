@@ -36,8 +36,6 @@ STATUS_FIELDS = "Status,Waiting on,Key numbers,Next"
 SHELL_PROGRAMS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
 NO_LISTENER_EXIT = 3  # `ding send`: queued in a Claude Code inbox that no `ding inbox --wait` reads yet
 ISSUE_MAP_WORKERS = 4  # bounded concurrent page fetches for open-issue comment scans
-ISSUE_MAP_CACHE_TTL = 7 * 86400.0  # per-issue owner/session summary cache, validated by updated_at + comments
-ISSUE_MAP_UNCHANGED_MARGIN = 60.0  # clock/1s-granularity buffer before trusting unchanged updated_at
 
 
 class AppServerError(ValueError):
@@ -361,24 +359,16 @@ def gh_json(arguments: list[str]):
 def gh_records(resource: str) -> list[dict]:
     from dkitchen import github
 
-    for attempt in range(2):
-        try:
-            pages = gh_json(["api", "--paginate", "--slurp", resource])
-            break
-        except (ValueError, subprocess.TimeoutExpired) as exc:
-            if attempt == 0 and (isinstance(exc, subprocess.TimeoutExpired)
-                                 or github.is_transient_transport_error(str(exc))):
-                continue
-            raise
+    pages = github.retry_transient(
+        lambda _timeout: gh_json(["api", "--paginate", "--slurp", resource]),
+        max_attempts=2,
+    )
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
         raise ValueError("Malformed gh pagination result.")
     records = [record for page in pages for record in page]
     if any(not isinstance(record, dict) for record in records):
         raise ValueError("Malformed gh record.")
     return records
-
-
-_DEFAULT_GH_RECORDS = gh_records
 
 
 def github_repository() -> str:
@@ -610,88 +600,6 @@ def issue_session(number: int, path: str | None = None, repo: str | None = None)
         "Candidates:\n" + "\n".join(rows) + "\nSpecify a session UUID or exact session name instead.")
 
 
-def _issue_updated_timestamp(issue: dict) -> float | None:
-    updated = issue.get("updated_at")
-    if not isinstance(updated, str) or not updated.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(updated.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return None
-    ts = parsed.timestamp()
-    return ts if math.isfinite(ts) else None
-
-
-def _issue_body_sha(issue: dict) -> str | None:
-    body = issue.get("body")
-    if body is None:
-        body = ""
-    if not isinstance(body, str):
-        return None
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
-
-
-def _read_issue_map_cache(repo: str, issue: dict) -> tuple[str | None, list[str]] | None:
-    from dkitchen import github
-
-    number = issue.get("number")
-    total = issue.get("comments")
-    updated = _issue_updated_timestamp(issue)
-    body_sha = _issue_body_sha(issue)
-    if (isinstance(number, bool) or not isinstance(number, int)
-            or isinstance(total, bool) or not isinstance(total, int)
-            or updated is None or body_sha is None):
-        return None
-    now = time.time()
-    found = github.read_cache_with_timestamp(f"issue-map:{repo}#{number}", ttl=ISSUE_MAP_CACHE_TTL, now=now)
-    if found is None:
-        return None
-    entry, validated_at = found
-    if not entry.fresh:
-        return None
-    if not (updated + ISSUE_MAP_UNCHANGED_MARGIN <= validated_at <= now + 5.0):
-        return None
-    data = entry.body
-    if not isinstance(data, dict):
-        return None
-    if (data.get("updated_at") != issue.get("updated_at")
-            or data.get("comments") != total
-            or data.get("body_sha") != body_sha):
-        return None
-    owner = data.get("owner")
-    candidates = data.get("candidates")
-    if (owner is not None and not isinstance(owner, str)) or not isinstance(candidates, list):
-        return None
-    if any(not isinstance(item, str) for item in candidates):
-        return None
-    return owner, list(candidates)
-
-
-def _write_issue_map_cache(repo: str, issue: dict, owner: str | None, candidates: list[str]) -> None:
-    from dkitchen import github
-
-    number = issue.get("number")
-    total = issue.get("comments")
-    updated = _issue_updated_timestamp(issue)
-    body_sha = _issue_body_sha(issue)
-    if (isinstance(number, bool) or not isinstance(number, int)
-            or isinstance(total, bool) or not isinstance(total, int)
-            or updated is None or body_sha is None):
-        return
-    github.write_cache(
-        f"issue-map:{repo}#{number}",
-        {
-            "updated_at": issue.get("updated_at"),
-            "comments": total,
-            "body_sha": body_sha,
-            "owner": owner,
-            "candidates": list(candidates),
-        },
-    )
-
-
 def _configured_log_issue(repo: str) -> int | None:
     try:
         from dkitchen import config
@@ -715,13 +623,6 @@ def _has_owner_line(comments: list[dict], number: int) -> bool:
 
 def _fetch_issue_comments_parallel(repo: str, records: list[dict]) -> dict[int, list[dict]]:
     from dkitchen import github
-
-    if gh_records is not _DEFAULT_GH_RECORDS:
-        return {
-            issue["number"]: (gh_records(f"repos/{repo}/issues/{issue['number']}/comments?per_page=100")
-                              if issue.get("comments", 1) else [])
-            for issue in records
-        }
 
     def fetch_page(task: tuple[int, int | None]) -> tuple[int, int | None, list[dict]]:
         number, page = task
@@ -808,33 +709,19 @@ def issue_map(repo: str | None = None, *, raise_errors: bool = False) -> dict[st
     try:
         repo = repo or github_repository()
         issues = gh_records(f"repos/{repo}/issues?state=open&per_page=100")
-        use_cache = gh_records is _DEFAULT_GH_RECORDS
-        log_issue = _configured_log_issue(repo) if use_cache else None
+        log_issue = _configured_log_issue(repo)
         records = [issue for issue in issues
                    if "pull_request" not in issue and issue.get("number") != log_issue]
-        cached_entries: dict[int, tuple[str | None, list[str]]] = {}
-        misses: list[dict] = []
-        for issue in records:
-            hit = _read_issue_map_cache(repo, issue) if use_cache else None
-            if hit is not None:
-                cached_entries[issue["number"]] = hit
-            else:
-                misses.append(issue)
-        comments_by_issue = _fetch_issue_comments_parallel(repo, misses) if misses else {}
+        comments_by_issue = _fetch_issue_comments_parallel(repo, records) if records else {}
         mapping = {}
         for issue in records:
             number = issue["number"]
-            if number in cached_entries:
-                owner, candidates = cached_entries[number]
-            else:
-                raw_comments = comments_by_issue.get(number, [])
-                comments = [comment for comment in raw_comments
-                            if not comment.get("issue_url")
-                            or int(comment["issue_url"].rsplit("/", 1)[-1]) == number]
-                owner, candidate_map, _ = issue_references(issue, comments)
-                candidates = list(candidate_map)
-                if use_cache:
-                    _write_issue_map_cache(repo, issue, owner, candidates)
+            raw_comments = comments_by_issue.get(number, [])
+            comments = [comment for comment in raw_comments
+                        if not comment.get("issue_url")
+                        or int(comment["issue_url"].rsplit("/", 1)[-1]) == number]
+            owner, candidate_map, _ = issue_references(issue, comments)
+            candidates = list(candidate_map)
             if owner is not None:
                 try:
                     candidates = [valid_owner(owner)]

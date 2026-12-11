@@ -121,9 +121,6 @@ def gh(path: str):
     return github.rest_get(path, ttl=CACHE_TTL.get())
 
 
-_DEFAULT_GH = gh
-
-
 def _cached(key: tuple, fetch: Callable[[], T]) -> T:
     shared = RECENT.get()
     if shared is not None and key in shared:
@@ -620,8 +617,6 @@ def open_issue(repo: str, number: int) -> dict | None:
 
 def _prefetch_comment_pages(repo: str, requests: list[tuple[dict, int]]) -> None:
     """Populate `RECENT` for comment pages using disk-validated cache or bounded concurrent GETs."""
-    if gh is not _DEFAULT_GH:
-        return
     shared = RECENT.get()
     if shared is None:
         return
@@ -642,10 +637,10 @@ def _prefetch_comment_pages(repo: str, requests: list[tuple[dict, int]]) -> None
             pending.append(path)
     if len(pending) <= 1:
         return
-    ttl = CACHE_TTL.get()
     with ThreadPoolExecutor(max_workers=min(COMMENT_PREFETCH_WORKERS, len(pending))) as pool:
-        for path, body in zip(pending, pool.map(lambda p: github.rest_get(p, ttl=ttl), pending)):
-            shared[("gh", path)] = body
+        futures = [pool.submit(copy_context().run, gh, path) for path in pending]
+        for path, future in zip(pending, futures):
+            shared[("gh", path)] = future.result()
 
 
 def comments_backwards(repo: str, issue: dict):
@@ -659,7 +654,7 @@ def comments_backwards(repo: str, issue: dict):
         key = ("gh", path)
         if shared is not None and key in shared:
             batch = shared[key]
-        elif gh is _DEFAULT_GH and (cached := github.cached_issue_comments_page(repo, issue, page)) is not None:
+        elif (cached := github.cached_issue_comments_page(repo, issue, page)) is not None:
             if shared is not None:
                 shared[key] = cached
             batch = cached

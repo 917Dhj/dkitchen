@@ -1244,25 +1244,30 @@ def test_invalid_explicit_issue_refuses_every_command(monkeypatch, tmp_path, act
 
 
 def test_issue_map_body_comments_and_optional_failure(monkeypatch):
+    from dkitchen import github
+
     monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
     queried = []
 
     def records(resource):
         queried.append(resource)
-        if resource == "repos/example/project/issues/2/comments?per_page=100":
-            return [{"issue_url": "https://api.github.com/repos/example/project/issues/2",
-                     "body": f"Codex session: {OTHER_ID}"}]
-        if "/comments" in resource:
-            return []
         return [{"number": 1, "comments": 0, "body": f"Codex session: {THREAD_ID}"},
                 {"number": 2, "comments": 1, "body": "Codex session: invalid"},
                 {"number": 3, "comments": 1, "body": f"Codex session: {THREAD_ID}", "pull_request": {}}]
 
+    def rest_get(path, **kwargs):
+        queried.append(path)
+        if path == "repos/example/project/issues/2/comments?per_page=100&page=1":
+            return [{"issue_url": "https://api.github.com/repos/example/project/issues/2",
+                     "body": f"Codex session: {OTHER_ID}"}]
+        return []
+
     monkeypatch.setattr(ding, "gh_records", records)
+    monkeypatch.setattr(github, "rest_get", rest_get)
     assert ding.issue_map() == {THREAD_ID: {1}, OTHER_ID: {2}}
     assert queried == [
         "repos/example/project/issues?state=open&per_page=100",
-        "repos/example/project/issues/2/comments?per_page=100",
+        "repos/example/project/issues/2/comments?per_page=100&page=1",
     ]
     monkeypatch.setattr(ding, "github_repository", lambda: (_ for _ in ()).throw(FileNotFoundError("gh")))
     assert ding.issue_map() == {}
@@ -1316,6 +1321,7 @@ def test_issue_map_omits_invalid_latest_owner_without_losing_other_issues(monkey
 
 
 def test_issue_map_per_page_early_stop_log_skip_and_cache_invalidation(monkeypatch, tmp_path):
+    from datetime import timezone
     from dkitchen import config, github
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
@@ -1326,57 +1332,96 @@ def test_issue_map_per_page_early_stop_log_skip_and_cache_invalidation(monkeypat
     )
     old_updated = "2026-10-01T00:00:00Z"
     issues = [
-        # Multi-page issue with owner on the last page (page 3): pages 1-2 must not be fetched.
-        {"number": 10, "comments": 250, "updated_at": old_updated, "body": ""},
-        # Multi-page issue with owner only on page 1: must fall back to fetching pages 1..2.
-        {"number": 20, "comments": 150, "updated_at": old_updated, "body": ""},
+        # Multi-page issue with owner on the last page (page 3, 1 comment): pages 1-2 must not be fetched.
+        {"number": 10, "comments": 201, "updated_at": old_updated, "body": ""},
+        # Multi-page issue with owner only on page 1 (100 comments on p1, 1 on p2): must fetch pages 2 then 1.
+        {"number": 20, "comments": 101, "updated_at": old_updated, "body": ""},
         # Configured [log] issue: must be skipped completely.
         {"number": 99, "comments": 1800, "updated_at": old_updated, "body": ""},
     ]
-    page_calls: list[str] = []
+    page_calls: list[tuple[str, str | None]] = []
     pages = {
-        "repos/example/project/issues/10/comments?per_page=100&page=3": [
-            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
-             "body": f"Codex owner: {THREAD_ID}"},
-        ],
-        "repos/example/project/issues/20/comments?per_page=100&page=2": [
-            {"issue_url": "https://api.github.com/repos/example/project/issues/20",
-             "body": "plain status update"},
-        ],
-        "repos/example/project/issues/20/comments?per_page=100&page=1": [
-            {"issue_url": "https://api.github.com/repos/example/project/issues/20",
-             "body": f"Codex owner: {OTHER_ID}"},
-        ],
+        "repos/example/project/issues/10/comments?per_page=100&page=3": (
+            '"etag-10-3"',
+            [{"issue_url": "https://api.github.com/repos/example/project/issues/10",
+              "body": f"Codex owner: {THREAD_ID}"}],
+        ),
+        "repos/example/project/issues/20/comments?per_page=100&page=2": (
+            '"etag-20-2"',
+            [{"issue_url": "https://api.github.com/repos/example/project/issues/20",
+              "body": "plain status update"}],
+        ),
+        "repos/example/project/issues/20/comments?per_page=100&page=1": (
+            '"etag-20-1"',
+            [{"issue_url": "https://api.github.com/repos/example/project/issues/20",
+              "body": f"Codex owner: {OTHER_ID}"}]
+            + [{"issue_url": "https://api.github.com/repos/example/project/issues/20",
+                "body": "filler"} for _ in range(99)],
+        ),
     }
 
     def fake_gh_json(arguments):
         assert arguments == ["api", "--paginate", "--slurp", "repos/example/project/issues?state=open&per_page=100"]
         return [issues]
 
-    def fake_rest_get(path, **kwargs):
-        page_calls.append(path)
+    def fake_rest_run(argv, **kwargs):
+        path = argv[-1]
+        if_none_match = next(
+            (argv[i + 1].split(": ", 1)[1] for i in range(len(argv) - 1)
+             if argv[i] == "-H" and argv[i + 1].startswith("If-None-Match: ")),
+            None,
+        )
+        page_calls.append((path, if_none_match))
         assert path in pages, f"unexpected page fetch: {path}"
-        return pages[path]
+        etag, body = pages[path]
+        raw = f"HTTP/2 200 OK\r\nETag: {etag}\r\n\r\n{json.dumps(body)}"
+        return subprocess.CompletedProcess(argv, 0, raw, "")
 
     monkeypatch.setattr(ding, "gh_json", fake_gh_json)
-    monkeypatch.setattr(github, "rest_get", fake_rest_get)
+    monkeypatch.setattr(github.subprocess, "run", fake_rest_run)
 
     assert ding.issue_map() == {THREAD_ID: {10}, OTHER_ID: {20}}
-    assert set(page_calls) == set(pages)
+    assert {path for path, _ in page_calls} == set(pages)
+    # Only comment-page rest:* cache entries exist; no per-issue issue-map:* summary cache layer.
+    cache_keys = [
+        json.loads(p.read_text(encoding="utf-8"))["key"]
+        for p in (tmp_path / "state/ding/github/cache").glob("*.json")
+    ]
+    assert len(cache_keys) == 3 and all(key.startswith("rest:") for key in cache_keys)
 
-    # Second run with unchanged updated_at & comments reuses the per-issue disk cache (0 comment calls).
+    # Second run with unchanged updated_at & comments reuses the comment-page disk cache (0 HTTP calls).
     page_calls.clear()
     assert ding.issue_map() == {THREAD_ID: {10}, OTHER_ID: {20}}
     assert page_calls == []
 
-    # Updating issue #10's updated_at & comments invalidates only #10's cache entry.
-    issues[0] = {**issues[0], "comments": 251, "updated_at": "2026-10-02T00:00:00Z"}
-    pages["repos/example/project/issues/10/comments?per_page=100&page=3"] = [
-        {"issue_url": "https://api.github.com/repos/example/project/issues/10",
-         "body": f"Codex owner: {OTHER_ID}"},
-    ]
+    # Updating issue #10's comments count invalidates only #10's comment page and sends If-None-Match.
+    issues[0] = {**issues[0], "comments": 202, "updated_at": "2026-10-02T00:00:00Z"}
+    pages["repos/example/project/issues/10/comments?per_page=100&page=3"] = (
+        '"etag-10-3-v2"',
+        [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+             "body": f"Codex owner: {THREAD_ID}"},
+            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+             "body": f"Codex owner: {OTHER_ID}"},
+        ],
+    )
     assert ding.issue_map() == {OTHER_ID: {10, 20}}
-    assert page_calls == ["repos/example/project/issues/10/comments?per_page=100&page=3"]
+    assert page_calls == [("repos/example/project/issues/10/comments?per_page=100&page=3", '"etag-10-3"')]
+
+    # In-place edit (same comment count, bumped updated_at) also revalidates via If-None-Match.
+    page_calls.clear()
+    issues[0] = {**issues[0], "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    pages["repos/example/project/issues/10/comments?per_page=100&page=3"] = (
+        '"etag-10-3-v3"',
+        [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+             "body": f"Codex owner: {THREAD_ID}"},
+            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+             "body": "edited comment"},
+        ],
+    )
+    assert ding.issue_map() == {THREAD_ID: {10}, OTHER_ID: {20}}
+    assert page_calls == [("repos/example/project/issues/10/comments?per_page=100&page=3", '"etag-10-3-v2"')]
 
 
 def test_board_issue_column_uses_owner_attribution(monkeypatch, capsys):

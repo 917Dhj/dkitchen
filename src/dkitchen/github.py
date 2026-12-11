@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 _STATUS_LINE = re.compile(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s+[^\r\n]*)?$")
 _HEADER_SPLIT = re.compile(r"\r?\n\r?\n")
@@ -48,6 +48,7 @@ _FALLBACK_RESET_SECONDS = 60.0
 _CLOCK_SKEW_SECONDS = 5.0
 _CACHE_PRUNE_INTERVAL = 86400.0
 _CACHE_MAX_AGE = 14 * 86400.0
+_T = TypeVar("_T")
 
 
 def _now(now: float | None = None) -> float:
@@ -316,6 +317,45 @@ def is_transient_transport_error(stderr: str) -> bool:
     """Whether a gh CLI failure with no HTTP status looks like a retryable transport drop."""
     lower = (stderr or "").lower()
     return any(phrase in lower for phrase in _TRANSIENT_TRANSPORT_PHRASES)
+
+
+def retry_transient(
+    call: Callable[[float], _T],
+    *,
+    timeout: float = 60.0,
+    max_attempts: int = _REST_MAX_ATTEMPTS,
+    attempt_timeout: float | None = None,
+    backoff: float = _REST_RETRY_BACKOFF,
+    should_retry_result: Callable[[_T], bool] | None = None,
+) -> _T:
+    """Run `call(timeout_seconds)`, retrying bounded transient transport errors and timeouts."""
+    deadline = time.monotonic() + timeout
+    for attempt in range(max_attempts):
+        remaining = max(1.0, deadline - time.monotonic())
+        this_timeout = (
+            min(remaining, attempt_timeout)
+            if attempt_timeout is not None and attempt < max_attempts - 1 and timeout > attempt_timeout
+            else remaining
+        )
+        can_retry = attempt < max_attempts - 1
+        try:
+            value = call(this_timeout)
+        except (subprocess.TimeoutExpired, ValueError) as exc:
+            retryable = isinstance(exc, subprocess.TimeoutExpired) or is_transient_transport_error(str(exc))
+            if can_retry and retryable and time.monotonic() < deadline - 1.0:
+                time.sleep(backoff)
+                continue
+            raise
+        if (
+            should_retry_result is not None
+            and should_retry_result(value)
+            and can_retry
+            and time.monotonic() < deadline - 1.0
+        ):
+            time.sleep(backoff)
+            continue
+        return value
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def cached_issue_comments_page(
@@ -623,37 +663,20 @@ def rest_get(
     if entry is not None and entry.etag:
         cmd += ["-H", f"If-None-Match: {entry.etag}"]
     cmd.append(path)
-    deadline = time.monotonic() + timeout
-    result: subprocess.CompletedProcess[str] | None = None
-    status: int | None = None
-    headers: dict[str, str] = {}
-    body = ""
-    for attempt in range(_REST_MAX_ATTEMPTS):
-        remaining = max(1.0, deadline - time.monotonic())
-        attempt_timeout = (
-            min(remaining, _REST_ATTEMPT_TIMEOUT)
-            if attempt < _REST_MAX_ATTEMPTS - 1 and timeout > _REST_ATTEMPT_TIMEOUT
-            else remaining
-        )
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=attempt_timeout, check=False)
-        except subprocess.TimeoutExpired:
-            if attempt < _REST_MAX_ATTEMPTS - 1 and time.monotonic() < deadline - 1.0:
-                time.sleep(_REST_RETRY_BACKOFF)
-                continue
-            raise
-        status, headers, body = parse_http_response(result.stdout or "")
-        if (
-            result.returncode != 0
-            and status is None
-            and is_transient_transport_error(result.stderr or "")
-            and attempt < _REST_MAX_ATTEMPTS - 1
-            and time.monotonic() < deadline - 1.0
-        ):
-            time.sleep(_REST_RETRY_BACKOFF)
-            continue
-        break
-    assert result is not None
+
+    def _attempt(attempt_timeout: float) -> tuple[subprocess.CompletedProcess[str], int | None, dict[str, str], str]:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=attempt_timeout, check=False)
+        return proc, *parse_http_response(proc.stdout or "")
+
+    result, status, headers, body = retry_transient(
+        _attempt,
+        timeout=timeout,
+        max_attempts=_REST_MAX_ATTEMPTS,
+        attempt_timeout=_REST_ATTEMPT_TIMEOUT,
+        should_retry_result=lambda item: (
+            item[0].returncode != 0 and item[1] is None and is_transient_transport_error(item[0].stderr or "")
+        ),
+    )
     if entry is not None and (status == 304 or (entry.etag is not None and "HTTP 304" in (result.stderr or ""))):
         _record_header_rate_limit(headers, moment, default_resource="core")
         write_cache(key, entry.body, etag=headers.get("etag") or entry.etag, now=moment)

@@ -5914,6 +5914,35 @@ def test_github_rest_get_retries_transient_tls_timeout_and_reuses_unchanged_comm
     recent_iso = datetime.fromtimestamp(t0 - 10.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert github.cached_issue_comments_page("o/r", {**quiet_issue, "updated_at": recent_iso}, 1, now=t0 + 10.0) is None
 
+    # gh_records uses the same transient retry helper and does not retry permanent errors.
+    gh_calls: list[list[str]] = []
+    outcomes = [
+        ValueError("gh failed: net/http: TLS handshake timeout"),
+        [[{"number": 1}]],
+    ]
+
+    def fake_gh_json(arguments):
+        gh_calls.append(list(arguments))
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(ding, "gh_json", fake_gh_json)
+    assert ding.gh_records("repos/o/r/issues?state=open&per_page=100") == [{"number": 1}]
+    assert len(gh_calls) == 2
+
+    gh_calls.clear()
+
+    def fail_404(arguments):
+        gh_calls.append(list(arguments))
+        raise ValueError("gh failed: HTTP 404")
+
+    monkeypatch.setattr(ding, "gh_json", fail_404)
+    with pytest.raises(ValueError, match="HTTP 404"):
+        ding.gh_records("repos/o/r/issues?state=open&per_page=100")
+    assert len(gh_calls) == 1
+
 
 def test_watch_shares_normalized_poll_cache_across_watches_and_revalidates_after_settle(tmp_path, monkeypatch, capsys):
     loaded = config.Config(root=tmp_path, repo="o/r")
