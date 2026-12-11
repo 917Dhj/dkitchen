@@ -1679,6 +1679,41 @@ def test_ticket_parent_opens_a_sub_ticket_with_the_parent_line(ticket_draft, cap
     assert capsys.readouterr().out == "https://github.com/o/r/issues/8\n"
 
 
+def test_ticket_show_recent_is_opt_in(ticket_draft, monkeypatch, capsys):
+    from dkitchen import ticket
+    state, _ = ticket_draft
+    recent_calls = []
+    recent = [
+        {"number": 2527, "title": "Sibling upload task", "updated_at": "2026-12-10T10:00:00Z"},
+        {"number": 5, "title": "Parent ticket", "updated_at": "2026-12-10T09:00:00Z"},
+    ]
+    monkeypatch.setattr(ding, "recent_open_issues", lambda repo, *, hours=24: (
+        recent_calls.append((repo, hours)) or recent))
+    monkeypatch.setattr(refs, "check_refs", lambda args, emit_json=False: 0)
+    monkeypatch.setattr(ticket, "call", fake_call([(0, "https://github.com/o/r/issues/7\n"),
+                                                   (0, "https://github.com/o/r/issues/8\n"),
+                                                   (0, "https://github.com/o/r/issues/9\n")], state.calls))
+    state.draft.write_text("Plain body\n", encoding="utf-8")
+
+    # Default `ding ticket` does NOT query recent open issues.
+    assert ding.main(["ticket", str(state.draft), "--title", "Default task"]) == 0
+    assert recent_calls == []
+    assert "recent open issues" not in capsys.readouterr().err
+
+    # Opt-in `--show-recent` prints 24h open issues on stderr.
+    assert ding.main(["ticket", str(state.draft), "--title", "Recent task", "--show-recent"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "https://github.com/o/r/issues/8\n"
+    assert recent_calls == [("o/r", 24)]
+    assert "recent open issues in o/r (last 24h):" in captured.err
+    assert "#2527 Sibling upload task" in captured.err
+
+    # `--offline` skips recent open issues even with `--show-recent`.
+    assert ding.main(["ticket", str(state.draft), "--title", "Offline task", "--show-recent", "--offline"]) == 0
+    assert len(recent_calls) == 1
+    assert "recent open issues" not in capsys.readouterr().err
+
+
 GITHUB = {
     "repos/o/r/issues/433": {"number": 433},
     "repos/o/r/issues/543": {"number": 543, "pull_request": {}},

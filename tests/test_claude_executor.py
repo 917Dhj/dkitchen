@@ -107,16 +107,43 @@ def test_wait_blocks_until_a_message_arrives_and_records_itself(capsys):
 def test_send_to_claude_target(waiter, capsys):
     assert ding.main(["send", CLAUDE_ID, "--from", "Orchestrator", "--message", "first"]) == ding.NO_LISTENER_EXIT == 3
     assert "no_listener" in capsys.readouterr().err
+    assert ding.main(["send", CLAUDE_ID, "--from", "Orchestrator", "--message", "allowed",
+                      "--allow-no-listener"]) == 0
+    err = capsys.readouterr().err
+    assert "inbox_queued" in err and "no live listener" in err
     waiter()
     assert ding.main(["send", f"claude:{CLAUDE_ID}", "--from", "Orchestrator", "--message", "second",
                       "--steer", "--supersede"]) == 0
     err = capsys.readouterr().err
-    assert "inbox_queued" in err and "withdrew 1" in err
+    assert "inbox_queued" in err and "withdrew 2" in err
     assert [event["text"] for event in inbox.take(CLAUDE_ID)] == ["[from Orchestrator]\nsecond"]
     assert ding.main(["send", CLAUDE_ID, "--message", "x", "--interrupt"]) == 1
     assert "--interrupt" in capsys.readouterr().err
     sent = [json.loads(line) for line in (ding.run_registry().parent / "sent.jsonl").read_text().splitlines()]
-    assert [event["outcome"] for event in sent if event["event"] == "send_result"] == ["no_listener", "inbox_queued"]
+    assert [event["outcome"] for event in sent if event["event"] == "send_result"] == [
+        "no_listener", "no_listener", "inbox_queued"]
+
+
+def test_send_allow_no_listener_still_fails_on_write_error(monkeypatch, capsys):
+    monkeypatch.setattr(inbox, "deliver", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    assert ding.main(["send", CLAUDE_ID, "--message", "x", "--allow-no-listener"]) == 1
+    err = capsys.readouterr().err
+    assert "failed" in err and "disk full" in err
+
+
+def test_send_allow_no_listener_with_role(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    monkeypatch.setattr(config, "load", lambda *args: config.Config(root=tmp_path, repo="example/project"))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    capsys.readouterr()
+
+    assert ding.main(["send", "--role", "Designer", "--message", "default"]) == ding.NO_LISTENER_EXIT
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["default"]
+    assert ding.main(["send", "--role", "Designer", "--allow-no-listener", "--message", "allowed"]) == 0
+    assert "inbox_queued" in capsys.readouterr().err
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["allowed"]
 
 
 def test_bare_uuid_is_claude_only_after_a_waiter_ran(waiter):

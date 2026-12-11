@@ -27,6 +27,8 @@ def ticket(args, config: Config) -> int:
         args.repo = repo
         if refs.check_refs(args, emit_json=False):
             return fail("check-refs found wrong or unreadable references; fix the draft. Nothing posted")
+        if getattr(args, "show_recent", False) and not args.offline:
+            ding.print_recent_open_issues(repo, exclude=args.parent)
         if args.parent is not None:
             parent_line = config.sessions.parent.format(parent=args.parent)
             number = ding.create_sub_issue(repo, args.parent, args.title, f"{parent_line}\n\n{body.rstrip()}",
