@@ -5435,6 +5435,77 @@ def test_a_failed_gh_close_removes_nothing(copies_kitchen, monkeypatch, capsys):
     assert "boom" in capsys.readouterr().err and scratch.exists()
 
 
+def test_storage_config_parsing_and_validation(tmp_path):
+    loaded = settings(tmp_path, 'repo = "o/r"\n[storage]\nscratch_root = "/tmp/scratch"\n'
+                                'ignore_dirty = ["SAGE", "*.tmp"]\nretention_file = "configs/retention.yaml"\n')
+    assert loaded.storage.scratch_root == "/tmp/scratch"
+    assert loaded.storage.ignore_dirty == ("SAGE", "*.tmp")
+    assert loaded.storage.retention_file == "configs/retention.yaml"
+    with pytest.raises(ValueError, match="ignore_dirty"):
+        settings(tmp_path, '[storage]\nignore_dirty = "SAGE"\n')
+    with pytest.raises(ValueError, match="scratch_root"):
+        settings(tmp_path, '[storage]\nscratch_root = 123\n')
+
+
+def test_close_removes_worktree_with_only_disposable_caches_and_symlinks(copies_kitchen, capsys):
+    tree = copies_kitchen.worktree("wt-42")
+    (copies_kitchen.main / "SAGE").mkdir()
+    (tree / "SAGE").symlink_to(copies_kitchen.main / "SAGE")
+    (tree / ".pytest_cache" / "v").mkdir(parents=True)
+    (tree / ".pytest_cache" / "v" / "cache").write_text("x")
+    (tree / "__pycache__").mkdir()
+    (tree / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
+    (tree / "custom.tmp").write_text("temp")
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        'repo = "example/project"\n[storage]\nignore_dirty = ["*.tmp"]\n', encoding="utf-8")
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["close", "42"]) == 0
+    assert not tree.exists()
+    assert f"removed worktree {tree}" in capsys.readouterr().out
+    assert registered() == []
+
+
+def test_close_cleans_configured_scratch_root_and_respects_dry_run_and_live_pids(copies_kitchen, monkeypatch, capsys):
+    from dkitchen import copies
+    scratch_root = copies_kitchen.tmp / "scratch-root"
+    ticket_scratch = scratch_root / "42"
+    (ticket_scratch / "sub").mkdir(parents=True)
+    (ticket_scratch / "sub" / "data.bin").write_text("payload")
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/project"\n[storage]\nscratch_root = "{scratch_root}"\n', encoding="utf-8")
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    assert f"would remove scratch {ticket_scratch}" in capsys.readouterr().out
+    assert ticket_scratch.exists()
+
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: [99999])
+    assert ding.main(["close", "42"]) == 0
+    assert "in use by live process(es): 99999" in capsys.readouterr().out
+    assert ticket_scratch.exists()
+
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: [])
+    assert ding.main(["close", "42"]) == 0
+    assert f"removed scratch {ticket_scratch}" in capsys.readouterr().out
+    assert not ticket_scratch.exists()
+
+
+def test_close_warns_on_retention_file_until_rows_for_closed_ticket(copies_kitchen, capsys):
+    retention = copies_kitchen.main / "configs" / "retention.yaml"
+    retention.parent.mkdir(parents=True)
+    retention.write_text(
+        "entries:\n"
+        "  - path: outputs/run-a\n"
+        "    until: '#42 finishes'\n"
+        "  - path: outputs/run-b\n"
+        "    until: '#420 finishes'\n",
+        encoding="utf-8",
+    )
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        'repo = "example/project"\n[storage]\nretention_file = "configs/retention.yaml"\n', encoding="utf-8")
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    err = capsys.readouterr().err
+    assert "referencing #42:" in err and "until: '#42 finishes'" in err and "#420" not in err
+
+
 def _http_response(status: str, headers: dict[str, str], body: str = "") -> str:
     head = "\r\n".join(f"{name}: {value}" for name, value in headers.items())
     return f"HTTP/2.0 {status}\n{head}\r\n\r\n{body}"

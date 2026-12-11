@@ -110,6 +110,11 @@ Every key is optional. The defaults match the English templates in kitchen/:
     # A code repo can carry these same keys in its own pyproject.toml [tool.dkitchen.check]; that table wins.
 
     [build]                              # notes the build skills keep for each other; `ding` skips this table
+
+    [storage]                            # `ding close` storage lifecycle settings
+    scratch_root = ""                    # optional directory holding per-ticket scratch/<N> folders to clean on close
+    ignore_dirty = []                    # optional extra untracked paths/globs treated as disposable in dirty worktrees
+    retention_file = ""                  # optional retention manifest path; warns on `until: "#N"` rows at close
 """
 from __future__ import annotations
 
@@ -300,6 +305,13 @@ class Outbound:
 
 
 @dataclass(frozen=True)
+class Storage:
+    scratch_root: str = ""
+    ignore_dirty: tuple[str, ...] = ()
+    retention_file: str = ""
+
+
+@dataclass(frozen=True)
 class Review:
     verdict_pass: str = "Verdict: pass"
     verdict_changes: str = "Verdict: changes requested"
@@ -430,6 +442,7 @@ class Config:
     merge: Merge = Merge()
     review: Review = Review()
     outbound: Outbound = Outbound()
+    storage: Storage = Storage()
     check: Check | None = None
 
     @property
@@ -587,6 +600,16 @@ def section(cls, values: object, name: str):
             if not isinstance(value, str) or "\n" in value or "\r" in value:
                 raise ValueError(f"{FILE}: [executor] {key} must be a single-line string")
             value = value.strip()
+        elif key in {"scratch_root", "retention_file"} and cls is Storage:
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [storage] {key} must be a single-line string")
+            value = value.strip()
+        elif key == "ignore_dirty" and cls is Storage:
+            if (not isinstance(value, list)
+                    or not all(isinstance(item, str) and item.strip() and "\n" not in item and "\r" not in item
+                               for item in value)):
+                raise ValueError(f"{FILE}: [storage] ignore_dirty must be a list of nonempty single-line patterns")
+            value = tuple(item.strip() for item in value)
         elif key == "issue":
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{FILE}: [{name}] issue must be a positive issue number")
@@ -683,7 +706,7 @@ def read(path: Path, root: Path) -> Config:
         raise ValueError(f"{path}: {exc}") from exc
     sections = {"roles": Roles, "status": Status, "labels": Labels, "log": Log, "sessions": Sessions, "relay": Relay,
                 "rule": Rule, "launch": Launch, "executor": Executor, "watch": Watch, "night": Night, "merge": Merge,
-                "review": Review, "outbound": Outbound}
+                "review": Review, "outbound": Outbound, "storage": Storage}
     if "stations" in data:
         if "roles" in data:
             raise ValueError(f"{FILE}: [stations] and [roles] are the same section; keep only [roles]")

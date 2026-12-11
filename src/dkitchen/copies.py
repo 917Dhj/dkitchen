@@ -7,8 +7,10 @@ Only registered paths are ever removed.
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +21,7 @@ from dkitchen.config import Config
 from dkitchen.orchestrate import call, fail
 
 KINDS = ("worktree", "dir")
+DISPOSABLE_DIRTY = (".pytest_cache", "__pycache__")
 
 
 def registry_path() -> Path:
@@ -95,13 +98,74 @@ def own(args, settings: Config) -> int:
     return 0
 
 
-def dirty(path: Path) -> bool:
-    result = subprocess.run(["git", "-C", str(path), "status", "--porcelain"],
+def _matches_ignore(rel: str, patterns: tuple[str, ...]) -> bool:
+    clean = rel.rstrip("/")
+    parts = Path(clean).parts
+    for pattern in patterns:
+        norm = pattern.rstrip("/")
+        if not norm:
+            continue
+        if (clean == norm or clean.startswith(norm + "/")
+                or fnmatch.fnmatch(clean, norm)
+                or any(part == norm or fnmatch.fnmatch(part, norm) for part in parts)):
+            return True
+    return False
+
+
+def _is_main_checkout_symlink(worktree: Path, rel: str, main: Path | None) -> bool:
+    candidate = worktree / rel.rstrip("/")
+    if not candidate.is_symlink():
+        return False
+    if main is None:
+        return False
+    main_counterpart = main / rel.rstrip("/")
+    try:
+        target = candidate.resolve()
+        if main_counterpart.exists() and target == main_counterpart.resolve():
+            return True
+        if target == main_counterpart:
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _inspect_dirty(path: Path, ignore: tuple[str, ...] = ()) -> tuple[bool, list[str]]:
+    """Return (has_real_dirty_entries, disposable_untracked_rel_paths)."""
+    result = subprocess.run(["git", "-C", str(path), "-c", "core.quotePath=false", "status", "--porcelain"],
                             capture_output=True, text=True, timeout=60, check=False)
-    return bool(result.returncode or result.stdout.strip())
+    if result.returncode:
+        return True, []
+    lines = [line for line in result.stdout.splitlines() if line]
+    if not lines:
+        return False, []
+    patterns = (*DISPOSABLE_DIRTY, *ignore)
+    main: Path | None = None
+    try:
+        trees = ding.worktrees(path)
+        if trees:
+            main = trees[0]
+    except (OSError, subprocess.SubprocessError):
+        main = None
+    disposable: list[str] = []
+    for line in lines:
+        status = line[:2]
+        rel = line[3:]
+        if status != "??":
+            return True, []
+        if _matches_ignore(rel, patterns) or _is_main_checkout_symlink(path, rel, main):
+            disposable.append(rel.rstrip("/"))
+        else:
+            return True, []
+    return False, disposable
 
 
-def plan(entry: dict, registered: list[dict]) -> tuple[str, str]:
+def dirty(path: Path, ignore: tuple[str, ...] = ()) -> bool:
+    has_dirty, _ = _inspect_dirty(path, ignore=ignore)
+    return has_dirty
+
+
+def plan(entry: dict, registered: list[dict], *, ignore_dirty: tuple[str, ...] = ()) -> tuple[str, str]:
     """What closing does with one registered copy: ("remove" | "gone" | "share" | "keep", why)."""
     path = Path(entry["path"])
     if not path.exists() and not path.is_symlink():
@@ -114,23 +178,143 @@ def plan(entry: dict, registered: list[dict]) -> tuple[str, str]:
                      if other["path"] == entry["path"] and other["ticket"] != entry["ticket"]})
     if others:
         return "share", f"also registered to {', '.join(others)}"
-    if entry["kind"] == "worktree" and dirty(path):
+    if entry["kind"] == "worktree" and dirty(path, ignore=ignore_dirty):
         return "keep", "has uncommitted or untracked files"
     return "remove", ""
 
 
-def remove(entry: dict) -> str | None:
+def _clear_disposable(path: Path, rel_paths: list[str]) -> None:
+    root = path.resolve()
+    for rel in rel_paths:
+        target = path / rel
+        if not target.is_symlink() and not target.exists():
+            continue
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            if not target.resolve().is_relative_to(root):
+                continue
+            shutil.rmtree(target)
+
+
+def remove(entry: dict, *, ignore_dirty: tuple[str, ...] = ()) -> str | None:
     """Delete the copy; the reason it stayed, or None."""
     path = Path(entry["path"])
     try:
         if entry["kind"] == "dir":
             shutil.rmtree(path)
             return None
+        has_dirty, disposable = _inspect_dirty(path, ignore=ignore_dirty)
+        if not has_dirty and disposable:
+            _clear_disposable(path, disposable)
         result = subprocess.run(["git", "-C", str(ding.worktrees(path)[0]), "worktree", "remove", str(path)],
                                 capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         return str(exc)
     return (result.stderr.strip().splitlines() or [f"git exited {result.returncode}"])[-1] if result.returncode else None
+
+
+def live_pids_using(target: Path, proc_root: Path = Path("/proc")) -> list[int]:
+    """PIDs (excluding this process) whose cwd or open file descriptors resolve inside `target`."""
+    if not proc_root.is_dir():
+        return []
+    resolved = target.resolve()
+    me = os.getpid()
+    found: list[int] = []
+    try:
+        pid_entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for pid_dir in pid_entries:
+        if not pid_dir.name.isdigit():
+            continue
+        pid = int(pid_dir.name)
+        if pid == me:
+            continue
+        used = False
+        try:
+            cwd = Path(os.readlink(pid_dir / "cwd"))
+            if cwd.is_relative_to(resolved):
+                used = True
+        except OSError:
+            pass
+        if not used:
+            fd_dir = pid_dir / "fd"
+            try:
+                for fd in fd_dir.iterdir():
+                    try:
+                        link = Path(os.readlink(fd))
+                        if link.is_relative_to(resolved):
+                            used = True
+                            break
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+        if used:
+            found.append(pid)
+    return sorted(found)
+
+
+def retention_until_matches(retention_path: Path, ticket: int) -> list[tuple[int, str]]:
+    """Return (lineno, text) for lines with `until:` referencing `#<ticket>`."""
+    if not retention_path.is_file():
+        return []
+    pattern = re.compile(rf"until\s*:.*(?<![0-9A-Za-z])#{ticket}(?!\d)", re.IGNORECASE)
+    matches = []
+    for lineno, line in enumerate(retention_path.read_text(encoding="utf-8").splitlines(), 1):
+        if pattern.search(line):
+            matches.append((lineno, line.strip()))
+    return matches
+
+
+def _cleanup_scratch(settings: Config, ticket_number: int, registered_paths: set[str], dry_run: bool) -> None:
+    if not settings.storage.scratch_root:
+        return
+    scratch = Path(settings.storage.scratch_root).expanduser() / str(ticket_number)
+    if not scratch.exists() and not scratch.is_symlink():
+        return
+    if str(scratch.resolve()) in registered_paths:
+        return
+    if reason := protected(scratch):
+        print(f"kept scratch {scratch}: {reason}")
+        return
+    resolved = scratch.resolve()
+    if Path.cwd().resolve().is_relative_to(resolved):
+        print(f"kept scratch {scratch}: holds the current directory")
+        return
+    pids = live_pids_using(resolved)
+    if pids:
+        listed = ", ".join(str(pid) for pid in pids[:5])
+        print(f"kept scratch {scratch}: in use by live process(es): {listed}")
+        return
+    if dry_run:
+        print(f"would remove scratch {scratch}")
+        return
+    try:
+        shutil.rmtree(scratch)
+    except OSError as exc:
+        print(f"kept scratch {scratch}: {exc}")
+    else:
+        print(f"removed scratch {scratch}")
+
+
+def _warn_retention(settings: Config, ticket_number: int) -> None:
+    if not settings.storage.retention_file:
+        return
+    raw = Path(settings.storage.retention_file).expanduser()
+    retention_path = raw if raw.is_absolute() else settings.root / raw
+    try:
+        matches = retention_until_matches(retention_path, ticket_number)
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"ding: could not read retention file {retention_path}: {exc}", file=sys.stderr)
+        return
+    if not matches:
+        return
+    print(f"ding: retention file {retention_path} has {len(matches)} `until:` row(s) referencing #{ticket_number}:",
+          file=sys.stderr)
+    for lineno, line in matches:
+        print(f"  line {lineno}: {line}", file=sys.stderr)
 
 
 def archive_agy_owners(repo: str, number: int) -> None:
@@ -176,10 +360,13 @@ def close(args, settings: Config) -> int:
         archive_agy_owners(repo, args.ticket)
     registered = entries()
     released = []
+    ignore_dirty = settings.storage.ignore_dirty
+    registered_paths = set()
     for entry in (entry for entry in registered if entry["ticket"] == ticket):
-        action, why = plan(entry, registered)
+        registered_paths.add(str(Path(entry["path"]).resolve()) if Path(entry["path"]).exists() else entry["path"])
+        action, why = plan(entry, registered, ignore_dirty=ignore_dirty)
         if action == "remove" and not args.dry_run:
-            why = remove(entry)
+            why = remove(entry, ignore_dirty=ignore_dirty)
             action = "keep" if why else "removed"
         if action != "keep":
             released.append(entry)
@@ -187,4 +374,6 @@ def close(args, settings: Config) -> int:
         print(f"{verb} {entry['kind']} {entry['path']}" + (f": {why}" if why else ""))
     if released and not args.dry_run:
         drop(released)
+    _cleanup_scratch(settings, args.ticket, registered_paths, args.dry_run)
+    _warn_retention(settings, args.ticket)
     return 0
