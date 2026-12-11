@@ -3266,6 +3266,42 @@ def test_a_wait_on_another_tickets_merged_pr_keeps_its_rows_and_says_so(verifier
     assert row["role"] == "总编排" and row["summary"].endswith("(PR #31 merged)")
 
 
+def test_compound_wait_drops_merged_own_pr_clause_and_keeps_live_clauses(verifier_wait, monkeypatch, capsys):
+    verifier_wait.last["body"] = executor("状态: 阻塞\n在等: 核查审 PR #31；总编排合 PR #32\n关键数字: 0\n下一步: 等")
+    pr_states(monkeypatch, {31: MERGED, 32: {"state": "open", "labels": []}})
+    assert ding.main(["waits", "--json"]) == 0
+    assert [item["role"] for item in json.loads(capsys.readouterr().out)] == ["总编排"]
+
+    verifier_wait.last["body"] = executor("状态: 阻塞\n在等: 核查审 PR #31；总设计确认方案\n关键数字: 0\n下一步: 等")
+    assert ding.main(["waits", "--json"]) == 0
+    assert [item["role"] for item in json.loads(capsys.readouterr().out)] == ["总设计"]
+
+
+def test_waits_flags_unclosed_done_tickets_after_24h_under_stalled(stalled_line, capsys):
+    ticket = stalled_line
+    ticket.pulls = []
+    # 30 hours old: newer than 48h in-progress stalled threshold, older than 24h done threshold.
+    recent_done = "2026-10-27T06:00:00Z"
+    ticket.issues[0]["updated_at"] = recent_done
+    ticket.issues[0]["labels"] = [{"name": "status:done"}]
+    ticket.last.update(created_at=recent_done, updated_at=recent_done,
+                       body=executor("状态: 完成\n在等: 无\n关键数字: 1\n下一步: 关票"))
+    assert ding.main(["waits"]) == 0
+    out = capsys.readouterr().out
+    assert "stalled:" in out and "#26 stalled, not updated for 30 hours: done (unclosed):" in out
+    assert ding.main(["waits", "--json"]) == 0
+    [item] = json.loads(capsys.readouterr().out)
+    assert item["kind"] == "stalled" and item["ticket"] == 26 and item["summary"].startswith("done (unclosed):")
+    # Under 24h is not yet flagged as zombie done.
+    ticket.issues[0]["updated_at"] = "2026-10-28T00:00:00Z"
+    assert ding.main(["waits"]) == 0
+    assert "stalled:" not in capsys.readouterr().out
+    # --stalled-hours 0 disables it too.
+    ticket.issues[0]["updated_at"] = recent_done
+    assert ding.main(["waits", "--stalled-hours", "0"]) == 0
+    assert "stalled:" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("prs, kept", [({31: MERGED}, False), ({31: OTHER}, True)])
 def test_a_finished_pr_also_quiets_the_watch_backstop(verifier_wait, monkeypatch, prs, kept):
     verifier_wait.last["body"] = executor("状态: 进行中\n在等: 核查审 PR #31\n关键数字: 1\n下一步: 等")
@@ -5846,6 +5882,66 @@ def test_github_parse_int_unicode_abuse_detection_and_cached_null(monkeypatch):
     assert github.read_cache("null-key", ttl=60.0, now=t0 + 10.0) == github.CacheEntry(
         body=None, etag='"n1"', fresh=True,
     )
+
+
+def test_github_rest_get_retries_transient_tls_timeout_and_reuses_unchanged_comment_page(monkeypatch):
+    t0 = 1_790_000_000.0
+    monkeypatch.setattr(github.time, "sleep", lambda _s: None)
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess([], 1, "", 'Get "https://api.github.com/repos/o/r/issues/1/comments": net/http: TLS handshake timeout\n'),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response("200 OK", {"ETag": '"c1"'}, '[{"id": 1}, {"id": 2}]'),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    path = "repos/o/r/issues/1/comments?per_page=100&page=1"
+    assert github.rest_get(path, ttl=0.0, now=t0) == [{"id": 1}, {"id": 2}]
+    assert len(calls) == 2
+
+    # Unchanged issue updated >60s before validated_at reuses the cached page without HTTP.
+    quiet_issue = {"number": 1, "comments": 2, "updated_at": "2026-01-01T00:00:00Z"}
+    assert github.cached_issue_comments_page("o/r", quiet_issue, 1, now=t0 + 10.0) == [{"id": 1}, {"id": 2}]
+    # Changing comment count or advancing updated_at near validated_at invalidates the shortcut.
+    assert github.cached_issue_comments_page("o/r", {**quiet_issue, "comments": 3}, 1, now=t0 + 10.0) is None
+    recent_iso = datetime.fromtimestamp(t0 - 10.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert github.cached_issue_comments_page("o/r", {**quiet_issue, "updated_at": recent_iso}, 1, now=t0 + 10.0) is None
+
+    # gh_records uses the same transient retry helper and does not retry permanent errors.
+    gh_calls: list[list[str]] = []
+    outcomes = [
+        ValueError("gh failed: net/http: TLS handshake timeout"),
+        [[{"number": 1}]],
+    ]
+
+    def fake_gh_json(arguments):
+        gh_calls.append(list(arguments))
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(ding, "gh_json", fake_gh_json)
+    assert ding.gh_records("repos/o/r/issues?state=open&per_page=100") == [{"number": 1}]
+    assert len(gh_calls) == 2
+
+    gh_calls.clear()
+
+    def fail_404(arguments):
+        gh_calls.append(list(arguments))
+        raise ValueError("gh failed: HTTP 404")
+
+    monkeypatch.setattr(ding, "gh_json", fail_404)
+    with pytest.raises(ValueError, match="HTTP 404"):
+        ding.gh_records("repos/o/r/issues?state=open&per_page=100")
+    assert len(gh_calls) == 1
 
 
 def test_watch_shares_normalized_poll_cache_across_watches_and_revalidates_after_settle(tmp_path, monkeypatch, capsys):

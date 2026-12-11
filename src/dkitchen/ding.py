@@ -35,6 +35,7 @@ ISSUE_REPOSITORY = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 STATUS_FIELDS = "Status,Waiting on,Key numbers,Next"
 SHELL_PROGRAMS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
 NO_LISTENER_EXIT = 3  # `ding send`: queued in a Claude Code inbox that no `ding inbox --wait` reads yet
+ISSUE_MAP_WORKERS = 4  # bounded concurrent page fetches for open-issue comment scans
 
 
 class AppServerError(ValueError):
@@ -356,7 +357,12 @@ def gh_json(arguments: list[str]):
 
 
 def gh_records(resource: str) -> list[dict]:
-    pages = gh_json(["api", "--paginate", "--slurp", resource])
+    from dkitchen import github
+
+    pages = github.retry_transient(
+        lambda _timeout: gh_json(["api", "--paginate", "--slurp", resource]),
+        max_attempts=2,
+    )
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
         raise ValueError("Malformed gh pagination result.")
     records = [record for page in pages for record in page]
@@ -594,19 +600,128 @@ def issue_session(number: int, path: str | None = None, repo: str | None = None)
         "Candidates:\n" + "\n".join(rows) + "\nSpecify a session UUID or exact session name instead.")
 
 
+def _configured_log_issue(repo: str) -> int | None:
+    try:
+        from dkitchen import config
+
+        loaded = config.load()
+        if loaded.log.issue and loaded.repository().lower() == repo.lower():
+            return loaded.log.issue
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _has_owner_line(comments: list[dict], number: int) -> bool:
+    for comment in comments:
+        if comment.get("issue_url") and int(comment["issue_url"].rsplit("/", 1)[-1]) != number:
+            continue
+        if owner_references(comment.get("body")):
+            return True
+    return False
+
+
+def _fetch_issue_comments_parallel(repo: str, records: list[dict]) -> dict[int, list[dict]]:
+    from dkitchen import github
+
+    def fetch_page(task: tuple[int, int | None]) -> tuple[int, int | None, list[dict]]:
+        number, page = task
+        if page is None:
+            return number, None, gh_records(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        data = github.rest_get(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}", ttl=0.0)
+        if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+            raise ValueError("Malformed gh comments page.")
+        return number, page, data
+
+    def fetch_batch(tasks: list[tuple[int, int | None]], dest: dict[tuple[int, int], list[dict]]) -> None:
+        if not tasks:
+            return
+        if len(tasks) == 1:
+            number, page, data = fetch_page(tasks[0])
+            dest[(number, page or 1)] = data
+            return
+        with ThreadPoolExecutor(max_workers=min(ISSUE_MAP_WORKERS, len(tasks))) as pool:
+            for number, page, data in pool.map(fetch_page, tasks):
+                dest[(number, page or 1)] = data
+
+    # Phase 1: check/fetch the last page of each issue first. If the last page already carries an
+    # owner line, earlier pages cannot override the latest owner and need not be fetched.
+    page_counts: dict[int, int] = {}
+    fetched: dict[tuple[int, int], list[dict]] = {}
+    first_wave: list[tuple[int, int | None]] = []
+    for issue in records:
+        number = issue["number"]
+        total = issue.get("comments")
+        if total == 0:
+            page_counts[number] = 0
+            continue
+        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+            last_page = (total + 99) // 100
+            page_counts[number] = last_page
+            cached = github.cached_issue_comments_page(repo, issue, last_page)
+            if cached is not None:
+                fetched[(number, last_page)] = cached
+            else:
+                first_wave.append((number, last_page))
+        else:
+            page_counts[number] = -1
+            first_wave.append((number, None))
+    fetch_batch(first_wave, fetched)
+
+    # Phase 2: for multi-page issues without an owner line on the last page, fetch pages 1..last-1.
+    second_wave: list[tuple[int, int | None]] = []
+    owner_only_last: set[int] = set()
+    for issue in records:
+        number = issue["number"]
+        last_page = page_counts[number]
+        if last_page <= 1:
+            continue
+        if _has_owner_line(fetched.get((number, last_page), []), number):
+            owner_only_last.add(number)
+            continue
+        for page in range(1, last_page):
+            cached = github.cached_issue_comments_page(repo, issue, page)
+            if cached is not None:
+                fetched[(number, page)] = cached
+            else:
+                second_wave.append((number, page))
+    fetch_batch(second_wave, fetched)
+
+    by_issue: dict[int, list[dict]] = {}
+    for issue in records:
+        number = issue["number"]
+        last_page = page_counts[number]
+        if last_page == 0:
+            by_issue[number] = []
+        elif last_page < 0:
+            by_issue[number] = fetched.get((number, 1), [])
+        elif number in owner_only_last:
+            by_issue[number] = fetched.get((number, last_page), [])
+        else:
+            comments: list[dict] = []
+            for page in range(1, last_page + 1):
+                comments.extend(fetched.get((number, page), []))
+            by_issue[number] = comments
+    return by_issue
+
+
 def issue_map(repo: str | None = None, *, raise_errors: bool = False) -> dict[str, set[int]]:
     try:
         repo = repo or github_repository()
-        issues = gh_records(f"repos/{repo}/issues?state=all&per_page=100")
-        comments = gh_records(f"repos/{repo}/issues/comments?per_page=100")
-        records = {issue["number"]: (issue, []) for issue in issues if "pull_request" not in issue}
-        for comment in comments:
-            number = int(comment["issue_url"].rsplit("/", 1)[-1])
-            if number in records:
-                records[number][1].append(comment)
+        issues = gh_records(f"repos/{repo}/issues?state=open&per_page=100")
+        log_issue = _configured_log_issue(repo)
+        records = [issue for issue in issues
+                   if "pull_request" not in issue and issue.get("number") != log_issue]
+        comments_by_issue = _fetch_issue_comments_parallel(repo, records) if records else {}
         mapping = {}
-        for number, (issue, comments) in records.items():
-            owner, candidates, _ = issue_references(issue, comments)
+        for issue in records:
+            number = issue["number"]
+            raw_comments = comments_by_issue.get(number, [])
+            comments = [comment for comment in raw_comments
+                        if not comment.get("issue_url")
+                        or int(comment["issue_url"].rsplit("/", 1)[-1]) == number]
+            owner, candidate_map, _ = issue_references(issue, comments)
+            candidates = list(candidate_map)
             if owner is not None:
                 try:
                     candidates = [valid_owner(owner)]
