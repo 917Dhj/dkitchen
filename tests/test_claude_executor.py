@@ -191,6 +191,17 @@ def test_claim_refuses_another_working_owner_unless_replace(monkeypatch, gh_comm
     assert ding.main(["claim", "example/project#42"]) == 0
 
 
+def test_claim_accepts_bare_integer_ticket(monkeypatch, gh_comments, capsys):
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *a: [])
+    assert ding.main(["claim", "2396"]) == 0
+    assert gh_comments[0]["argv"][3:6] == ["2396", "--repo", "example/project"]
+    assert f"Codex owner: {THREAD_ID}" in gh_comments[0]["body"]
+    assert ding.main(["claim", "0"]) == 1
+    assert "claim takes a ticket" in capsys.readouterr().err
+
+
 def test_claim_outside_a_session_refuses(capsys):
     assert ding.main(["claim", "example/project#42"]) == 1
     assert "inside the executor's own session" in capsys.readouterr().err
@@ -687,6 +698,8 @@ def test_send_does_not_guess_from_when_one_session_holds_two_roles(tmp_path, mon
 
     assert ding.main(["send", "--role", "Designer", "--message", "hello"]) == ding.NO_LISTENER_EXIT
     assert [event["text"] for event in inbox.take(AGY_ID)] == ["hello"]
+    assert ding.main(["send", "--role", "Designer", "positional hi"]) == ding.NO_LISTENER_EXIT
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["positional hi"]
 
 
 def designer_watch(tmp_path, monkeypatch, collect=lambda *args, **kwargs: []):

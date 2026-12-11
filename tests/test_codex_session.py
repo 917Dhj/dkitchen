@@ -1750,6 +1750,57 @@ def test_name_search_fallback_keeps_global_candidates(monkeypatch, target):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("address", [
+    "uds:/tmp/cc-socks/1234.sock",
+    "bridge:session-abc",
+    "did:key:z6Mkexample",
+])
+def test_resolve_target_rejects_sendmessage_address(monkeypatch, address):
+    monkeypatch.setattr(ding, "socket_path", lambda *a: pytest.fail("must reject before socket lookup"))
+    with pytest.raises(ValueError, match="SendMessage address"):
+        ding.resolve_target(address, None, None)
+
+
+def test_resolve_target_caps_candidate_dump(monkeypatch):
+    many = [thread(f"019d79cf-2377-74a1-8c84-00000000{i:04x}", f"Session-{i}") for i in range(35)]
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(lambda method, params: {"data": many}))
+    with pytest.raises(ValueError, match="Found 0") as exc:
+        ding.resolve_target("Nonexistent", None, "/test.sock")
+    msg = str(exc.value)
+    assert "Session-0" in msg and "Session-19" in msg and "Session-20" not in msg
+    assert "... and 15 more" in msg
+
+
+def test_send_positional_message(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    monkeypatch.setattr(ding, "resolve_target", lambda *a, **k: THREAD_ID)
+    monkeypatch.setattr(ding, "socket_path", lambda explicit: "/s")
+    received = []
+    monkeypatch.setattr(ding, "deliver_message", lambda tid, msg, path, cid, **modes: (
+        received.append((tid, msg, modes)) or {"outcome": "started", "error": None}))
+
+    assert ding.main(["send", "#42", "positional hello"]) == 0
+    assert received[-1][:2] == (THREAD_ID, "positional hello")
+
+    assert ding.main(["send", "#42", "--from", "Orchestrator", "intermixed hi"]) == 0
+    assert received[-1][:2] == (THREAD_ID, "[from Orchestrator]\nintermixed hi")
+
+    assert ding.main(["send", "--issue", "42", "issue positional"]) == 0
+    assert received[-1][:2] == (THREAD_ID, "issue positional")
+
+    for bad_argv in [
+        ["send", "#42", "both", "--message", "dup"],
+        ["send", "--issue", "42", "both", "--message", "dup"],
+        ["send", "--issue", "42", "one", "two"],
+        ["send", "#42"],
+        ["send"],
+    ]:
+        with pytest.raises(SystemExit) as exc:
+            ding.main(bad_argv)
+        assert exc.value.code == 2
+
+
 @pytest.mark.parametrize("error", [FileNotFoundError("gh"), ValueError("bad JSON\nmore detail"),
                                   subprocess.TimeoutExpired(["gh"], 60)])
 def test_board_issue_failure_warns_and_still_succeeds(monkeypatch, capsys, error):
