@@ -6,12 +6,14 @@ import json
 import re
 import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from dkitchen import config, ding, night, orchestrate, refs, rule, watch
+from dkitchen import config, ding, github, night, orchestrate, refs, rule, ticket, watch
 
 
 CHINESE = """
@@ -115,6 +117,9 @@ BAD_CONFIGS = [
         ('keep_days = true', "nonnegative finite"),
         ('keep_days = "14"', "nonnegative finite"),
         ('keep_days = inf', "nonnegative finite"),
+        ('require = "progress"', "require must be a list"),
+        ('require = ["expect-hours"]', "require must be a list"),
+        ('require = ["progress", 1]', "require must be a list"),
         ('prefligth = ["python"]', "unknown keys"),
     ]),
     *((f"[watch]\nidle_minutes = {value}", r"\[watch\] idle_minutes must be a nonnegative finite number")
@@ -549,6 +554,594 @@ def test_merge_command_reaches_the_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(orchestrate, "call", fake_call([view(), (0, ""), view("MERGED")], calls))
     assert ding.main(["merge", "7", "abc"]) == 0
     assert calls[1][:3] == ("gh", "pr", "merge")
+
+
+def test_merge_refuses_hold_merge_label_on_pr_or_linked_ticket(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/r"')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    pr_held = json.loads(view()[1]) | {"labels": [{"name": "hold-merge"}]}
+    calls = []
+    monkeypatch.setattr(orchestrate, "call", fake_call([(0, json.dumps(pr_held))], calls))
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "hold label 'hold-merge'" in capsys.readouterr().err
+
+    pr_linked = json.loads(view(body="Closes #42")[1]) | {"labels": []}
+    calls = []
+    gh_router(monkeypatch, [
+        (("api", "repos/o/r", "issues/42"), json.dumps({"labels": [{"name": "hold-merge"}]})),
+        (("api", "repos/o/r"), json.dumps({"default_branch": "main"})),
+        (("pr", "view", "7"), json.dumps(pr_linked)),
+    ], calls)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "linked ticket #42 carries hold label 'hold-merge'" in capsys.readouterr().err
+
+
+def test_merge_refuses_post_review_actionable_ruling_unless_ack_ruling_and_ignores_record(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, CHINESE + '\n[merge]\nreview_check = "review"\n'
+                                '[rule]\nsignatures = ["总工程师："]\ntype_label = "类型"\n'
+                                'types = ["可执行", "建议，待用户决定", "记录"]\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    reviewed_at = "2026-12-07T21:31:31Z"
+    pr_open = json.loads(view(head="abc123", body="Fixes #42")[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", head="abc123", body="Fixes #42")[1]) | {"labels": []}
+    status_payload = json.dumps([{"sha": "abc123", "statuses": [
+        {"context": "review", "state": "success", "target_url": "https://r", "updated_at": reviewed_at}]}])
+
+    def run_merge(comments, extra_argv=()):
+        calls = []
+        pr_views = [json.dumps(pr_open), json.dumps(pr_merged)]
+
+        def fake_gh(cfg, *args):
+            calls.append(args)
+            joined = " ".join(args)
+            if args[:3] == ("gh", "pr", "view"):
+                return SimpleNamespace(returncode=0, stdout=pr_views.pop(0), stderr="")
+            if args == ("gh", "api", "repos/o/r"):
+                return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+            if "check-runs" in joined:
+                return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+            if "commits/abc123/status" in joined:
+                return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+            if "issues/42/comments" in joined:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([comments]), stderr="")
+            if "issues/42" in joined:
+                return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+            if args[:3] == ("gh", "pr", "merge"):
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            pytest.fail(f"unexpected call: {args}")
+
+        monkeypatch.setattr(orchestrate, "call", fake_gh)
+        monkeypatch.setattr(rule, "call", fake_gh)
+        return ding.main(["merge", "7", "abc", *extra_argv]), calls
+
+    actionable_post = {"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/c1",
+                       "body": "总工程师：合入前要改\n类型：可执行\n请补测试"}
+    record_post = {"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/c2",
+                   "body": "总工程师：备注\n类型：记录\n仅供参考"}
+    actionable_pre = {"created_at": "2026-12-07T21:00:00Z", "html_url": "https://r/c0",
+                      "body": "总工程师：早先裁定\n类型：可执行\n已处理"}
+
+    code, calls = run_merge([actionable_post])
+    assert code == 1 and "post-review actionable ruling" in capsys.readouterr().err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    code, calls = run_merge([actionable_post], ("--ack-ruling",))
+    assert code == 0 and any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    code, calls = run_merge([record_post, actionable_pre])
+    assert code == 0 and any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+
+def test_review_and_merge_support_cross_repo_override(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/kitchen"\n[merge]\nreview_check = "review"\n'
+                                'required_checks = ["hca-check"]\nrefresh = "false {pr}"\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    body = tmp_path / "review.md"
+    body.write_text("Looks good.", encoding="utf-8")
+    calls = []
+    sha = "abcdef0123456789"
+    monkeypatch.setattr(orchestrate, "call", fake_call([
+        (0, json.dumps({"headRefOid": sha})),
+        (0, '{"html_url":"https://github.com/o/other/pull/20#issuecomment-1"}'),
+        (0, "{}"),
+    ], calls))
+    assert ding.main(["review", "20", sha[:8], "pass", "--repo", "o/other", "--ticket", "42",
+                      "--body-file", str(body)]) == 0
+    assert calls[0][:6] == ("gh", "pr", "view", "20", "--repo", "o/other")
+    assert calls[1][2] == "repos/o/other/issues/20/comments"
+    assert calls[2][2] == f"repos/o/other/statuses/{sha}"
+
+    pr_open = json.loads(view(head=sha)[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", head=sha)[1]) | {"labels": []}
+    pr_views = [json.dumps(pr_open), json.dumps(pr_merged)]
+    merge_calls = []
+
+    def fake_merge_call(cfg, *args):
+        merge_calls.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=pr_views.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if f"commits/{sha}/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": sha, "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_merge_call)
+    assert ding.main(["merge", "20", sha[:8], "--repo", "o/other"]) == 0
+    err = capsys.readouterr().err
+    assert "skipping [merge] refresh for cross-repo o/other" in err
+    assert any(c[:6] == ("gh", "pr", "merge", "20", "--repo", "o/other") for c in merge_calls)
+
+    assert ding.main(["merge", "20", sha[:8], "--repo", "invalid-repo"]) == 1
+    assert "--repo must look like owner/name" in capsys.readouterr().err
+
+
+def test_linked_tickets_only_matches_explicit_directives_and_ticket_lines():
+    body = (
+        "Summary: see #999, related to #888, follow-up to o/r#777, prefixes #666, references #555.\n"
+        "Ticket #444 explains background; also https://github.com/o/r/issues/333 and Refs PR #222.\n"
+        "Ticket: see #111 for context.\n"
+        "Inline `Closes #101` should be ignored.\n"
+        "```\n"
+        "Fixes #102\n"
+        "票：#103\n"
+        "```\n"
+        "Closes #10. Also mentions #998.\n"
+        "Fixes o/other#20, #21 and https://github.com/a/b/issues/30\n"
+        "Resolves: #40\n"
+        "Refs #50\n"
+        "票：#60\n"
+        "母票：o/kitchen#70\n"
+        "- Ticket: #80, o/other#20\n"
+    )
+    assert orchestrate.linked_tickets(body, "o/target") == [
+        ("o/target", 10),
+        ("o/other", 20),
+        ("o/target", 21),
+        ("a/b", 30),
+        ("o/target", 40),
+        ("o/target", 50),
+        ("o/target", 60),
+        ("o/kitchen", 70),
+        ("o/target", 80),
+    ]
+
+
+def test_merge_ignores_prose_ticket_mentions_and_blocks_explicit_links_including_cross_repo(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/kitchen"')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+
+    # Prose mention of #999 must NOT trigger issue lookup or block merge.
+    pr_prose = json.loads(view(body="See #999 for background; related to o/kitchen#998.")[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", body=pr_prose["body"])[1]) | {"labels": []}
+    pr_views = [json.dumps(pr_prose), json.dumps(pr_merged)]
+    prose_calls = []
+
+    def fake_prose(cfg, *args):
+        prose_calls.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=pr_views.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/kitchen"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call (prose #999 should not be fetched): {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_prose)
+    assert ding.main(["merge", "7", "abc"]) == 0
+    assert any(c[:3] == ("gh", "pr", "merge") for c in prose_calls)
+    capsys.readouterr()
+
+    # Explicit directives and structured ticket lines DO block when the ticket has hold-merge.
+    for body_text in ("Closes #999", "Refs #999", "票：#999", "Ticket: #999", "母票：#999"):
+        pr_linked = json.loads(view(body=body_text)[1]) | {"labels": []}
+        calls = []
+        gh_router(monkeypatch, [
+            (("api", "repos/o/kitchen/issues/999"), json.dumps({"labels": [{"name": "hold-merge"}]})),
+            (("api", "repos/o/kitchen"), json.dumps({"default_branch": "main"})),
+            (("pr", "view", "7"), json.dumps(pr_linked)),
+        ], calls)
+        assert ding.main(["merge", "7", "abc"]) == 1, f"expected block for {body_text!r}"
+        assert "linked ticket #999 carries hold label 'hold-merge'" in capsys.readouterr().err
+        assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    # Cross-repo --repo binds bare #132 to o/other (not o/kitchen), respects explicit o/kitchen#42, and ignores prose #999.
+    pr_cross = json.loads(view(body="Fixes #132.\nRefs o/kitchen#42.\nSee #999 for background.")[1]) | {"labels": []}
+    cross_calls = []
+
+    def fake_cross_hold_other(cfg, *args):
+        cross_calls.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_cross), stderr="")
+        if args == ("gh", "api", "repos/o/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args == ("gh", "api", "repos/o/other/issues/132"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_cross_hold_other)
+    assert ding.main(["merge", "20", "abc", "--repo", "o/other"]) == 1
+    assert "linked ticket o/other#132 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert ("gh", "api", "repos/o/other/issues/132") in cross_calls
+    assert not any("repos/o/kitchen/issues/132" in " ".join(c) for c in cross_calls)
+
+    # When o/other#132 is clean, explicit o/kitchen#42 is still checked in o/kitchen and prose #999 is ignored.
+    cross_calls2 = []
+
+    def fake_cross_hold_kitchen(cfg, *args):
+        cross_calls2.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_cross), stderr="")
+        if args == ("gh", "api", "repos/o/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args == ("gh", "api", "repos/o/other/issues/132"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args == ("gh", "api", "repos/o/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_cross_hold_kitchen)
+    assert ding.main(["merge", "20", "abc", "--repo", "o/other"]) == 1
+    assert "linked ticket o/kitchen#42 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert not any("issues/999" in " ".join(c) for c in cross_calls2)
+
+
+def test_merge_refuses_cleanly_when_linked_ticket_lookup_fails(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/r"\n[merge]\nreview_check = "review"\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    reviewed_at = "2026-12-07T21:31:31Z"
+    pr_open = json.loads(view(head="abc123", body="Closes #42")[1]) | {"labels": []}
+    status_payload = json.dumps([{"sha": "abc123", "statuses": [
+        {"context": "review", "state": "success", "target_url": "https://r", "updated_at": reviewed_at}]}])
+
+    # 1. Issue lookup fails (HTTP 500) -> _check_hold_and_rulings returns refusal without raising, ding merge exits 1.
+    calls = []
+
+    def fake_issue_err(cfg, *args):
+        calls.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if "issues/42" in joined:
+            return SimpleNamespace(returncode=1, stdout="", stderr="gh: Internal Server Error (HTTP 500)")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_issue_err)
+    direct = orchestrate._check_hold_and_rulings(loaded, "o/r", pr_open, reviewed_at)
+    assert direct is not None and "cannot read linked ticket #42" in direct and "HTTP 500" in direct
+
+    assert ding.main(["merge", "7", "abc"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot read linked ticket #42" in err and "HTTP 500" in err and "merge refused" in err
+    assert "cannot read PR #7" not in err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    # 2. Malformed JSON on issue lookup -> refuses cleanly without traceback.
+    monkeypatch.setattr(orchestrate, "call", lambda cfg, *args: (
+        SimpleNamespace(returncode=0, stdout="not-json", stderr="") if "issues/42" in " ".join(args)
+        else fake_issue_err(cfg, *args)
+    ))
+    assert ding.main(["merge", "7", "abc"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot read linked ticket #42" in err and "merge refused" in err
+
+    # 3. Issue lookup succeeds, comments lookup fails -> refuses cleanly without traceback.
+    calls2 = []
+
+    def fake_comments_err(cfg, *args):
+        calls2.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if "issues/42/comments" in joined:
+            return SimpleNamespace(returncode=1, stdout="", stderr="gh: API rate limit exceeded (HTTP 403)")
+        if "issues/42" in joined:
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_comments_err)
+    monkeypatch.setattr(rule, "call", fake_comments_err)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot read comments on linked ticket #42" in err and "HTTP 403" in err and "merge refused" in err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls2)
+
+
+def test_merge_notices_when_post_review_ruling_check_is_skipped(tmp_path, monkeypatch, capsys):
+    pr_open = json.loads(view(head="abc123", body="Closes #42")[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", head="abc123", body="Closes #42")[1]) | {"labels": []}
+    loaded_no_rc = settings(tmp_path, 'repo = "o/r"\n')
+    loaded_rc = settings(tmp_path, 'repo = "o/r"\n[merge]\nreview_check = "review"\n')
+
+    # Case 1: [merge] review_check is not configured -> prints explicit skip notice on stderr.
+    monkeypatch.setattr(config, "load", lambda: loaded_no_rc)
+    views = [json.dumps(pr_open), json.dumps(pr_merged)]
+
+    def fake_no_rc(cfg, *args):
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=views.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args == ("gh", "api", "repos/o/r/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_no_rc)
+    assert ding.main(["merge", "7", "abc"]) == 0
+    err = capsys.readouterr().err
+    assert "post-review ruling check skipped" in err and "review_check" in err
+
+    # Case 2: [merge] review_check is configured, but status has no updated_at/created_at -> prints explicit skip notice.
+    monkeypatch.setattr(config, "load", lambda: loaded_rc)
+    views2 = [json.dumps(pr_open), json.dumps(pr_merged)]
+
+    def fake_no_ts(cfg, *args):
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=views2.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        if args == ("gh", "api", "repos/o/r/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_no_ts)
+    assert ding.main(["merge", "7", "abc"]) == 0
+    err = capsys.readouterr().err
+    assert "post-review ruling check skipped" in err and "updated_at" in err
+
+    # Case 3: With --ack-ruling, skip notice is suppressed since the caller explicitly acknowledged rulings.
+    views3 = [json.dumps(pr_open), json.dumps(pr_merged)]
+    monkeypatch.setattr(orchestrate, "call", lambda cfg, *args: (
+        SimpleNamespace(returncode=0, stdout=views3.pop(0), stderr="") if args[:3] == ("gh", "pr", "view")
+        else fake_no_ts(cfg, *args)
+    ))
+    assert ding.main(["merge", "7", "abc", "--ack-ruling"]) == 0
+    assert "post-review ruling check skipped" not in capsys.readouterr().err
+
+
+def test_repo_override_case_insensitive_same_repo_keeps_gates(tmp_path, monkeypatch, capsys):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    own_dir = tmp_path / "own"
+    own_dir.mkdir()
+    shared_cfg = settings(shared_dir, 'repo = "owner/kitchen"\ncode = "owner/code"\nshared = true\n'
+                                      '[merge]\nreview_check = "review"\n')
+    own_cfg = settings(own_dir, 'repo = "owner/repo"\n[merge]\nreview_check = "review"\n'
+                                'required_checks = ["ci"]\nrefresh = "false {pr}"\n')
+
+    # 1. Shared code repo: --repo with different casing matching config.code_repo() still refuses team merge and
+    #    still requires --ticket on ding review.
+    monkeypatch.setattr(config, "load", lambda: shared_cfg)
+    monkeypatch.setattr(orchestrate, "call", lambda *args: pytest.fail(f"unexpected gh call: {args}"))
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Code"]) == 1
+    assert "the team merges PRs in owner/code" in capsys.readouterr().err
+
+    body_file = tmp_path / "review.md"
+    body_file.write_text("Looks good.", encoding="utf-8")
+    assert ding.main(["review", "7", "abc", "pass", "--repo", "Owner/Code", "--body-file", str(body_file)]) == 1
+    assert "add --ticket N" in capsys.readouterr().err
+
+    # 2. Non-shared repo: --repo with different casing matching config.code_repo() still enforces required_checks
+    #    on merge and still refuses --ticket on review.
+    monkeypatch.setattr(config, "load", lambda: own_cfg)
+    assert ding.main(["review", "7", "abc", "pass", "--repo", "Owner/Repo", "--ticket", "42",
+                      "--body-file", str(body_file)]) == 1
+    assert "drop --ticket" in capsys.readouterr().err
+
+    pr_open = json.loads(view(head="abc123")[1]) | {"labels": []}
+    calls = []
+
+    def fake_missing_ci(cfg, *args):
+        calls.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/repo"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_missing_ci)
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Repo"]) == 1
+    err = capsys.readouterr().err
+    assert "check ci has not finished on abc123 (missing)" in err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    # When ci and review both pass on mixed-case --repo Owner/Repo, [merge] refresh still runs (not skipped).
+    def fake_ci_pass_then_refresh(cfg, *args):
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/repo"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"check_runs": [check_run()]}]), stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        if args == ("gh", "api", "repos/owner/repo/git/ref/heads/main"):
+            return SimpleNamespace(returncode=0, stdout='{"object":{"sha":"t1"}}', stderr="")
+        if args == ("false", "7"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="refresh ran")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_ci_pass_then_refresh)
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Repo"]) == 1
+    err = capsys.readouterr().err
+    assert "refresh exited 1" in err and "skipping [merge] refresh" not in err
+
+
+def test_linked_tickets_binds_ticket_lines_to_kitchen_repo_in_split_kitchen():
+    body = (
+        "票：#42\n"
+        "母票：#43, owner/other#7\n"
+        "- Ticket: #44\n"
+        "Issue: #45\n"
+        "Ticket: #46; Closes #95\n"
+        "Closes #99\n"
+        "Fixes #42\n"
+        "Refs Owner/Kitchen#42, #98\n"
+    )
+    assert orchestrate.linked_tickets(body, "owner/code", kitchen_repo="owner/kitchen") == [
+        ("owner/kitchen", 42),
+        ("owner/kitchen", 43),
+        ("owner/other", 7),
+        ("owner/kitchen", 44),
+        ("owner/kitchen", 45),
+        ("owner/kitchen", 46),
+        ("owner/code", 95),
+        ("owner/code", 99),
+        ("owner/code", 42),
+        ("owner/code", 98),
+    ]
+
+
+def test_merge_split_kitchen_binds_ticket_lines_to_kitchen_repo_and_directives_to_code_repo(
+    tmp_path, monkeypatch, capsys,
+):
+    loaded = settings(tmp_path, 'repo = "owner/kitchen"\ncode = "owner/code"\n'
+                                '[merge]\nreview_check = "review"\n'
+                                '[rule]\nsignatures = ["Designer: "]\ntype_label = "Type"\n'
+                                'types = ["actionable", "record"]\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    reviewed_at = "2026-12-07T21:31:31Z"
+    status_payload = json.dumps([{"sha": "abc123", "statuses": [
+        {"context": "review", "state": "success", "target_url": "https://r", "updated_at": reviewed_at}]}])
+    pr_body = "票：#42\nCloses #99"
+    pr_open = json.loads(view(head="abc123", body=pr_body)[1]) | {"labels": []}
+
+    # 1. Hold label on owner/kitchen#42 blocks merge; owner/code#42 is never queried.
+    calls1 = []
+
+    def fake_kitchen_hold(cfg, *args):
+        calls1.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/code"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_kitchen_hold)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "linked ticket owner/kitchen#42 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert ("gh", "api", "repos/owner/kitchen/issues/42") in calls1
+    assert not any("repos/owner/code/issues/42" in " ".join(c) for c in calls1)
+
+    # 2. With mixed-case same-repo --repo Owner/Code: owner/kitchen#42 is clean, Closes #99 resolves to owner/code#99.
+    calls2 = []
+
+    def fake_code_hold(cfg, *args):
+        calls2.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/code"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args == ("gh", "api", "repos/owner/code/issues/99"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_code_hold)
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Code"]) == 1
+    assert "linked ticket #99 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert ("gh", "api", "repos/owner/kitchen/issues/42") in calls2
+    assert ("gh", "api", "repos/owner/code/issues/99") in calls2
+
+    # 3. Post-review actionable ruling on owner/kitchen#42 is read from kitchen repo and blocks merge.
+    ruling = {"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/c1",
+              "body": "Designer: hold up\nType: actionable\nAdd a test."}
+
+    def fake_kitchen_ruling(cfg, *args):
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/code"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args == ("gh", "api", "repos/owner/code/issues/99"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if "repos/owner/kitchen/issues/42/comments" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([[ruling]]), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_kitchen_ruling)
+    monkeypatch.setattr(rule, "call", fake_kitchen_ruling)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "linked ticket owner/kitchen#42 has 1 post-review actionable ruling" in capsys.readouterr().err
+
+    # 4. Genuinely cross-repo --repo owner/other binds bare Issue: #132 to owner/other (not owner/kitchen).
+    pr_other = json.loads(view(head="abc123", body="Issue: #132\nTicket: owner/kitchen#42")[1]) | {"labels": []}
+    calls4 = []
+
+    def fake_cross_other(cfg, *args):
+        calls4.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_other), stderr="")
+        if args == ("gh", "api", "repos/owner/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/other/issues/132"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_cross_other)
+    assert ding.main(["merge", "20", "abc", "--repo", "owner/other"]) == 1
+    assert "linked ticket owner/other#132 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert not any("repos/owner/kitchen/issues/132" in " ".join(c) for c in calls4)
 
 
 def test_log_needs_a_ticket(tmp_path, capsys):
@@ -1035,6 +1628,92 @@ def test_check_refs_command_reports_and_exits_nonzero_on_findings(tree, capsys):
     assert "checked 1 references (1 file:line): 1 wrong, 0 not checked" in captured.err
 
 
+@pytest.fixture
+def ticket_draft(tree, tmp_path, monkeypatch):
+    """`ding ticket` run offline from a repo whose gh calls are doubles."""
+    (tmp_path / config.FILE).write_text('repo = "o/r"\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    state = SimpleNamespace(calls=[], gh=[], draft=tmp_path / "ticket.md")
+
+    def run(text, *options, responses=((0, "https://github.com/o/r/issues/7\n"),)):
+        state.draft.write_text(text, encoding="utf-8")
+        monkeypatch.setattr(ticket, "call", fake_call(list(responses), state.calls))
+        monkeypatch.setattr(ding, "gh_json", lambda arguments: state.gh.append(arguments) or (
+            {"number": 8, "id": 800} if arguments[1] == "repos/o/r/issues" else {}))
+        return ding.main(["ticket", str(state.draft), "--title", "Add it", "--root", str(tree), "--offline", *options])
+
+    return state, run
+
+
+def test_ticket_posts_a_draft_whose_references_hold(ticket_draft, capsys):
+    state, run = ticket_draft
+    assert run("Do it in `pkg/work.py:9` holds `Ledger`\n") == 0
+    assert state.calls == [("gh", "issue", "create", "--repo", "o/r", "--title", "Add it", "--body-file",
+                            str(state.draft))]
+    assert capsys.readouterr().out == "https://github.com/o/r/issues/7\n"
+
+
+def test_ticket_refuses_a_wrong_reference_and_creates_nothing(ticket_draft, capsys):
+    state, run = ticket_draft
+    assert run("`pkg/work.py:6` holds `Ledger`\n") == 1
+    err = capsys.readouterr().err
+    assert "wrong: line 1 `pkg/work.py:6`" in err and "Nothing posted" in err
+    assert state.calls == [] and state.gh == []
+    assert run("`pkg/work.py:6` holds `Ledger`\n", "--parent", "5") == 1
+    assert state.calls == [] and state.gh == []
+
+
+def test_ticket_refuses_an_empty_draft_and_reports_a_gh_failure(ticket_draft, capsys):
+    state, run = ticket_draft
+    assert run("\n") == 1 and "is empty" in capsys.readouterr().err and state.calls == []
+    assert run("plain text\n", responses=((1, ""),)) == 1
+    assert "gh issue create failed: boom" in capsys.readouterr().err
+
+
+def test_ticket_parent_opens_a_sub_ticket_with_the_parent_line(ticket_draft, capsys):
+    state, run = ticket_draft
+    assert run("Do it in `pkg/work.py:9` holds `Ledger`\n", "--parent", "5") == 0
+    assert state.calls == []
+    assert state.gh[0][-4:] == ["-f", "title=Add it", "-f", "body=Parent: #5\n\nDo it in `pkg/work.py:9` holds `Ledger`\n"]
+    assert state.gh[1] == ["api", "repos/o/r/issues/5/sub_issues", "-X", "POST", "-F", "sub_issue_id=800"]
+    assert capsys.readouterr().out == "https://github.com/o/r/issues/8\n"
+
+
+def test_ticket_show_recent_is_opt_in(ticket_draft, monkeypatch, capsys):
+    from dkitchen import ticket
+    state, _ = ticket_draft
+    recent_calls = []
+    recent = [
+        {"number": 2527, "title": "Sibling upload task", "updated_at": "2026-12-10T10:00:00Z"},
+        {"number": 5, "title": "Parent ticket", "updated_at": "2026-12-10T09:00:00Z"},
+    ]
+    monkeypatch.setattr(ding, "recent_open_issues", lambda repo, *, hours=24: (
+        recent_calls.append((repo, hours)) or recent))
+    monkeypatch.setattr(refs, "check_refs", lambda args, emit_json=False: 0)
+    monkeypatch.setattr(ticket, "call", fake_call([(0, "https://github.com/o/r/issues/7\n"),
+                                                   (0, "https://github.com/o/r/issues/8\n"),
+                                                   (0, "https://github.com/o/r/issues/9\n")], state.calls))
+    state.draft.write_text("Plain body\n", encoding="utf-8")
+
+    # Default `ding ticket` does NOT query recent open issues.
+    assert ding.main(["ticket", str(state.draft), "--title", "Default task"]) == 0
+    assert recent_calls == []
+    assert "recent open issues" not in capsys.readouterr().err
+
+    # Opt-in `--show-recent` prints 24h open issues on stderr.
+    assert ding.main(["ticket", str(state.draft), "--title", "Recent task", "--show-recent"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "https://github.com/o/r/issues/8\n"
+    assert recent_calls == [("o/r", 24)]
+    assert "recent open issues in o/r (last 24h):" in captured.err
+    assert "#2527 Sibling upload task" in captured.err
+
+    # `--offline` skips recent open issues even with `--show-recent`.
+    assert ding.main(["ticket", str(state.draft), "--title", "Offline task", "--show-recent", "--offline"]) == 0
+    assert len(recent_calls) == 1
+    assert "recent open issues" not in capsys.readouterr().err
+
+
 GITHUB = {
     "repos/o/r/issues/433": {"number": 433},
     "repos/o/r/issues/543": {"number": 543, "pull_request": {}},
@@ -1388,6 +2067,9 @@ def test_launch_config_preserves_argv_and_defaults(tmp_path):
     assert loaded.launch.preflight_timeout == 300
     assert loaded.launch.keep_days == 14
     assert settings(tmp_path, "[launch]\nkeep_days = 0").launch.keep_days == 0
+    assert loaded.launch.require == ()
+    assert settings(tmp_path, '[launch]\nrequire = ["progress", "expect_hours"]').launch.require == (
+        "progress", "expect_hours")
 
 
 @pytest.mark.parametrize("text", [None, CHINESE])
@@ -1492,6 +2174,44 @@ def test_watch_reads_seen_list_from_older_state(tmp_path, monkeypatch, capsys):
     assert ding.main(["watch", "--state", str(state), "--interval", "0", "--settle", "0"]) == 0
     out = capsys.readouterr().out
     assert "#27 User comment" in out and "#26 User comment" not in out
+
+
+@pytest.mark.parametrize("action", [None, "pr_wakes", "finished_waits", "closable_tickets",
+                                    "stalled_jobs", "overrun_jobs"])
+def test_watch_settles_only_without_an_actionable_item(idle_ticket, monkeypatch, capsys, action):
+    loaded, clock = idle_ticket.config, idle_ticket.clock
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "stale", lambda *args: [])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    for name in ("unanswered_design", "unrouted_waits", "missing_waiters", "unread_roles"):
+        monkeypatch.setattr(watch, name, lambda *args: [])
+    monkeypatch.setattr(ding, "registered_runs", lambda: [])
+    marker = ("2026-10-28T12:00:00Z", "Action ready", "action-key")
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([marker] if action == "pr_wakes" else [], {}))
+    for name in ("finished_waits", "closable_tickets", "stalled_jobs", "overrun_jobs"):
+        monkeypatch.setattr(watch, name, lambda *args, name=name: [marker] if action == name else [])
+    reads, sleeps = [], []
+
+    def collect(*args, **kwargs):
+        reads.append((clock.moment, watch.CACHE_TTL.get()))
+        return [(watch.now(), "User comment" if len(reads) == 1 else "Fresh user comment", True)]
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock.moment += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(watch, "collect", collect)
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    state = loaded.root / "watch-settle.json"
+    assert ding.main(["watch", "--state", str(state), "--settle", "600"]) == 0
+    assert sleeps == ([600] if action is None else [])
+    assert [ttl for _, ttl in reads] == [24, 0]
+    assert reads[1][0] - reads[0][0] == timedelta(seconds=600 if action is None else 0)
+    out = capsys.readouterr().out
+    assert out.count("Fresh user comment") == 1
+    assert ("Action ready" in out) is (action is not None)
+    assert json.loads(state.read_text())["since"] == watch.now()
 
 
 @pytest.mark.parametrize("recover", [True, False])
@@ -2880,7 +3600,7 @@ def test_pr_watch_persists_deduplication_and_new_head_wakes(review_pr, monkeypat
     monkeypatch.setattr(watch, 'idle', lambda *args: ([], {}))
     monkeypatch.setattr(watch.time, 'sleep', lambda seconds: None)
     path = ticket.config.root / 'prs.json'
-    args = ['watch', '--state', str(path), '--settle', '0'] + (['--for', target] if target else [])
+    args = ['watch', '--state', str(path), '--interval', '0', '--settle', '0'] + (['--for', target] if target else [])
     assert ding.main(args) == 0
     assert json.loads(path.read_text())['pr_reported'] == [f'7:abc123:{expected}']
     monkeypatch.setattr(watch, 'collect', lambda *args, **kwargs: [(watch.now(), 'other event', True)])
@@ -2958,6 +3678,7 @@ def test_unrouted_watch_persists_once_per_comment(idle_ticket, monkeypatch, caps
     assert ding.main(args) == 0
     assert capsys.readouterr().out.count('unrouted wait') == 1
     ticket.last['id'] = 2602
+    ticket.clock.moment += timedelta(minutes=16)
     assert ding.main(args) == 0
     assert json.loads(path.read_text())['unrouted_reported'] == [2601, 2602]
 
@@ -3166,6 +3887,42 @@ def test_a_wait_on_another_tickets_merged_pr_keeps_its_rows_and_says_so(verifier
     assert ding.main(["waits", "--json"]) == 0
     [row] = json.loads(capsys.readouterr().out)
     assert row["role"] == "总编排" and row["summary"].endswith("(PR #31 merged)")
+
+
+def test_compound_wait_drops_merged_own_pr_clause_and_keeps_live_clauses(verifier_wait, monkeypatch, capsys):
+    verifier_wait.last["body"] = executor("状态: 阻塞\n在等: 核查审 PR #31；总编排合 PR #32\n关键数字: 0\n下一步: 等")
+    pr_states(monkeypatch, {31: MERGED, 32: {"state": "open", "labels": []}})
+    assert ding.main(["waits", "--json"]) == 0
+    assert [item["role"] for item in json.loads(capsys.readouterr().out)] == ["总编排"]
+
+    verifier_wait.last["body"] = executor("状态: 阻塞\n在等: 核查审 PR #31；总设计确认方案\n关键数字: 0\n下一步: 等")
+    assert ding.main(["waits", "--json"]) == 0
+    assert [item["role"] for item in json.loads(capsys.readouterr().out)] == ["总设计"]
+
+
+def test_waits_flags_unclosed_done_tickets_after_24h_under_stalled(stalled_line, capsys):
+    ticket = stalled_line
+    ticket.pulls = []
+    # 30 hours old: newer than 48h in-progress stalled threshold, older than 24h done threshold.
+    recent_done = "2026-10-27T06:00:00Z"
+    ticket.issues[0]["updated_at"] = recent_done
+    ticket.issues[0]["labels"] = [{"name": "status:done"}]
+    ticket.last.update(created_at=recent_done, updated_at=recent_done,
+                       body=executor("状态: 完成\n在等: 无\n关键数字: 1\n下一步: 关票"))
+    assert ding.main(["waits"]) == 0
+    out = capsys.readouterr().out
+    assert "stalled:" in out and "#26 stalled, not updated for 30 hours: done (unclosed):" in out
+    assert ding.main(["waits", "--json"]) == 0
+    [item] = json.loads(capsys.readouterr().out)
+    assert item["kind"] == "stalled" and item["ticket"] == 26 and item["summary"].startswith("done (unclosed):")
+    # Under 24h is not yet flagged as zombie done.
+    ticket.issues[0]["updated_at"] = "2026-10-28T00:00:00Z"
+    assert ding.main(["waits"]) == 0
+    assert "stalled:" not in capsys.readouterr().out
+    # --stalled-hours 0 disables it too.
+    ticket.issues[0]["updated_at"] = recent_done
+    assert ding.main(["waits", "--stalled-hours", "0"]) == 0
+    assert "stalled:" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("prs, kept", [({31: MERGED}, False), ({31: OTHER}, True)])
@@ -3397,6 +4154,7 @@ FIRST, SECOND = "local_11111111-aaaa", "local_22222222-bbbb"
 
 def as_session(monkeypatch, session):
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
     if session is None:
         monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID", raising=False)
     else:
@@ -3417,7 +4175,8 @@ def test_role_take_records_the_caller_and_resolves_aliases(tmp_path, monkeypatch
         assert role_main(tmp_path, monkeypatch, name) == 0
         assert capsys.readouterr().out == f"{FIRST}\n"
     assert role_main(tmp_path, monkeypatch) == 0
-    assert capsys.readouterr().out.startswith(f"总设计师\tclaude\t{FIRST}\t")
+    fields = capsys.readouterr().out.strip().split("\t")
+    assert fields[:4] == ["总设计师", "claude", FIRST, "no-waiter"] and len(fields) == 5
 
 
 def test_second_take_replaces_the_holder_and_keeps_the_first_as_previous(tmp_path, monkeypatch, capsys):
@@ -3515,7 +4274,7 @@ def test_watch_without_a_holder_or_session_runs_and_warns_once(tmp_path, monkeyp
         return [(watch.now(), "matching comment", True)] if len(calls) > 3 else []
     assert role_watch(tmp_path, monkeypatch, collect=collect) == 0
     err = capsys.readouterr().err
-    assert err.count("nobody has taken 总设计师" if session else "no Claude Code or Codex session id") == 1
+    assert err.count("nobody has taken 总设计师" if session else "no Claude Code, Antigravity (agy), or Codex session id") == 1
 
 
 ROLES_TOML = '[{}]\ndesigner = "总设计师"\nverifier = "核查"\nseparator = "："\n[{}.aliases]\n"总设计师" = ["总设计"]\n'
@@ -3547,58 +4306,51 @@ def test_stations_and_roles_together_are_refused(tmp_path):
         config.load(tmp_path)
 
 
-def fake_process(tmp_path, monkeypatch, pid, start, *, session=FIRST, record_start=None, socket=True):
-    """A Claude Code process record for `session`, and a /proc entry for `pid` started at `start` (None: not running)."""
-    from dkitchen import roles
-    proc = tmp_path / "proc"
-    monkeypatch.setattr(roles, "PROC", proc)
-    if start is not None:
-        (proc / str(pid)).mkdir(parents=True)
-        (proc / str(pid) / "stat").write_text(f"{pid} (claude code) S " + " ".join(["0"] * 18 + [start] + ["0"] * 5))
-    sessions = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
-    sessions.mkdir(parents=True, exist_ok=True)
-    path = tmp_path / f"{pid}.sock"
-    if socket:
-        path.touch()
-    (sessions / f"{pid}.json").write_text(json.dumps({
-        "pid": pid, "procStart": record_start or start or "1", "hostSessionId": session,
-        "messagingSocketPath": str(path)}))
-    return f"uds:{path}"
-
-
-def test_role_to_prints_the_socket_of_the_one_live_process(tmp_path, monkeypatch, capsys):
+def test_role_to_prints_inbox_targets_for_claude_and_agy_and_lists_waiter_status(tmp_path, monkeypatch, capsys):
+    import fcntl
+    from dkitchen import inbox
+    agy_id = "22222222-3333-4444-8555-666666666666"
     take_role(tmp_path, monkeypatch, FIRST)
-    fake_process(tmp_path, monkeypatch, 11, None)
-    fake_process(tmp_path, monkeypatch, 12, "500", record_start="400")
-    live = fake_process(tmp_path, monkeypatch, 13, "600")
-    fake_process(tmp_path, monkeypatch, 14, "700", session=SECOND)
     capsys.readouterr()
     assert role_main(tmp_path, monkeypatch, "总设计", "--to") == 0
-    assert capsys.readouterr().out == f"{live}\n"
+    assert capsys.readouterr().out == f"claude:{FIRST}\n"
     assert role_main(tmp_path, monkeypatch, "总设计") == 0
     assert capsys.readouterr().out == f"{FIRST}\n"
 
-
-@pytest.mark.parametrize("live", [0, 2])
-def test_role_to_refuses_without_exactly_one_live_process(tmp_path, monkeypatch, capsys, live):
-    take_role(tmp_path, monkeypatch, FIRST)
-    fake_process(tmp_path, monkeypatch, 20, None)
-    addresses = [fake_process(tmp_path, monkeypatch, 21 + index, str(900 + index)) for index in range(live)]
+    as_session(monkeypatch, None)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", agy_id)
+    assert role_main(tmp_path, monkeypatch, "take", "Verifier") == 0
     capsys.readouterr()
-    assert role_main(tmp_path, monkeypatch, "总设计师", "--to") == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    if live:
-        assert "2 live Claude Code processes" in captured.err and all(item in captured.err for item in addresses)
-    else:
-        assert f"总设计师 is held by {FIRST}, but no live Claude Code process has it on this host" in captured.err
+    assert role_main(tmp_path, monkeypatch, "Verifier", "--to") == 0
+    assert capsys.readouterr().out == f"agy:{agy_id}\n"
+
+    # Hold the agy session's inbox lock to verify `waiting` vs `no-waiter` in `ding role` listing.
+    _, lock, _ = inbox.paths(agy_id)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        assert role_main(tmp_path, monkeypatch) == 0
+        lines = {row.split("\t")[0]: row.split("\t") for row in capsys.readouterr().out.splitlines()}
+    assert lines["总设计师"][:4] == ["总设计师", "claude", FIRST, "no-waiter"]
+    assert lines["Verifier"][:4] == ["Verifier", "agy", agy_id, "waiting"]
 
 
-def test_role_to_refuses_a_live_process_without_its_socket(tmp_path, monkeypatch, capsys):
+def test_role_handover_between_claude_and_agy_stops_old_watch(tmp_path, monkeypatch, capsys):
+    agy_id = "33333333-4444-4555-8666-777777777777"
     take_role(tmp_path, monkeypatch, FIRST)
-    fake_process(tmp_path, monkeypatch, 30, "100", socket=False)
-    assert role_main(tmp_path, monkeypatch, "总设计", "--to") == 1
-    assert "has no socket" in capsys.readouterr().err
+    polls = []
+
+    def collect(*args, **kwargs):
+        if not polls:
+            as_session(monkeypatch, None)
+            monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", agy_id)
+            assert role_main(tmp_path, monkeypatch, "take", "总设计师") == 0
+            as_session(monkeypatch, FIRST)
+        polls.append(1)
+        return []
+
+    assert role_watch(tmp_path, monkeypatch, collect=collect) == 3
+    assert f"role 总设计师 is held by {agy_id} since" in capsys.readouterr().out
 
 
 def test_role_to_prints_a_codex_holders_thread_id(tmp_path, monkeypatch, capsys):
@@ -3609,11 +4361,28 @@ def test_role_to_prints_a_codex_holders_thread_id(tmp_path, monkeypatch, capsys)
     capsys.readouterr()
     assert role_main(tmp_path, monkeypatch, "总设计", "--to") == 0
     assert capsys.readouterr().out == f"{thread}\n"
+    assert role_main(tmp_path, monkeypatch) == 0
+    assert capsys.readouterr().out.strip().split("\t")[:4] == ["总设计师", "codex", thread, "codex"]
 
 
 def test_role_to_without_a_holder_exits_nonzero(tmp_path, monkeypatch, capsys):
     assert role_main(tmp_path, monkeypatch, "Verifier", "--to") == 1
     assert "nobody has taken Verifier" in capsys.readouterr().err
+
+
+def test_rule_notify_role_delivers_to_standing_role_and_fails_before_posting_when_missing(ruling, monkeypatch, capsys):
+    agy_id = "44444444-5555-4666-8777-888888888888"
+    assert ruling.run([], "--notify-role", "总编排") == 1
+    assert "nobody has taken 总编排" in capsys.readouterr().err
+    assert ruling.calls == [] and ruling.sends == []
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", agy_id)
+    assert ding.main(["role", "take", "总编排"]) == 0
+    capsys.readouterr()
+
+    assert ruling.run([comment_pages(), (0, URL + "\n")], "--notify-role", "总编排") == 0
+    assert len(ruling.calls) == 2
+    assert ruling.sends and ruling.sends[0][1] == f"agy:{agy_id}"
 
 
 # A kitchen in its own repo, apart from the code repo
@@ -4287,7 +5056,7 @@ def waiting_board(tmp_path, monkeypatch):
 
     def gh(path):
         state.calls.append(path)
-        if "/issues/comments?since" in path:
+        if "/issues/comments?" in path:
             return state.recent if "page=1" in path else []
         if "/issues/events?" in path:
             return state.events if "page=1" in path else []
@@ -4481,7 +5250,7 @@ def test_the_comment_and_event_listings_are_fetched_once_per_poll(waiting_board)
     finally:
         watch.RECENT.reset(token)
     assert len([call for call in waiting_board.calls
-                if "/issues/comments?since" in call or "/issues/events?" in call]) == 2
+                if "/issues/comments?" in call or "/issues/events?" in call]) == 2
 
 
 THREAD = "00000000-0000-4000-8000-000000000001"
@@ -4699,7 +5468,7 @@ def test_the_watch_reports_each_job_once_and_not_again_after_a_restart(jobs, mon
     with pytest.raises(Stop):
         ding.main(arguments)
     assert "no progress" not in capsys.readouterr().out
-    assert len(jobs.asks) == 2
+    assert len(jobs.asks) == 1
 
 
 def test_a_role_watch_never_checks_jobs(jobs, monkeypatch):
@@ -4720,3 +5489,2078 @@ def test_the_estimate_is_recorded_in_the_registry_and_must_be_positive(jobs):
     assert [run["expect_hours"] for run in ding.registered_runs()] == [1.5]
     with pytest.raises(SystemExit):
         ding.main(["launch", "x", "--expect-hours", "0", "--", "true"])
+
+
+CLOSE_OK = "OK to close"
+
+
+@pytest.fixture
+def closing(tmp_path, monkeypatch):
+    """A kitchen repo o/r with `[status] close_ok` set and open tickets #40 and #41; comments are posted by hand."""
+    loaded = config.Config(root=tmp_path, repo="o/r", status=config.Status(close_ok=CLOSE_OK))
+    state = SimpleNamespace(config=loaded, comments={40: [], 41: []}, open=[40, 41], recent=[], calls=[], pulls=set())
+
+    def post(number, body, at="2026-10-14T09:00:00Z"):
+        item = {"id": 5000 + sum(map(len, state.comments.values())), "body": body, "created_at": at, "updated_at": at,
+                "issue_url": f"https://api.github.com/repos/o/r/issues/{number}"}
+        item["html_url"] = f"https://github.com/o/r/issues/{number}#issuecomment-{item['id']}"
+        state.comments[number].append(item)
+        state.recent.append(item)
+        return item
+
+    def gh(path):
+        state.calls.append(path)
+        if "/issues/comments?" in path:
+            return state.recent if "page=1" in path else []
+        if "/issues/events?" in path:
+            return []
+        if "/issues?state=open" in path:
+            return [{"number": n, "comments": len(state.comments[n]), "labels": [], "updated_at": "2026-10-14T09:00:00Z"}
+                    for n in state.open]
+        if match := re.search(r"/issues/(\d+)/comments\?", path):
+            return list(state.comments[int(match[1])])
+        if match := re.fullmatch(r"repos/o/r/issues/(\d+)", path):
+            number = int(match[1])
+            return {"number": number, "state": "open" if number in state.open else "closed",
+                    "comments": len(state.comments[number]), "body": "",
+                    **({"pull_request": {}} if number in state.pulls else {})}
+        return []
+
+    monkeypatch.setattr(watch, "gh", gh)
+    state.post = post
+    return state
+
+
+def closable(state, reported=(), checked=None):
+    return watch.closable_tickets(state.config, "o/r", SINCE, set(reported), set() if checked is None else checked, set())
+
+
+def test_close_ok_is_off_by_default_and_must_be_one_line(tmp_path):
+    assert settings(tmp_path).status.close_ok is None
+    assert settings(tmp_path, f'[status]\nclose_ok = " {CLOSE_OK} "\n').status.close_ok == CLOSE_OK
+    for value in ('""', '"a\\nb"', "3"):
+        with pytest.raises(ValueError, match=r"\[status\] close_ok must be one nonempty line"):
+            settings(tmp_path, f"[status]\nclose_ok = {value}\n")
+
+
+def test_a_designer_comment_with_the_phrase_wakes_once_with_its_link(closing):
+    item = closing.post(40, f"Designer: accepted. {CLOSE_OK}.")
+    [(_, line, key)] = closable(closing)
+    assert line == f"#40 is ready to close: the designer wrote {CLOSE_OK!r} {item['html_url']}"
+    assert key == str(item["id"])
+    calls = len(closing.calls)
+    assert closable(closing, reported={key}) == []
+    assert len(closing.calls) == calls + 1  # the comment listing is shared with the poll; no ticket read for a reported one
+
+
+def test_only_the_designers_comments_count(closing):
+    closing.post(40, executor(f"Status: done\nWaiting on: none\nKey numbers: 1\nNext: {CLOSE_OK}"))
+    closing.post(40, f"User: {CLOSE_OK}")
+    closing.post(41, f"Verifier: {CLOSE_OK}")
+    closing.post(41, f"I think we can say: {CLOSE_OK}")
+    assert closable(closing) == []
+    assert [call for call in closing.calls if re.fullmatch(r"repos/o/r/issues/\d+", call)] == []
+
+
+def test_a_later_designer_comment_without_the_phrase_withdraws_it(closing):
+    closing.post(40, f"Designer: {CLOSE_OK}", at="2026-10-14T09:00:00Z")
+    closing.post(40, "Designer: one more check first", at="2026-10-14T10:00:00Z")
+    assert closable(closing) == []
+
+
+def test_a_closed_ticket_or_a_pr_is_not_reported_and_not_read_again(closing):
+    closing.open.remove(40)
+    closing.pulls.add(41)
+    closing.post(40, f"Designer: {CLOSE_OK}")
+    closing.post(41, f"Designer: {CLOSE_OK}")
+    checked = set()
+    assert closable(closing, checked=checked) == []
+    assert len(checked) == 2
+    before = len(closing.calls)
+    assert closable(closing, checked=checked) == []
+    assert not any(re.fullmatch(r"repos/o/r/issues/\d+", call) for call in closing.calls[before:])
+
+
+def test_without_the_setting_nothing_is_read(closing):
+    from dataclasses import replace
+    closing.post(40, f"Designer: {CLOSE_OK}")
+    closing.config = replace(closing.config, status=config.Status())
+    assert closable(closing) == [] and closing.calls == []
+
+
+def test_the_phrase_matches_in_the_designers_own_words_and_width(tmp_path, monkeypatch):
+    loaded = settings(tmp_path, CHINESE.replace('none = "无"', 'none = "无"\nclose_ok = "总编排可以关票"'))
+    assert watch.clears_ticket("总设计：验收通过，总编排可以关票。", loaded)
+    assert not watch.clears_ticket("总编排：总编排可以关票", loaded)
+    assert not watch.clears_ticket("总设计：验收通过", loaded)
+
+
+def test_the_orchestrator_watch_reports_a_cleared_ticket_once_across_restarts(closing, tmp_path, monkeypatch, capsys):
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}")
+    closing.post(41, executor("Status: blocked\nWaiting on: User\nKey numbers: 1\nNext: wait"))  # wakes every run
+    state = tmp_path / "watch.json"
+    out = run_watch(closing, state, monkeypatch, capsys)
+    assert out.count("#40 is ready to close") == 1
+    saved = json.loads(state.read_text())
+    assert len(saved["close_reported"]) == 1
+    state.write_text(json.dumps({**saved, "since": SINCE, "seen": []}))
+    assert "ready to close" not in run_watch(closing, state, monkeypatch, capsys)
+
+
+def test_a_role_watch_never_checks_for_cleared_tickets(closing, monkeypatch, tmp_path):
+    closing.post(40, f"Designer: {CLOSE_OK}")
+    monkeypatch.setattr(config, "load", lambda: closing.config)
+    monkeypatch.setattr(watch, "closable_tickets", lambda *args: pytest.fail("--for must not check"))
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: [(watch.now(), "fixture", True)])
+    assert ding.main(["watch", "--for", "Designer", "--state", str(tmp_path / "role.json"),
+                      "--since", SINCE, "--settle", "0"]) == 0
+
+
+WAITING_BARE = executor("Status: waiting on design\nWaiting on: a ruling\nKey numbers: 1\nNext: wait")
+
+
+def test_the_backstop_skips_a_ticket_the_designer_cleared_before_the_executor_asked(closing):
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}", at="2026-10-14T08:00:00Z")
+    closing.post(40, WAITING_BARE, at="2026-10-14T09:00:00Z")
+    closing.post(41, "Designer: accepted", at="2026-10-14T08:00:00Z")
+    closing.post(41, WAITING_BARE, at="2026-10-14T09:00:00Z")
+    assert [item[1].split()[0] for item in watch.unanswered_design(closing.config, "o/r", set(), set())] == ["#41"]
+
+
+def test_the_backstop_still_reports_a_ticket_that_names_the_designer_after_clearing(closing):
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}", at="2026-10-14T08:00:00Z")
+    closing.post(40, executor("Status: waiting on design\nWaiting on: Designer\nKey numbers: 1\nNext: wait"))
+    assert len(watch.unanswered_design(closing.config, "o/r", set(), set())) == 1
+
+
+def test_the_backstop_without_the_setting_reports_it_and_reads_no_extra(closing):
+    from dataclasses import replace
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}", at="2026-10-14T08:00:00Z")
+    closing.post(40, WAITING_BARE, at="2026-10-14T09:00:00Z")
+    config_off = replace(closing.config, status=config.Status())
+    assert len(watch.unanswered_design(config_off, "o/r", set(), set())) == 1
+
+
+def test_a_cleared_ticket_does_not_wake_the_designers_watch_for_a_bare_waiting_on_design(closing):
+    closing.post(40, f"Designer: accepted. {CLOSE_OK}", at="2026-10-14T08:00:00Z")
+    closing.post(41, "Designer: accepted", at="2026-10-14T08:00:00Z")
+    token = watch.RECENT.set({})
+    try:
+        for number, wakes in ((40, False), (41, True)):
+            assert watch.role_wakes(WAITING_BARE, "Designer", closing.config, lambda: "",
+                                    lambda: watch.designer_cleared(closing.config, "o/r", number)) is wakes
+    finally:
+        watch.RECENT.reset(token)
+
+
+def test_design_request_asks_for_the_cleared_check_only_for_the_fallback(closing):
+    asked = []
+    def cleared():
+        asked.append(1)
+        return False
+    named = executor("Status: waiting on design\nWaiting on: Designer\nKey numbers: 1\nNext: wait")
+    assert watch.design_request(named, closing.config, "", cleared) == ["Designer"]
+    assert asked == []
+    assert watch.design_request(WAITING_BARE, closing.config, "", cleared) == ["Designer"]
+    assert asked == [1]
+
+
+def test_the_board_marks_open_tickets_the_designer_cleared(closing, tmp_path, monkeypatch, capsys):
+    thread = "00000000-0000-4000-8000-000000000042"
+    with ding.registered_run(thread, tmp_path / "missing.jsonl"):
+        pass
+    views = {40: {"state": "OPEN", "comments": [{"body": f"Designer: {CLOSE_OK}"}, {"body": "Executor: noted"}]},
+             41: {"state": "CLOSED", "comments": [{"body": f"Designer: {CLOSE_OK}"}]},
+             42: {"state": "OPEN", "comments": [{"body": f"Designer: {CLOSE_OK}"}, {"body": "Designer: wait"}]}}
+    asked = []
+    def gh_json(arguments):
+        asked.append(int(arguments[2]))
+        return views[int(arguments[2])]
+    monkeypatch.setattr(ding, "app_server", lambda path: (_ for _ in ()).throw(OSError("offline")))
+    monkeypatch.setattr(ding, "repository_roots", lambda: [tmp_path, Path.cwd()])
+    monkeypatch.setattr(ding, "issue_map", lambda: {thread: {40, 41, 42}})
+    monkeypatch.setattr(ding, "gh_json", gh_json)
+    monkeypatch.setattr(config, "load", lambda: closing.config)
+    assert ding.main(["board", "--socket", "/fake.sock"]) == 0
+    row = capsys.readouterr().out.splitlines()[1].split("\t")
+    assert row[3] == "#40 (ready to close),#41,#42" and sorted(asked) == [40, 41, 42]
+    asked.clear()
+    assert ding.main(["board", "--socket", "/fake.sock", "--no-issue-lookup"]) == 0
+    assert "ready to close" not in capsys.readouterr().out and asked == []
+
+
+def test_watch_commands_config(tmp_path):
+    assert settings(tmp_path).watch.commands == ()
+    loaded = settings(tmp_path, '[watch]\ncommands = [{ run = "python scripts/idle.py --minutes 20", every_minutes = 10 },'
+                                ' { run = "true", every_minutes = 0.5, for = "Designer" }]')
+    assert loaded.watch.commands == (config.WatchCommand("python scripts/idle.py --minutes 20", 10),
+                                     config.WatchCommand("true", 0.5, "Designer"))
+    for entry, message in [("1", "list of tables"), ('{ every_minutes = 1 }', "run must be one command line"),
+                           ('{ run = "  ", every_minutes = 1 }', "run must be one command line"),
+                           ('{ run = "a\\nb", every_minutes = 1 }', "run must be one command line"),
+                           ('{ run = "echo \\"x", every_minutes = 1 }', "run must be one command line"),
+                           ('{ run = "true" }', "every_minutes must be a positive"),
+                           ('{ run = "true", every_minutes = 0 }', "every_minutes must be a positive"),
+                           ('{ run = "true", every_minutes = true }', "every_minutes must be a positive"),
+                           ('{ run = "true", every_minutes = 1, for = "" }', "for must be a nonempty"),
+                           ('{ run = "true", every_minutes = 1, role = "x" }', "unknown keys: role")]:
+        with pytest.raises(ValueError, match=message):
+            settings(tmp_path, f"[watch]\ncommands = [{entry}]")
+    with pytest.raises(ValueError, match="must be a list of tables"):
+        settings(tmp_path, '[watch]\ncommands = "true"')
+
+
+def due_commands(tmp_path, *runs, every=10):
+    return [config.WatchCommand(run, every) for run in runs]
+
+
+def test_a_command_wakes_once_per_output_and_again_after_it_changes_or_clears(tmp_path):
+    out = tmp_path / "out.txt"
+    commands = due_commands(tmp_path, "cat out.txt")
+    last, failed = {}, set()
+    def poll(text):
+        out.write_text(text)
+        found, pending = watch.command_wakes(commands, tmp_path, last, {}, failed)
+        last.clear()
+        last.update(pending)
+        return [line for _, line, _ in found]
+    assert poll("card 3 idle\n") == ["card 3 idle"]
+    assert poll("card 3 idle\n") == []
+    assert poll("card 3 idle, card 4 idle\n") == ["card 3 idle, card 4 idle"]
+    assert poll("") == [] and last == {"cat out.txt": ""}
+    assert poll("card 3 idle, card 4 idle\n") == ["card 3 idle, card 4 idle"]
+
+
+def test_a_command_runs_only_when_due_and_from_the_checkout(tmp_path, monkeypatch):
+    (tmp_path / "out.txt").write_text("here")
+    commands = due_commands(tmp_path, "cat out.txt", every=1)
+    due, clock = {}, [1000.0]
+    monkeypatch.setattr(watch.time, "monotonic", lambda: clock[0])
+    assert [line for _, line, _ in watch.command_wakes(commands, tmp_path, {}, due, set())[0]] == ["here"]
+    clock[0] += 59
+    assert watch.command_wakes(commands, tmp_path, {}, due, set())[0] == []
+    clock[0] += 1
+    assert len(watch.command_wakes(commands, tmp_path, {}, due, set())[0]) == 1
+
+
+@pytest.mark.parametrize("run, reason", [("sh -c 'echo no route >&2; echo partial; exit 3'", "exit 3: no route"),
+                                         ("definitely-not-a-command-here", "No such file"),
+                                         ("sleep 5", "timed out after 0.2s")])
+def test_a_failing_or_timed_out_command_is_reported_once_then_retried(tmp_path, monkeypatch, capsys, run, reason):
+    monkeypatch.setattr(watch, "COMMAND_TIMEOUT", 0.2)
+    commands = due_commands(tmp_path, run)
+    failed, last = set(), {}
+    for _ in range(3):
+        found, pending = watch.command_wakes(commands, tmp_path, last, {}, failed)
+        assert found == [] and pending == {}
+    err = capsys.readouterr().err
+    assert err.count("failed") == 1 and reason in err
+    assert capsys.readouterr().out == "" and failed == {run}
+
+
+def test_a_failure_keeps_the_last_output_and_a_success_rearms_the_report(tmp_path, capsys):
+    out, state = tmp_path / "out.txt", tmp_path / "ok"
+    state.write_text("")
+    commands = due_commands(tmp_path, "sh -c 'test -e ok && cat out.txt'")
+    last, failed = {}, set()
+    out.write_text("busy")
+    found, last = watch.command_wakes(commands, tmp_path, last, {}, failed)
+    assert len(found) == 1
+    state.unlink()
+    for _ in range(2):
+        assert watch.command_wakes(commands, tmp_path, last, {}, failed) == ([], last)
+    state.write_text("")
+    assert watch.command_wakes(commands, tmp_path, last, {}, failed)[0] == []   # same output as before the outage
+    assert failed == set()
+    state.unlink()
+    watch.command_wakes(commands, tmp_path, last, {}, failed)
+    assert capsys.readouterr().err.count("failed") == 2
+
+
+@pytest.fixture
+def command_watch(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: [])
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    for name in ("stale", "unanswered_design", "unrouted_waits", "missing_waiters", "stalled", "finished_waits"):
+        monkeypatch.setattr(watch, name, lambda *args: [])
+    sleep = time.sleep
+
+    def stop_in_watch(seconds):   # subprocess.run with a timeout also sleeps, through the same module
+        if sys._getframe(1).f_globals["__name__"] == watch.__name__:
+            raise Stop
+        sleep(seconds)
+    monkeypatch.setattr(watch.time, "sleep", stop_in_watch)
+
+    def run(*commands, extra=()):
+        loaded = config.Config(root=tmp_path, repo="o/r", watch=config.Watch(commands=tuple(commands)))
+        monkeypatch.setattr(config, "load", lambda: loaded)
+        return ding.main(["watch", "--state", str(tmp_path / "watch.json"), "--interval", "0", "--settle", "0", *extra])
+    return run
+
+
+def test_the_watch_ends_with_a_commands_output_and_does_not_repeat_it_after_a_restart(command_watch, tmp_path, capsys):
+    command = config.WatchCommand("printf 'card 3 idle\\n'", 10)
+    assert command_watch(command) == 0
+    assert capsys.readouterr().out.startswith("card 3 idle\n1 items (")
+    assert json.loads((tmp_path / "watch.json").read_text())["command_output"] == {command.run: "card 3 idle"}
+    with pytest.raises(Stop):
+        command_watch(command)
+    assert "card 3 idle" not in capsys.readouterr().out
+
+
+def test_a_clear_output_is_saved_so_a_restart_wakes_on_the_same_text_again(command_watch, tmp_path, capsys):
+    (tmp_path / "out.txt").write_text("busy")
+    command = config.WatchCommand("cat out.txt", 10)
+    assert command_watch(command) == 0
+    (tmp_path / "out.txt").write_text("")
+    with pytest.raises(Stop):
+        command_watch(command)
+    assert json.loads((tmp_path / "watch.json").read_text())["command_output"] == {command.run: ""}
+    (tmp_path / "out.txt").write_text("busy")
+    capsys.readouterr()
+    assert command_watch(command) == 0
+    assert "busy" in capsys.readouterr().out
+
+
+def test_a_failing_command_does_not_end_the_watch(command_watch, capsys):
+    with pytest.raises(Stop):
+        command_watch(config.WatchCommand("sh -c 'exit 1'", 10))
+    captured = capsys.readouterr()
+    assert captured.out == "" and "watch command" in captured.err and "exit 1" in captured.err
+
+
+def test_a_command_wakes_only_the_watch_of_its_role(command_watch, capsys):
+    orchestrator = config.WatchCommand("printf orchestrator-text", 10)
+    named = config.WatchCommand("printf orchestrator-named", 10, "Orchestrator")
+    designer = config.WatchCommand("printf designer-text", 10, "Designer")
+    assert command_watch(orchestrator, named, designer) == 0
+    out = capsys.readouterr().out
+    assert "orchestrator-text" in out and "orchestrator-named" in out and "designer-text" not in out
+    assert command_watch(orchestrator, named, designer, extra=["--for", "Designer"]) == 0
+    out = capsys.readouterr().out
+    assert "designer-text" in out and "orchestrator" not in out
+
+
+DEPENDENT = "Design: designer\nDepends on: #3, other/repo#4 and #3\nProblem: text with #9\n"
+
+
+@pytest.fixture
+def dependent(monkeypatch, tmp_path):
+    """Ticket example/project#42 depends on #3 and other/repo#4; `states` says which of them are open."""
+    (tmp_path / config.FILE).write_text('repo = "example/project"\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000001")
+    states = {"example/project#3": "closed", "other/repo#4": "open"}
+    bodies = {("example/project", 42): DEPENDENT}
+    monkeypatch.setattr(ding, "ticket_body", lambda repo, number: bodies.get((repo, number), ""))
+    monkeypatch.setattr(ding, "ticket_state", lambda reference: states[reference])
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *args: [])
+    posted = []
+    run = subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if argv[:3] == ["gh", "issue", "comment"]:
+            posted.append(kwargs["input"])
+            return subprocess.CompletedProcess(argv, 0, "https://example.test/comment\n", "")
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return SimpleNamespace(states=states, bodies=bodies, posted=posted)
+
+
+def test_claim_refuses_while_a_dependency_is_open(dependent, capsys):
+    assert ding.main(["claim", "example/project#42"]) == 1
+    err = capsys.readouterr().err
+    assert "other/repo#4" in err and "example/project#3" not in err and "--deps-open" in err
+    assert dependent.posted == []
+
+
+def test_claim_goes_ahead_once_the_dependencies_are_closed(dependent):
+    dependent.states["other/repo#4"] = "closed"
+    assert ding.main(["claim", "example/project#42"]) == 0
+    assert "Dependencies still open" not in dependent.posted[0]
+
+
+def test_claim_without_a_dependency_line_changes_nothing(dependent):
+    dependent.bodies[("example/project", 42)] = "Design: designer\nProblem: needs #4 done first\n"
+    assert ding.main(["claim", "example/project#42"]) == 0
+
+
+def test_claim_with_a_reason_writes_it_in_the_claim_comment(dependent):
+    assert ding.main(["claim", "example/project#42", "--deps-open", "the user ruled the order"]) == 0
+    assert "Dependencies still open at dispatch: other/repo#4. Reason: the user ruled the order" in dependent.posted[0]
+
+
+def test_the_dependency_label_comes_from_the_config(dependent, tmp_path):
+    (tmp_path / config.FILE).write_text('repo = "example/project"\n[watch]\ndepends_line = "依赖："\n', encoding="utf-8")
+    assert ding.main(["claim", "example/project#42"]) == 0
+    dependent.bodies[("example/project", 42)] = "依赖：#3、other/repo#4\n"
+    assert ding.main(["claim", "example/project#42"]) == 1
+
+
+def test_depends_line_must_be_one_nonempty_line(tmp_path):
+    with pytest.raises(ValueError, match=r"\[watch\] depends_line must be one nonempty line"):
+        settings(tmp_path, '[watch]\ndepends_line = ""\n')
+
+
+def test_new_issue_refuses_an_open_dependency_and_an_override_reaches_the_claim_command(dependent, capsys):
+    argv = ["new", "--issue", "42", "--executor", "claude", "--message", "Go"]
+    assert ding.main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "other/repo#4" in captured.err
+    assert ding.main([*argv, "--deps-open", "ruled by the user"]) == 0
+    assert "`ding claim example/project#42 --deps-open 'ruled by the user'`" in capsys.readouterr().out
+    dependent.states["other/repo#4"] = "closed"
+    assert ding.main([*argv, "--deps-open", "unused"]) == 0
+    assert "--deps-open" not in capsys.readouterr().out
+
+
+def test_new_parent_checks_the_parents_dependencies_before_opening_the_sub_ticket(dependent, monkeypatch, capsys):
+    opened = []
+    monkeypatch.setattr(ding, "create_sub_issue", lambda repo, parent, title, body, rerun=True: opened.append(body) or 90)
+    argv = ["new", "--parent", "42", "--title", "Run", "--executor", "claude", "--message", "Go"]
+    assert ding.main(argv) == 1
+    assert opened == [] and "other/repo#4" in capsys.readouterr().err
+    assert ding.main([*argv, "--deps-open", "ruled by the user"]) == 0
+    assert opened[0] == "Parent: #42\n\nDependencies still open at dispatch: other/repo#4. Reason: ruled by the user"
+    assert "--deps-open" not in capsys.readouterr().out
+
+
+def test_deps_open_needs_a_reason(dependent, capsys):
+    with pytest.raises(SystemExit):
+        ding.main(["claim", "example/project#42", "--deps-open", " "])
+    assert "--deps-open requires a nonempty reason" in capsys.readouterr().err
+
+
+def git_in(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def copies_kitchen(monkeypatch, tmp_path):
+    """A main checkout with a linked worktree per name; closing and commenting reach no GitHub."""
+    main = tmp_path / "main"
+    main.mkdir()
+    (main / config.FILE).write_text('repo = "example/project"\n', encoding="utf-8")
+    git_in(main, "init", "-q", "-b", "main")
+    git_in(main, "config", "user.email", "test@example.com")
+    git_in(main, "config", "user.name", "Test")
+    git_in(main, "add", "-A")
+    git_in(main, "commit", "-q", "-m", "Start")
+    monkeypatch.chdir(main)
+    monkeypatch.setenv("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000001")
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *args: [])
+    closed = []
+    run = subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if list(argv[:3]) == ["gh", "issue", "close"]:
+            closed.append(list(argv[3:]))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if list(argv[:3]) == ["gh", "issue", "comment"]:
+            return subprocess.CompletedProcess(argv, 0, "https://example.test/comment\n", "")
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    def worktree(name):
+        path = tmp_path / name
+        git_in(main, "worktree", "add", "-q", "-b", name, str(path))
+        return path.resolve()
+
+    return SimpleNamespace(main=main, worktree=worktree, closed=closed, tmp=tmp_path)
+
+
+def registered(*tickets):
+    from dkitchen import copies
+    return [(entry["ticket"], entry["path"], entry["kind"]) for entry in copies.entries()
+            if not tickets or entry["ticket"] in tickets]
+
+
+def test_claim_registers_the_executors_worktree_but_not_the_main_checkout(copies_kitchen, monkeypatch):
+    assert ding.main(["claim", "example/project#42"]) == 0
+    assert registered() == []
+    tree = copies_kitchen.worktree("wt-42")
+    monkeypatch.chdir(tree)
+    assert ding.main(["claim", "example/project#42"]) == 0
+    assert ding.main(["claim", "example/project#42"]) == 0
+    assert registered() == [("example/project#42", str(tree), "worktree")]
+
+
+def test_own_registers_a_directory_and_refuses_what_could_not_be_removed(copies_kitchen, capsys):
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    assert registered() == [("example/project#42", str(scratch.resolve()), "dir")]
+    link = copies_kitchen.tmp / "link"
+    link.symlink_to(scratch)
+    for path in (copies_kitchen.main, link, copies_kitchen.tmp / "missing"):
+        assert ding.main(["own", str(path), "--ticket", "42"]) == 1
+    assert len(registered()) == 1
+
+
+def test_close_removes_a_registered_clean_worktree_and_a_directory(copies_kitchen, capsys):
+    tree = copies_kitchen.worktree("wt-42")
+    scratch = copies_kitchen.tmp / "scratch"
+    (scratch / "deep").mkdir(parents=True)
+    (scratch / "deep" / "file").write_text("x")
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    assert ding.main(["close", "42", "--comment", "Done."]) == 0
+    assert copies_kitchen.closed == [["42", "--repo", "example/project", "--comment", "Done."]]
+    assert not tree.exists() and not scratch.exists() and copies_kitchen.main.exists()
+    assert registered() == []
+    out = capsys.readouterr().out
+    assert f"removed worktree {tree}" in out and f"removed dir {scratch.resolve()}" in out
+    assert str(tree) not in git_in(copies_kitchen.main, "worktree", "list")
+
+
+def test_close_keeps_a_dirty_worktree_and_reports_it(copies_kitchen, capsys):
+    tree = copies_kitchen.worktree("wt-42")
+    (tree / "notes.txt").write_text("unsaved")
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["close", "42"]) == 0
+    assert (tree / "notes.txt").exists()
+    assert f"kept worktree {tree}: has uncommitted or untracked files" in capsys.readouterr().out
+    assert registered() == [("example/project#42", str(tree), "worktree")]
+
+
+def test_close_refuses_while_a_session_owns_the_ticket(copies_kitchen, monkeypatch, capsys):
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *args: [{"id": "claude:local_1", "name": "Run"}])
+    assert ding.main(["close", "42"]) == 1
+    assert "still working" in capsys.readouterr().err
+    assert copies_kitchen.closed == [] and scratch.exists() and len(registered()) == 1
+
+
+def test_close_never_touches_a_path_that_is_not_registered_to_the_ticket(copies_kitchen, monkeypatch):
+    other, bystander = copies_kitchen.tmp / "other", copies_kitchen.tmp / "bystander"
+    other.mkdir()
+    bystander.mkdir()
+    assert ding.main(["own", str(other), "--ticket", "7"]) == 0
+    assert ding.main(["close", "42"]) == 0
+    assert other.exists() and bystander.exists()
+    assert registered() == [("example/project#7", str(other.resolve()), "dir")]
+
+
+def test_close_skips_a_missing_path_and_keeps_a_shared_one(copies_kitchen, capsys):
+    gone, shared = copies_kitchen.tmp / "gone", copies_kitchen.tmp / "shared"
+    gone.mkdir()
+    shared.mkdir()
+    for path, number in ((gone, "42"), (shared, "42"), (shared, "43")):
+        assert ding.main(["own", str(path), "--ticket", number]) == 0
+    gone.rmdir()
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    assert f"dropped dir {gone.resolve()}: no longer exists" in out
+    assert f"kept dir {shared.resolve()}: also registered to example/project#43" in out
+    assert shared.exists() and registered() == [("example/project#43", str(shared.resolve()), "dir")]
+
+
+def test_close_keeps_a_directory_that_holds_the_current_directory(copies_kitchen, monkeypatch, capsys):
+    scratch = copies_kitchen.main / "scratch"
+    (scratch / "inside").mkdir(parents=True)
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    monkeypatch.chdir(scratch / "inside")
+    assert ding.main(["close", "42"]) == 0
+    assert scratch.exists() and "holds the current directory" in capsys.readouterr().out
+
+
+def test_close_dry_run_changes_nothing(copies_kitchen, capsys):
+    tree = copies_kitchen.worktree("wt-42")
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would close example/project#42" in out and f"would remove worktree {tree}" in out
+    assert copies_kitchen.closed == [] and tree.exists() and scratch.exists() and len(registered()) == 2
+
+
+def test_a_failed_gh_close_removes_nothing(copies_kitchen, monkeypatch, capsys):
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda argv, *a, **k: subprocess.CompletedProcess(argv, 1, "", "boom")
+                        if list(argv[:3]) == ["gh", "issue", "close"] else run(argv, *a, **k))
+    assert ding.main(["close", "42"]) == 1
+    assert "boom" in capsys.readouterr().err and scratch.exists()
+
+
+def test_storage_config_parsing_and_validation(tmp_path, monkeypatch):
+    loaded = settings(tmp_path, 'repo = "o/r"\n[storage]\nscratch_root = "/tmp/scratch"\n'
+                                'ignore_dirty = ["SAGE", "*.tmp"]\nretention_file = "configs/retention.yaml"\n')
+    assert loaded.storage.scratch_root == "/tmp/scratch"
+    assert loaded.storage.ignore_dirty == ("SAGE", "*.tmp")
+    assert loaded.storage.retention_file == "configs/retention.yaml"
+    with pytest.raises(ValueError, match="ignore_dirty"):
+        settings(tmp_path, '[storage]\nignore_dirty = "SAGE"\n')
+    with pytest.raises(ValueError, match="scratch_root"):
+        settings(tmp_path, '[storage]\nscratch_root = 123\n')
+    fake_home = tmp_path / "home-dir"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    symlink_to_root = tmp_path / "root-link"
+    symlink_to_root.symlink_to("/")
+    for bad in ("/", "///", "~", "~/scratch", "$HOME", "$HOME/scratch", "${HOME}/scratch",
+                "relative/scratch", "/tmp/../scratch", str(fake_home), str(symlink_to_root)):
+        with pytest.raises(ValueError, match="scratch_root"):
+            settings(tmp_path, f'[storage]\nscratch_root = "{bad}"\n')
+
+
+def test_close_removes_worktree_with_only_disposable_caches_and_symlinks(copies_kitchen, capsys):
+    tree = copies_kitchen.worktree("wt-42")
+    (copies_kitchen.main / "SAGE").mkdir()
+    (tree / "SAGE").symlink_to(copies_kitchen.main / "SAGE")
+    (tree / ".pytest_cache" / "v").mkdir(parents=True)
+    (tree / ".pytest_cache" / "v" / "cache").write_text("x")
+    (tree / "__pycache__").mkdir()
+    (tree / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
+    (tree / "custom.tmp").write_text("temp")
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        'repo = "example/project"\n[storage]\nignore_dirty = ["*.tmp"]\n', encoding="utf-8")
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["close", "42"]) == 0
+    assert not tree.exists()
+    assert f"removed worktree {tree}" in capsys.readouterr().out
+    assert registered() == []
+
+
+def test_close_emits_manifest_only_for_namespaced_scratch_without_deleting(copies_kitchen, monkeypatch, capsys):
+    from dkitchen import copies
+    scratch_root = copies_kitchen.tmp / "scratch-root"
+    ticket_scratch = scratch_root / "example" / "project" / "42"
+    (ticket_scratch / "sub").mkdir(parents=True)
+    (ticket_scratch / "sub" / "data.bin").write_text("payload", encoding="utf-8")
+    (ticket_scratch / "extra.txt").write_text("12345", encoding="utf-8")
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/project"\n[storage]\nscratch_root = "{scratch_root}"\n', encoding="utf-8")
+
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+    expected_sha = copies.scratch_manifest_sha256("example/project#42", str(ticket_scratch.resolve()), 12)
+
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    dry_out = capsys.readouterr().out
+    assert "scratch cleanup manifest (not deleted; user approval required):" in dry_out
+    assert "ticket: example/project#42" in dry_out
+    assert f"path: {ticket_scratch.resolve()}" in dry_out
+    assert "bytes: 12" in dry_out
+    assert f"manifest_sha256: {expected_sha}" in dry_out
+    assert f"批准清理 / 清单 SHA-256: {expected_sha} / 目录: {ticket_scratch.resolve()}" in dry_out
+    assert ticket_scratch.exists()
+
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([99999], 2))
+    assert ding.main(["close", "42"]) == 0
+    busy_out = capsys.readouterr().out
+    assert "in use by live process(es): 99999; unreadable_procs: 2" in busy_out
+    assert "manifest_sha256:" not in busy_out
+    assert ticket_scratch.exists()
+
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+    assert ding.main(["close", "42"]) == 0
+    real_out = capsys.readouterr().out
+    assert f"manifest_sha256: {expected_sha}" in real_out
+    assert "removed scratch" not in real_out
+    assert ticket_scratch.exists()
+    assert (ticket_scratch / "sub" / "data.bin").read_text(encoding="utf-8") == "payload"
+
+
+def test_close_scratch_repo_ticket_namespacing_prevents_cross_repo_collision(copies_kitchen, monkeypatch, capsys):
+    from dkitchen import copies
+    scratch_root = copies_kitchen.tmp / "shared-scratch"
+    repo_a = scratch_root / "example" / "repo-a" / "42"
+    repo_b = scratch_root / "example" / "repo-b" / "42"
+    flat_legacy = scratch_root / "42"
+    for directory, content in ((repo_a, "aaa"), (repo_b, "bbbbbbbbbb"), (flat_legacy, "legacy")):
+        directory.mkdir(parents=True)
+        (directory / "data.txt").write_text(content, encoding="utf-8")
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/repo-a"\n[storage]\nscratch_root = "{scratch_root}"\n', encoding="utf-8")
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    assert f"path: {repo_a.resolve()}" in out
+    assert "ticket: example/repo-a#42" in out
+    assert "bytes: 3" in out
+    assert str(repo_b.resolve()) not in out
+    assert f"path: {flat_legacy.resolve()}" not in out
+    assert repo_a.exists() and repo_b.exists() and flat_legacy.exists()
+
+
+def test_close_runtime_rejects_invalid_scratch_root_and_skips(copies_kitchen, capsys):
+    from dkitchen import config, copies
+    for bad in ("/", "~", "$HOME/scratch", "relative/path"):
+        cfg = config.Config(
+            root=copies_kitchen.main,
+            repo="example/project",
+            storage=config.Storage(scratch_root=bad),
+        )
+        result = copies._report_scratch_manifest(cfg, "example/project", 42, set(), copies.RetentionCheck())
+        captured = capsys.readouterr()
+        assert result is None
+        assert "skipping scratch manifest" in captured.err
+        assert "manifest_sha256" not in captured.out
+
+
+def test_close_warns_on_retention_file_before_manifest_and_skips_referenced_scratch(copies_kitchen, monkeypatch, capsys):
+    from dkitchen import copies
+    scratch_root = copies_kitchen.tmp / "scratch-root"
+    ticket_scratch = scratch_root / "example" / "project" / "42"
+    ticket_scratch.mkdir(parents=True)
+    (ticket_scratch / "data.bin").write_text("keep-me", encoding="utf-8")
+    retention = copies_kitchen.main / "configs" / "retention.yaml"
+    retention.parent.mkdir(parents=True)
+    retention.write_text(
+        "entries:\n"
+        "  - path: outputs/run-a\n"
+        "    until: '#42 finishes'\n"
+        '  - {"host": "dev", "path": "outputs/run-c", "tier": "甲", "until": "#42 关票"}\n'
+        "  - path: outputs/run-b\n"
+        "    until: '#420 finishes'\n",
+        encoding="utf-8",
+    )
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/project"\n[storage]\nscratch_root = "{scratch_root}"\n'
+        'retention_file = "configs/retention.yaml"\n',
+        encoding="utf-8",
+    )
+    order: list[str] = []
+    real_check = copies._check_retention
+    real_report = copies._report_scratch_manifest
+
+    def tracked_check(*args, **kwargs):
+        order.append("retention")
+        return real_check(*args, **kwargs)
+
+    def tracked_report(*args, **kwargs):
+        order.append("scratch")
+        return real_report(*args, **kwargs)
+
+    monkeypatch.setattr(copies, "_check_retention", tracked_check)
+    monkeypatch.setattr(copies, "_report_scratch_manifest", tracked_report)
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert order == ["retention", "scratch"]
+    assert "referencing #42:" in captured.err
+    assert "until: '#42 finishes'" in captured.err
+    assert '"until": "#42 关票"' in captured.err
+    assert "#420" not in captured.err
+    assert f"skipped scratch {ticket_scratch.resolve()}: referenced by retention file" in captured.out
+    assert "manifest_sha256" not in captured.out
+    assert "批准清理" not in captured.out
+    assert ticket_scratch.exists()
+
+    # Path-only reference (without `until: #42`) also warns and skips scratch.
+    retention.write_text(
+        f"# Source: {ticket_scratch.resolve()}/approved-lists/final.tsv\n"
+        f"# Unrelated: {scratch_root.resolve()}/example/project/420/other.tsv\n",
+        encoding="utf-8",
+    )
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "referencing scratch for #42:" in captured.err
+    assert "approved-lists/final.tsv" in captured.err
+    assert "420/other.tsv" not in captured.err
+    assert f"skipped scratch {ticket_scratch.resolve()}: referenced by retention file" in captured.out
+    assert "manifest_sha256" not in captured.out
+    assert ticket_scratch.exists()
+
+    # Non-matching #420 path reference must not falsely block #42.
+    retention.write_text(f"# Unrelated: {scratch_root.resolve()}/example/project/420/other.tsv\n", encoding="utf-8")
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "manifest_sha256:" in captured.out
+    assert ticket_scratch.exists()
+
+    # Unreadable retention file fails closed: warns and skips scratch manifest.
+    real_read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("denied"))
+                        if self == retention else real_read_text(self, *a, **k))
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "could not read retention file" in captured.err
+    assert f"skipped scratch {ticket_scratch.resolve()}: retention file" in captured.out
+    assert "manifest_sha256" not in captured.out
+    assert ticket_scratch.exists()
+
+
+def test_live_pids_using_reports_unreadable_proc_count_instead_of_zero(copies_kitchen, monkeypatch, capsys):
+    import shutil
+    from dkitchen import copies
+    target = copies_kitchen.tmp / "scratch-root" / "example" / "project" / "42"
+    other = copies_kitchen.tmp / "elsewhere"
+    target.mkdir(parents=True)
+    other.mkdir()
+    (target / "file.bin").write_text("abc", encoding="utf-8")
+
+    fake_proc = copies_kitchen.tmp / "fake-proc"
+    # 1001: cwd inside target
+    (fake_proc / "1001" / "fd").mkdir(parents=True)
+    (fake_proc / "1001" / "cwd").symlink_to(target)
+    # 1002: open fd inside target
+    (fake_proc / "1002" / "fd").mkdir(parents=True)
+    (fake_proc / "1002" / "cwd").symlink_to(other)
+    (fake_proc / "1002" / "fd" / "3").symlink_to(target / "file.bin")
+    # 1003: readable, unrelated
+    (fake_proc / "1003" / "fd").mkdir(parents=True)
+    (fake_proc / "1003" / "cwd").symlink_to(other)
+    (fake_proc / "1003" / "fd" / "0").symlink_to(other)
+    # 1004: both cwd and fd raise PermissionError (counted once)
+    (fake_proc / "1004" / "fd").mkdir(parents=True)
+    (fake_proc / "1004" / "cwd").symlink_to(other)
+    # 1005: cwd readable elsewhere, fd iterdir raises PermissionError (counted once)
+    (fake_proc / "1005" / "fd").mkdir(parents=True)
+    (fake_proc / "1005" / "cwd").symlink_to(other)
+    # 1006: exited mid-scan (FileNotFoundError) — not unreadable
+    (fake_proc / "1006").mkdir(parents=True)
+
+    real_readlink = os.readlink
+    real_iterdir = Path.iterdir
+
+    def fake_readlink(path):
+        s = str(path)
+        if "/1004/cwd" in s:
+            raise PermissionError("ptrace denied")
+        return real_readlink(path)
+
+    def fake_iterdir(self):
+        s = str(self)
+        if s.endswith("/1004/fd") or s.endswith("/1005/fd"):
+            raise PermissionError("ptrace denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+
+    scan = copies.live_pids_using(target, proc_root=fake_proc)
+    assert scan == copies.ProcScan([1001, 1002], 2)
+    assert scan.live_pids == [1001, 1002]
+    assert scan.unreadable_count == 2
+
+    # When only unreadable processes remain, unreadable_count > 0 is reported and surfaced alongside manifest.
+    for pid in ("1001", "1002"):
+        shutil.rmtree(fake_proc / pid)
+    scan_only_unreadable = copies.live_pids_using(target, proc_root=fake_proc)
+    assert scan_only_unreadable == copies.ProcScan([], 2)
+
+    real_live_pids = copies.live_pids_using
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/project"\n[storage]\nscratch_root = "{copies_kitchen.tmp / "scratch-root"}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: scan_only_unreadable)
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "unreadable_procs: 2" in captured.out
+    assert "unreadable_procs: 2" in captured.err
+    assert "0 processes" not in captured.out
+    assert "manifest_sha256:" in captured.out
+    assert target.exists()
+
+    # Unreadable proc_root itself also returns unreadable_count > 0 rather than 0.
+    monkeypatch.setattr(Path, "iterdir", lambda self: (_ for _ in ()).throw(PermissionError("no /proc"))
+                        if self == fake_proc else real_iterdir(self))
+    monkeypatch.setattr(copies, "live_pids_using", real_live_pids)
+    assert copies.live_pids_using(target, proc_root=fake_proc).unreadable_count == 1
+
+
+def _http_response(status: str, headers: dict[str, str], body: str = "") -> str:
+    head = "\r\n".join(f"{name}: {value}" for name, value in headers.items())
+    return f"HTTP/2.0 {status}\n{head}\r\n\r\n{body}"
+
+
+def test_github_parse_http_response_handles_mixed_crlf_redirects_304_and_plain_json():
+    raw = (
+        "HTTP/2.0 301 Moved Permanently\r\nLocation: /new\r\n\r\n"
+        + _http_response("200 OK", {"ETag": '"v1"', "X-RateLimit-Remaining": "4999"}, '[{"id": 1}]')
+    )
+    status, headers, body = github.parse_http_response(raw)
+    assert status == 200
+    assert headers == {"etag": '"v1"', "x-ratelimit-remaining": "4999"}
+    assert body == '[{"id": 1}]'
+
+    status304, headers304, body304 = github.parse_http_response(
+        _http_response("304 Not Modified", {"Etag": '"v1"', "X-Ratelimit-Remaining": "4999"}),
+    )
+    assert status304 == 304 and headers304["etag"] == '"v1"' and body304 == ""
+
+    assert github.parse_http_response('{"plain": true}') == (None, {}, '{"plain": true}')
+
+
+def test_github_rest_get_caches_revalidates_304_updates_200_and_self_heals_corrupt_cache(monkeypatch):
+    t0 = 1_790_000_000.0
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response(
+                "200 OK",
+                {
+                    "ETag": '"e1"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": str(int(t0 + 3600)),
+                    "X-RateLimit-Resource": "core",
+                },
+                '[{"id": 1}]',
+            ),
+            "",
+        ),
+        subprocess.CompletedProcess(
+            [], 1,
+            _http_response(
+                "304 Not Modified",
+                {
+                    "ETag": '"e1"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": str(int(t0 + 3600)),
+                },
+            ),
+            "gh: HTTP 304\n",
+        ),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response(
+                "200 OK",
+                {
+                    "ETag": '"e2"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4997",
+                    "X-RateLimit-Reset": str(int(t0 + 3600)),
+                },
+                '[{"id": 2}]',
+            ),
+            "",
+        ),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response("200 OK", {"ETag": '"e3"'}, '[{"id": 3}]'),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    path = "repos/o/r/issues/comments?sort=updated&direction=desc&per_page=100&page=1"
+
+    assert github.rest_get(path, ttl=45.0, now=t0) == [{"id": 1}]
+    assert len(calls) == 1
+    assert calls[0] == ["gh", "api", "-i", path]
+
+    root = github.state_root()
+    cache_files = list((root / "cache").glob("*.json"))
+    assert len(cache_files) == 1
+    assert (root.stat().st_mode & 0o777) == 0o700
+    assert (cache_files[0].stat().st_mode & 0o777) == 0o600
+    cached_limit = github.cached_rate_limit("core")
+    assert cached_limit is not None and cached_limit.remaining == 4998 and cached_limit.limit == 5000
+
+    assert github.rest_get(path, ttl=45.0, now=t0 + 20.0) == [{"id": 1}]
+    assert len(calls) == 1
+
+    assert github.rest_get(path, ttl=45.0, now=t0 + 60.0) == [{"id": 1}]
+    assert len(calls) == 2
+    assert calls[1] == ["gh", "api", "-i", "-H", 'If-None-Match: "e1"', path]
+    assert github.rest_get(path, ttl=45.0, now=t0 + 80.0) == [{"id": 1}]
+    assert len(calls) == 2
+
+    assert github.rest_get(path, ttl=45.0, now=t0 + 120.0) == [{"id": 2}]
+    assert len(calls) == 3
+    assert calls[2] == ["gh", "api", "-i", "-H", 'If-None-Match: "e1"', path]
+
+    cache_files[0].write_text("{truncated", encoding="utf-8")
+    assert github.rest_get(path, ttl=45.0, now=t0 + 125.0) == [{"id": 3}]
+    assert len(calls) == 4
+    assert calls[3] == ["gh", "api", "-i", path]
+
+
+def test_github_rest_get_rate_limit_short_circuits_and_resumes_after_reset(monkeypatch):
+    t0 = 1_790_000_000.0
+    reset_at = t0 + 1800.0
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess(
+            [], 1,
+            _http_response(
+                "403 Forbidden",
+                {
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(int(reset_at)),
+                    "X-RateLimit-Resource": "core",
+                },
+                '{"message": "API rate limit exceeded"}',
+            ),
+            "gh: API rate limit exceeded (HTTP 403)\n",
+        ),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response(
+                "200 OK",
+                {
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4999",
+                    "X-RateLimit-Reset": str(int(reset_at + 3600)),
+                },
+                '{"ok": true}',
+            ),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(github.RateLimitError) as exc_info:
+        github.rest_get("repos/o/r/issues", now=t0)
+    assert exc_info.value.resource == "core"
+    assert exc_info.value.reset_at == reset_at
+    assert exc_info.value.limit == 5000
+    assert github.format_utc_hm(reset_at) in str(exc_info.value)
+    assert len(calls) == 1
+
+    with pytest.raises(github.RateLimitError) as second:
+        github.rest_get("repos/o/r/pulls", now=t0 + 600.0)
+    assert second.value.reset_at == reset_at
+    assert len(calls) == 1
+
+    assert github.rest_get("repos/o/r/pulls", now=reset_at + 1.0) == {"ok": True}
+    assert len(calls) == 2
+
+
+def test_github_rate_limit_resolution_fallbacks_and_non_rate_limit_403(monkeypatch):
+    t0 = 1_790_000_000.0
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        if argv == ["gh", "api", "rate_limit"]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 0, "reset": int(t0 + 900)},
+                        "graphql": {"limit": 5000, "remaining": 4800, "reset": int(t0 + 1200)},
+                    },
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1,
+            _http_response("403 Forbidden", {"X-RateLimit-Remaining": "4990"}, '{"message": "Resource not accessible"}'),
+            "gh: Resource not accessible (HTTP 403)\n",
+        )
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as plain:
+        github.rest_get("repos/o/r/secret", now=t0)
+    assert not isinstance(plain.value, github.RateLimitError)
+
+    retry_err = github.resolve_rate_limit_error(429, {"retry-after": "120"}, "too many requests", now=t0)
+    assert retry_err.reset_at == t0 + 120.0
+    assert calls == [["gh", "api", "-i", "repos/o/r/secret"]]
+
+    fetched_err = github.resolve_rate_limit_error(None, {}, "gh: API rate limit exceeded", now=t0)
+    assert fetched_err.reset_at == t0 + 900.0 and fetched_err.limit == 5000
+    assert github.cached_rate_limit("graphql") is not None
+    assert github.cached_rate_limit("graphql").remaining == 4800
+
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "", "offline"),
+    )
+    cached_err = github.resolve_rate_limit_error(None, {}, "gh: API rate limit exceeded", now=t0 + 10.0)
+    assert cached_err.reset_at == t0 + 900.0
+    fallback_err = github.resolve_rate_limit_error(
+        None, {}, "gh: API rate limit exceeded", default_resource="search", now=t0 + 10.0,
+    )
+    assert fallback_err.reset_at == t0 + 70.0
+
+
+def test_github_cached_graphql_and_cli_rate_limit_detection(monkeypatch):
+    t0 = 1_790_000_000.0
+    fetches = 0
+
+    def ok_fetch():
+        nonlocal fetches
+        fetches += 1
+        return subprocess.CompletedProcess([], 0, '[{"data": {"ok": 1}}]', "")
+
+    assert github.cached_graphql("pr-waits:o/r", ok_fetch, ttl=30.0, now=t0) == [{"data": {"ok": 1}}]
+    assert github.cached_graphql("pr-waits:o/r", ok_fetch, ttl=30.0, now=t0 + 10.0) == [{"data": {"ok": 1}}]
+    assert fetches == 1
+
+    with pytest.raises(RuntimeError) as err:
+        github.cached_graphql(
+            "pr-waits:o/other",
+            lambda: subprocess.CompletedProcess([], 0, '[{"errors": [{"message": "Could not resolve"}]}]', ""),
+            ttl=30.0,
+            now=t0,
+        )
+    assert not isinstance(err.value, github.RateLimitError)
+
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0,
+            json.dumps({"resources": {"graphql": {"limit": 5000, "remaining": 0, "reset": int(t0 + 600)}}}),
+            "",
+        ),
+    )
+    with pytest.raises(github.RateLimitError) as gql_err:
+        github.cached_graphql(
+            "pr-waits:o/r",
+            lambda: subprocess.CompletedProcess(
+                [], 0, '[{"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}]', "",
+            ),
+            ttl=0.0,
+            now=t0 + 40.0,
+        )
+    assert gql_err.value.resource == "graphql" and gql_err.value.reset_at == t0 + 600.0
+
+    with pytest.raises(github.RateLimitError):
+        github.cached_graphql("pr-waits:o/new", ok_fetch, ttl=0.0, now=t0 + 50.0)
+    assert fetches == 1
+
+    github.check_cli_rate_limit(subprocess.CompletedProcess([], 1, "", "gh: HTTP 404 Not Found"), now=t0)
+    with pytest.raises(github.RateLimitError):
+        github.check_cli_rate_limit(
+            subprocess.CompletedProcess([], 1, "", "gh: API rate limit exceeded for user ID 1 (HTTP 403)"),
+            now=t0,
+        )
+
+
+def test_github_secondary_rate_limit_backs_off_shortly_and_ignores_hourly_reset(monkeypatch):
+    t0 = 1_790_000_000.0
+    rate_limit_fetches = 0
+
+    def fake_run(argv, **kwargs):
+        nonlocal rate_limit_fetches
+        if list(argv) == ["gh", "api", "rate_limit"]:
+            rate_limit_fetches += 1
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 4950, "reset": int(t0 + 3300)},
+                    },
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1,
+            _http_response(
+                "403 Forbidden",
+                {
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4950",
+                    "X-RateLimit-Reset": str(int(t0 + 3300)),
+                    "X-RateLimit-Resource": "core",
+                },
+                '{"message": "You have exceeded a secondary rate limit"}',
+            ),
+            "gh: You have exceeded a secondary rate limit (HTTP 403)\n",
+        )
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(github.RateLimitError) as secondary:
+        github.rest_get("repos/o/r/issues", now=t0)
+    assert secondary.value.reset_at == t0 + 60.0
+    assert secondary.value.limit == 5000
+    assert rate_limit_fetches == 0
+    cached = github.cached_rate_limit("core")
+    assert cached is not None and cached.remaining == 0 and cached.reset_at == t0 + 60.0
+
+    with_retry = github.resolve_rate_limit_error(
+        403,
+        {
+            "X-RateLimit-Limit": "5000",
+            "X-RateLimit-Remaining": "4950",
+            "X-RateLimit-Reset": str(int(t0 + 3300)),
+            "Retry-After": "90",
+        },
+        "secondary rate limit",
+        now=t0 + 1.0,
+    )
+    assert with_retry.reset_at == t0 + 91.0
+    assert rate_limit_fetches == 0
+
+    cli_err = github.resolve_rate_limit_error(
+        None, {}, "gh: You have exceeded a secondary rate limit", now=t0 + 2.0,
+    )
+    assert rate_limit_fetches == 1
+    assert cli_err.limit == 5000
+    assert cli_err.reset_at == t0 + 62.0
+
+
+def test_github_cache_and_rate_limit_ignore_regressions_tolerate_oserror_and_prune(monkeypatch):
+    t0 = 1_790_000_000.0
+    github.write_cache("k", {"v": 2}, etag='"e2"', now=t0 + 10.0)
+    github.write_cache("k", {"v": 1}, etag='"e1"', now=t0 + 5.0)
+    entry = github.read_cache("k", ttl=60.0, now=t0 + 15.0)
+    assert entry == github.CacheEntry(body={"v": 2}, etag='"e2"', fresh=True)
+
+    github.record_rate_limit(github.RateLimit("core", 5000, 4900, t0 + 3600.0, t0 + 10.0))
+    github.record_rate_limit(github.RateLimit("core", 5000, 4800, t0 + 3600.0, t0 + 5.0))
+    assert github.cached_rate_limit("core").remaining == 4900
+    github.record_rate_limit(github.RateLimit("core", 5000, 4950, t0 + 3600.0, t0 + 15.0))
+    assert github.cached_rate_limit("core").remaining == 4900
+    github.record_rate_limit(github.RateLimit("core", 5000, 4850, t0 + 3600.0, t0 + 20.0))
+    assert github.cached_rate_limit("core").remaining == 4850
+    github.record_rate_limit(github.RateLimit("core", 5000, 4999, t0 + 7200.0, t0 + 3605.0))
+    assert github.cached_rate_limit("core").remaining == 4999
+
+    cache_dir = github.state_root() / "cache"
+    old_file = cache_dir / "stale-entry.json"
+    old_file.write_text("{}", encoding="utf-8")
+    old_mtime = time.time() - 15 * 86400.0
+    os.utime(old_file, (old_mtime, old_mtime))
+    marker = cache_dir / ".last-prune"
+    if marker.exists():
+        marker.unlink()
+    github.write_cache("fresh-key", {"ok": True}, now=t0 + 30.0)
+    assert not old_file.exists()
+    assert github.read_cache("fresh-key", ttl=60.0, now=t0 + 35.0) is not None
+
+    monkeypatch.setattr(github, "_atomic_write_json", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0,
+            _http_response(
+                "200 OK",
+                {
+                    "ETag": '"ro"',
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": str(int(t0 + 7200)),
+                },
+                '{"ok": true}',
+            ),
+            "",
+        ),
+    )
+    assert github.rest_get("repos/o/r/readonly", now=t0 + 3610.0) == {"ok": True}
+
+
+def test_github_parse_int_unicode_abuse_detection_and_cached_null(monkeypatch):
+    t0 = 1_790_000_000.0
+    assert github._parse_int("²") is None
+    assert github._parse_int(" 42 ") == 42
+    assert github._parse_int("-5") == -5
+    assert github._parse_int(True) is None
+
+    monkeypatch.setattr(
+        github.subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "", "offline"),
+    )
+    with pytest.raises(github.RateLimitError) as abuse_err:
+        github.check_cli_rate_limit(
+            subprocess.CompletedProcess([], 1, "", "gh: You have triggered an abuse detection mechanism (HTTP 403)"),
+            now=t0,
+        )
+    assert abuse_err.value.reset_at == t0 + 60.0
+
+    assert github.read_cache("missing", ttl=60.0, now=t0) is None
+    github.write_cache("null-key", None, etag='"n1"', now=t0)
+    assert github.read_cache("null-key", ttl=60.0, now=t0 + 10.0) == github.CacheEntry(
+        body=None, etag='"n1"', fresh=True,
+    )
+
+
+def test_github_rest_get_retries_transient_tls_timeout_and_reuses_unchanged_comment_page(monkeypatch):
+    t0 = 1_790_000_000.0
+    monkeypatch.setattr(github.time, "sleep", lambda _s: None)
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess([], 1, "", 'Get "https://api.github.com/repos/o/r/issues/1/comments": net/http: TLS handshake timeout\n'),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response("200 OK", {"ETag": '"c1"'}, '[{"id": 1}, {"id": 2}]'),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    path = "repos/o/r/issues/1/comments?per_page=100&page=1"
+    assert github.rest_get(path, ttl=0.0, now=t0) == [{"id": 1}, {"id": 2}]
+    assert len(calls) == 2
+
+    # Unchanged issue updated >60s before validated_at reuses the cached page without HTTP.
+    quiet_issue = {"number": 1, "comments": 2, "updated_at": "2026-01-01T00:00:00Z"}
+    assert github.cached_issue_comments_page("o/r", quiet_issue, 1, now=t0 + 10.0) == [{"id": 1}, {"id": 2}]
+    # Changing comment count or advancing updated_at near validated_at invalidates the shortcut.
+    assert github.cached_issue_comments_page("o/r", {**quiet_issue, "comments": 3}, 1, now=t0 + 10.0) is None
+    recent_iso = datetime.fromtimestamp(t0 - 10.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert github.cached_issue_comments_page("o/r", {**quiet_issue, "updated_at": recent_iso}, 1, now=t0 + 10.0) is None
+
+    # gh_records uses the same transient retry helper and does not retry permanent errors.
+    gh_calls: list[list[str]] = []
+    outcomes = [
+        ValueError("gh failed: net/http: TLS handshake timeout"),
+        [[{"number": 1}]],
+    ]
+
+    def fake_gh_json(arguments):
+        gh_calls.append(list(arguments))
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(ding, "gh_json", fake_gh_json)
+    assert ding.gh_records("repos/o/r/issues?state=open&per_page=100") == [{"number": 1}]
+    assert len(gh_calls) == 2
+
+    gh_calls.clear()
+
+    def fail_404(arguments):
+        gh_calls.append(list(arguments))
+        raise ValueError("gh failed: HTTP 404")
+
+    monkeypatch.setattr(ding, "gh_json", fail_404)
+    with pytest.raises(ValueError, match="HTTP 404"):
+        ding.gh_records("repos/o/r/issues?state=open&per_page=100")
+    assert len(gh_calls) == 1
+
+
+def test_watch_shares_normalized_poll_cache_across_watches_and_revalidates_after_settle(tmp_path, monkeypatch, capsys):
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "stale", lambda *args: [])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+
+    first_comment = {
+        "id": 101,
+        "issue_url": "https://api.github.com/repos/o/r/issues/12",
+        "html_url": "https://github.com/o/r/issues/12#issuecomment-101",
+        "created_at": "2026-10-28T10:30:00Z",
+        "updated_at": "2026-10-28T10:30:00Z",
+        "body": executor("Status: blocked\nWaiting on: Designer\nKey numbers: 1\nNext: wait"),
+    }
+    second_comment = {
+        "id": 102,
+        "issue_url": "https://api.github.com/repos/o/r/issues/12",
+        "html_url": "https://github.com/o/r/issues/12#issuecomment-102",
+        "created_at": "2026-10-28T10:31:00Z",
+        "updated_at": "2026-10-28T10:31:00Z",
+        "body": "User followup during settle",
+    }
+    phase = {"settled": False}
+    gh_calls: list[list[str]] = []
+
+    def fake_sleep(seconds):
+        if seconds == 5:
+            phase["settled"] = True
+
+    def fake_run(argv, **kwargs):
+        gh_calls.append(list(argv))
+        path = argv[-1]
+        has_etag = any(arg.startswith("If-None-Match:") for arg in argv)
+        if "/issues/comments?" in path:
+            assert "since=" not in path
+            if phase["settled"] and has_etag:
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    _http_response("200 OK", {"ETag": '"c2"'}, json.dumps([second_comment, first_comment])),
+                    "",
+                )
+            if has_etag:
+                return subprocess.CompletedProcess(
+                    argv, 1,
+                    _http_response("304 Not Modified", {"ETag": '"c1"'}),
+                    "gh: HTTP 304\n",
+                )
+            return subprocess.CompletedProcess(
+                argv, 0,
+                _http_response("200 OK", {"ETag": '"c1"'}, json.dumps([first_comment])),
+                "",
+            )
+        if has_etag:
+            return subprocess.CompletedProcess(
+                argv, 1,
+                _http_response("304 Not Modified", {"ETag": '"empty"'}),
+                "gh: HTTP 304\n",
+            )
+        return subprocess.CompletedProcess(
+            argv, 0,
+            _http_response("200 OK", {"ETag": '"empty"'}, "[]"),
+            "",
+        )
+
+    monkeypatch.setattr(watch.time, "sleep", fake_sleep)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    role_state = tmp_path / "designer.json"
+    assert ding.main([
+        "watch", "--for", "Designer", "--state", str(role_state),
+        "--since", "2026-10-28T10:00:00Z", "--interval", "60", "--settle", "0",
+    ]) == 0
+    assert "#12 Executor comment" in capsys.readouterr().out
+    watch1_comment_calls = [c for c in gh_calls if "/issues/comments?" in c[-1]]
+    assert len(watch1_comment_calls) == 2
+    assert 'If-None-Match: "c1"' in watch1_comment_calls[1]
+
+    gh_calls.clear()
+    orch_state = tmp_path / "orch.json"
+    assert ding.main([
+        "watch", "--state", str(orch_state),
+        "--since", "2026-10-28T09:00:00Z", "--interval", "60", "--settle", "5",
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "#12 User comment" in out and "User followup during settle" in out
+    watch2_comment_calls = [c for c in gh_calls if "/issues/comments?" in c[-1]]
+    assert len(watch2_comment_calls) == 1
+    assert 'If-None-Match: "c1"' in watch2_comment_calls[0]
+
+
+def test_watch_default_interval_revalidates_unchanged_listing_without_core_quota(role_settings, monkeypatch, capsys):
+    monkeypatch.setattr(config, "load", lambda: role_settings)
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    t0 = 1_790_000_000.0
+    moment = t0
+    calls = []
+    remaining = 5000
+    etag = None
+    item = comment(30, executor("状态：进行中\n在等：总设计\n关键数字：1\n下一步：等"))
+
+    def sleep(seconds):
+        nonlocal moment
+        moment += seconds
+
+    def fake_run(argv, **kwargs):
+        nonlocal remaining, etag
+        assert len(calls) < 5, "expected the change at 90s to wake the watch"
+        assert "/issues/comments?" in argv[-1]
+        elapsed = moment - t0
+        if etag is not None:
+            assert f"If-None-Match: {etag}" in argv
+        next_etag = '"v2"' if elapsed >= 90 else '"v1"'
+        changed = etag != next_etag
+        if changed:
+            remaining -= 1
+        etag = next_etag
+        headers = {"ETag": etag, "X-RateLimit-Limit": "5000",
+                   "X-RateLimit-Remaining": str(remaining), "X-RateLimit-Reset": str(int(t0 + 3600)),
+                   "X-RateLimit-Resource": "core"}
+        calls.append((elapsed, remaining))
+        if changed:
+            body = json.dumps([item] if elapsed >= 90 else [])
+            return subprocess.CompletedProcess(argv, 0, _http_response("200 OK", headers, body), "")
+        return subprocess.CompletedProcess(argv, 1, _http_response("304 Not Modified", headers), "gh: HTTP 304\n")
+
+    monkeypatch.setattr(watch.time, "time", lambda: moment)
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    assert ding.main(["watch", "--for", "总设计", "--since", "2026-10-14T08:00:00Z", "--settle", "0"]) == 0
+    assert calls == [(0, 4999), (30, 4999), (60, 4999), (90, 4998), (90, 4998)]
+    assert github.cached_rate_limit("core").remaining == 4998
+    assert capsys.readouterr().out.count("#30 执行者 comment") == 1
+
+
+def test_watch_quiet_wake_revalidates_cached_comments_before_advancing_since(tmp_path, monkeypatch, capsys):
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "stale", lambda *args: [("2026-10-28T10:00:00Z", "#7 executor silent", 7)])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    comments = "repos/o/r/issues/comments?sort=updated&direction=desc&per_page=100&page=1"
+    # Another watch on this host cached the listing moments ago, before the user commented.
+    github.write_cache(f"rest:{comments}", [], etag='"old"')
+    late = {
+        "id": 201,
+        "issue_url": "https://api.github.com/repos/o/r/issues/12",
+        "html_url": "https://github.com/o/r/issues/12#issuecomment-201",
+        "created_at": "2026-10-28T10:31:00Z",
+        "updated_at": "2026-10-28T10:31:00Z",
+        "body": "User comment after the cached read",
+    }
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        body = json.dumps([late]) if argv[-1] == comments else "[]"
+        return subprocess.CompletedProcess(argv, 0, _http_response("200 OK", {"ETag": '"new"'}, body), "")
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    state = tmp_path / "orch.json"
+    assert ding.main(["watch", "--state", str(state), "--since", "2026-10-28T10:00:00Z",
+                      "--interval", "60", "--settle", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "#7 executor silent" in out and "User comment after the cached read" in out
+    assert any(c[-1] == comments and 'If-None-Match: "old"' in c for c in calls)
+
+
+def test_watch_sleeps_on_rate_limit_without_counting_errors(tmp_path, monkeypatch, capsys):
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "stale", lambda *args: [])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+    monkeypatch.setattr(watch, "rate_limit_jitter", lambda: 5.0)
+
+    now_ts = [1_790_000_000.0]
+    reset_at = now_ts[0] + 120.0
+    slept: list[float] = []
+    attempts = 0
+
+    def fake_time():
+        return now_ts[0]
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        if len(slept) > 5:
+            raise AssertionError(f"watch did not wake after sleeping {slept}")
+        now_ts[0] += seconds
+
+    def fake_run(argv, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return subprocess.CompletedProcess(
+                argv, 1,
+                _http_response(
+                    "403 Forbidden",
+                    {
+                        "X-RateLimit-Limit": "5000",
+                        "X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": str(int(reset_at)),
+                    },
+                    '{"message": "API rate limit exceeded"}',
+                ),
+                "gh: API rate limit exceeded (HTTP 403)\n",
+            )
+        if "/issues/comments?" in argv[-1]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                _http_response(
+                    "200 OK",
+                    {"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4999",
+                     "X-RateLimit-Reset": str(int(reset_at + 3600))},
+                    json.dumps([{
+                        "id": 301,
+                        "issue_url": "https://api.github.com/repos/o/r/issues/5",
+                        "html_url": "https://github.com/o/r/issues/5#issuecomment-301",
+                        "created_at": "2026-10-28T10:05:00Z",
+                        "updated_at": "2026-10-28T10:05:00Z",
+                        "body": "User: @Designer recovered after reset",
+                    }]),
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, _http_response("200 OK", {}, "[]"), "")
+
+    monkeypatch.setattr(watch.time, "time", fake_time)
+    monkeypatch.setattr(github.time, "time", fake_time)
+    monkeypatch.setattr(watch.time, "sleep", fake_sleep)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    state = tmp_path / "rl.json"
+    assert ding.main([
+        "watch", "--for", "Designer", "--state", str(state),
+        "--since", "2026-10-28T10:00:00Z", "--interval", "60", "--settle", "0", "--max-errors", "1",
+    ]) == 0
+    captured = capsys.readouterr()
+    assert "#5 User comment" in captured.out and "recovered after reset" in captured.out
+    assert f"GitHub core API rate limited until {github.format_utc_hm(reset_at)}" in captured.err
+    assert "sleeping 125s before resuming\n" in captured.err
+    assert "(inbox still active)" not in captured.err
+    assert "poll failed" not in captured.err
+    assert slept == [60.0, 60.0, 5.0, 0.0]
+    assert sum(slept[:-1]) == 125.0
+
+
+def test_watch_rate_limit_sleep_wakes_on_inbox_message(tmp_path, monkeypatch, capsys):
+    import threading
+
+    from dkitchen import inbox
+
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    monkeypatch.setattr(watch, "INBOX_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(watch, "rate_limit_jitter", lambda: 2.0)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "rl-inbox-session")
+    inbox_state = tmp_path / "rl-inbox.json"
+    initial = json.dumps({"since": "2026-10-28T10:00:00Z", "seen": [], "stale": []})
+    inbox_state.write_text(initial)
+
+    future_reset = time.time() + 1800.0
+    monkeypatch.setattr(
+        watch, "collect",
+        lambda *args, **kwargs: (_ for _ in ()).throw(github.RateLimitError("core", future_reset)),
+    )
+
+    def send_later():
+        time.sleep(0.15)
+        inbox.deliver("rl-inbox-session", "urgent peer ping", "Orchestrator")
+
+    sender = threading.Thread(target=send_later, daemon=True)
+    started = time.monotonic()
+    sender.start()
+    code = ding.main([
+        "watch", "--for", "Designer", "--state", str(inbox_state),
+        "--interval", "60", "--settle", "0", "--max-errors", "1",
+    ])
+    elapsed = time.monotonic() - started
+    sender.join(timeout=2)
+    captured = capsys.readouterr()
+    assert code == 0
+    assert elapsed < 1.0
+    assert "urgent peer ping" in captured.out
+    assert "(inbox still active)" in captured.err
+    assert inbox_state.read_text() == initial
+
+
+def test_watch_poll_deduplicates_open_issues_comments_events_issue_map_and_skips_closed_waiters(
+    idle_ticket, monkeypatch,
+):
+    from dkitchen import inbox
+
+    ticket = idle_ticket
+    ticket.issues[0]["labels"] = [{"name": "status:active"}]
+    ticket.issues[0]["updated_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["created_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["updated_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["body"] = executor(
+        "Status: in progress\nWaiting on: UnknownTeam\nKey numbers: 1\nNext: wait",
+    )
+    ticket.panes = "worker-pane|0|python|4242\n"
+    monkeypatch.setattr(
+        ding, "registered_runs",
+        lambda: [{"pid": 4242, "thread_id": "t-1", "cwd": str(ticket.config.root)}],
+    )
+    monkeypatch.setattr(ding, "run_state", lambda run: "running")
+    monkeypatch.setattr(watch, "own_run", lambda run, cfg: True)
+
+    issue_map_calls = 0
+
+    def fake_issue_map(repo=None, *, raise_errors=False):
+        nonlocal issue_map_calls
+        issue_map_calls += 1
+        return {"t-1": {999}}
+
+    monkeypatch.setattr(ding, "issue_map", fake_issue_map)
+
+    old_ns = time.time_ns() - int(45 * 60 * 1e9)
+    monkeypatch.setattr(
+        inbox, "sessions",
+        lambda: [
+            {"id": "open-sess", "kind": "claude", "ticket": "o/r#26", "stopped_ns": old_ns},
+            {"id": "closed-sess", "kind": "claude", "ticket": "o/r#99", "stopped_ns": old_ns},
+        ],
+    )
+    monkeypatch.setattr(inbox, "silent_minutes", lambda entry, moment: 45.0)
+
+    calls: list[str] = []
+
+    def fake_gh(path):
+        calls.append(path)
+        if "/issues?state=open&per_page=100" in path:
+            return ticket.issues
+        if "/issues/26/comments?" in path:
+            return ticket.comments
+        if "/issues/26/events?" in path:
+            return []
+        if "/pulls?state=open" in path:
+            return []
+        if "/issues/events?" in path:
+            return []
+        raise AssertionError(f"unexpected gh call: {path}")
+
+    monkeypatch.setattr(watch, "gh", fake_gh)
+
+    token = watch.RECENT.set({})
+    try:
+        watch.stale(ticket.config, "o/r", ticket.config.root, 6, set(), set())
+        watch.stalled(ticket.config, "o/r", ticket.config.root, 48, set())
+        watch.idle(ticket.config, "o/r", ticket.config.root, {}, set(), set())
+        watch.unanswered_design(ticket.config, "o/r", set(), set())
+        watch.unrouted_waits(ticket.config, "o/r", ticket.config.root, set(), set())
+        watch.missing_waiters(ticket.config, "o/r", set(), set())
+        watch.recent_events("o/r", "2026-10-28T11:00:00Z")
+        watch.recent_events("o/r", "2026-10-28T09:00:00Z")
+    finally:
+        watch.RECENT.reset(token)
+
+    assert len([p for p in calls if "/issues?state=open" in p]) == 1
+    assert len([p for p in calls if "/issues/26/comments?" in p]) == 1
+    assert not any("per_page=1&" in p for p in calls)
+    assert len([p for p in calls if "/issues/26/events?" in p]) == 1
+    assert not any("/issues/99" in p for p in calls)
+    assert len([p for p in calls if "/issues/events?" in p]) == 1
+    assert issue_map_calls == 1
+
+    monkeypatch.setattr(
+        watch, "gh",
+        lambda path: (_ for _ in ()).throw(github.RateLimitError("core", time.time() + 60)),
+    )
+    with pytest.raises(github.RateLimitError):
+        watch.missing_waiters(ticket.config, "o/r", set(), set())
+
+
+def test_watch_persists_last_idle_at_and_last_stale_at_across_restarts(idle_ticket, monkeypatch):
+    ticket = idle_ticket
+    monkeypatch.setattr(config, "load", lambda: ticket.config)
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+
+    stale_runs, idle_runs = [], []
+    monkeypatch.setattr(watch, "stale", lambda *args: stale_runs.append(ticket.clock.moment) or [])
+    monkeypatch.setattr(watch, "idle", lambda *args: idle_runs.append(ticket.clock.moment) or ([], {}))
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: [(watch.now(), f"ev-{ticket.clock.moment.isoformat()}", True)])
+
+    path = ticket.config.root / "cadence.json"
+    args = ["watch", "--state", str(path), "--interval", "60", "--stale-every", "3600", "--settle", "0"]
+
+    assert ding.main(args) == 0
+    saved = json.loads(path.read_text())
+    assert saved["last_stale_at"] == "2026-10-28T12:00:00Z"
+    assert saved["last_idle_at"] == "2026-10-28T12:00:00Z"
+    assert len(stale_runs) == 1 and len(idle_runs) == 1
+
+    ticket.clock.moment += timedelta(minutes=5)
+    assert ding.main(args) == 0
+    assert len(stale_runs) == 1 and len(idle_runs) == 1
+
+    ticket.clock.moment += timedelta(minutes=11)
+    assert ding.main(args) == 0
+    assert len(stale_runs) == 1 and len(idle_runs) == 2
+
+    ticket.clock.moment += timedelta(minutes=45)
+    assert ding.main(args) == 0
+    assert len(stale_runs) == 2 and len(idle_runs) == 3
+
+
+def test_outside_comments_caches_issue_authors_across_polls(tmp_path, monkeypatch):
+    loaded = settings(tmp_path, SPLIT)
+    asked = fake_watch_github(monkeypatch, [
+        (("org/code/issues/comments",), [code_comment(45, "First note.", login="alice", repo="org/code"),
+                                         code_comment(46, "Foreign thread.", login="bob", repo="org/code")]),
+        (("org/code/issues/45",), {"user": {"login": "me"}}),
+        (("org/code/issues/46",), {"user": {"login": "carol"}}),
+    ])
+    first = watch.outside_comments(loaded, SINCE)
+    assert len(first) == 1 and "org/code#45" in first[0][1]
+    assert [p for p in asked if "org/code/issues/4" in p] == ["repos/org/code/issues/45", "repos/org/code/issues/46"]
+
+    asked.clear()
+    second = watch.outside_comments(loaded, SINCE)
+    assert len(second) == 1 and "org/code#45" in second[0][1]
+    assert not any("org/code/issues/4" in p for p in asked)
+
+
+def test_ding_send_new_and_issue_map_report_github_rate_limit_reset(tmp_path, monkeypatch, capsys):
+    loaded = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setattr(ding, "github_repository", lambda: "o/r")
+    reset_at = time.time() + 900.0
+    expected_hm = github.format_utc_hm(reset_at)
+    github.record_rate_limit(github.RateLimit("core", 5000, 0, reset_at, time.time()))
+
+    def fake_run(argv, **kwargs):
+        if list(argv) == ["gh", "api", "rate_limit"]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({"resources": {"core": {"limit": 5000, "remaining": 0, "reset": int(reset_at)}}}),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1, "", "gh: API rate limit exceeded for user ID 1 (HTTP 403)\n",
+        )
+
+    monkeypatch.setattr(ding.subprocess, "run", fake_run)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    assert ding.main(["send", "#42", "--message", "ping"]) == 1
+    assert f"GitHub core API rate limited until {expected_hm}" in capsys.readouterr().err
+
+    assert ding.main([
+        "new", "--issue", "42", "--executor", "claude", "--cwd", str(tmp_path), "--message", "Start",
+    ]) == 1
+    assert f"GitHub core API rate limited until {expected_hm}" in capsys.readouterr().err
+
+    assert ding.issue_map("o/r") == {}
+    assert f"issue lookup failed: GitHub core API rate limited until {expected_hm}" in capsys.readouterr().err
+
+
+def test_waits_prints_github_rate_limit_budget_on_stderr_without_changing_stdout(idle_ticket, monkeypatch, capsys):
+    ticket = idle_ticket
+    ticket.last["body"] = executor("Status: blocked\nWaiting on: Designer\nKey numbers: 1\nNext: wait")
+    monkeypatch.setattr(config, "load", lambda: ticket.config)
+    now_ts = time.time()
+    reset_core = now_ts + 1800.0
+    reset_gql = now_ts + 2400.0
+    github.record_rate_limit(github.RateLimit("core", 5000, 4321, reset_core, now_ts))
+    github.record_rate_limit(github.RateLimit("graphql", 5000, 4900, reset_gql, now_ts))
+
+    assert ding.main(["waits"]) == 0
+    captured = capsys.readouterr()
+    assert "#26 waiting on Designer" in captured.out
+    assert "GitHub core API:" not in captured.out
+    assert (
+        f"GitHub core API: 4321/5000 remaining (resets {github.format_utc_hm(reset_core)}); "
+        f"graphql: 4900/5000 (resets {github.format_utc_hm(reset_gql)})"
+    ) in captured.err
+
+    assert ding.main(["waits", "--json"]) == 0
+    captured_json = capsys.readouterr()
+    items = json.loads(captured_json.out)
+    assert len(items) == 1 and items[0]["ticket"] == 26
+    assert f"GitHub core API: 4321/5000 remaining (resets {github.format_utc_hm(reset_core)})" in captured_json.err
+
+
+def test_ding_gh_json_issue_view_rate_limit_uses_graphql_without_poisoning_core(monkeypatch):
+    now_ts = time.time()
+    core_reset = now_ts + 3600.0
+    gql_reset = now_ts + 900.0
+    github.record_rate_limit(github.RateLimit("core", 5000, 4900, core_reset, now_ts))
+
+    def fake_run(argv, **kwargs):
+        if list(argv) == ["gh", "api", "rate_limit"]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                json.dumps({
+                    "resources": {
+                        "core": {"limit": 5000, "remaining": 4900, "reset": int(core_reset)},
+                        "graphql": {"limit": 5000, "remaining": 0, "reset": int(gql_reset)},
+                    },
+                }),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv, 1, "", "GraphQL: API rate limit already exceeded for user ID 1\n",
+        )
+
+    monkeypatch.setattr(ding.subprocess, "run", fake_run)
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+
+    with pytest.raises(github.RateLimitError) as exc_info:
+        ding.gh_json(["issue", "view", "42", "--repo", "o/r", "--json", "comments"])
+    assert exc_info.value.resource == "graphql"
+    assert exc_info.value.reset_at == float(int(gql_reset))
+
+    core = github.cached_rate_limit("core")
+    gql = github.cached_rate_limit("graphql")
+    assert core is not None and core.remaining == 4900
+    assert gql is not None and gql.remaining == 0 and gql.reset_at == float(int(gql_reset))
+
+
+def test_ding_board_status_ready_to_close_and_create_sub_issue_handle_rate_limit(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/r"\n[status]\nclose_ok = "close ok"\n')
+    monkeypatch.setattr(ding, "github_repository", lambda: "o/r")
+    reset_at = time.time() + 600.0
+    rate_err = github.RateLimitError("graphql", reset_at, limit=5000)
+
+    def raise_rate_limit(arguments):
+        raise rate_err
+
+    monkeypatch.setattr(ding, "gh_json", raise_rate_limit)
+    assert ding.executor_comment_heads({THREAD: {42}}, loaded.status.fields) == {}
+    assert "executor comment lookup failed for #42:" in capsys.readouterr().err
+
+    assert ding.ready_to_close({THREAD: {42}}, loaded) == set()
+    assert "ready-to-close lookup failed for #42:" in capsys.readouterr().err
+
+    calls = []
+
+    def create_then_limit(arguments):
+        calls.append(arguments)
+        if len(calls) == 1:
+            return {"number": 77, "id": 7700}
+        raise github.RateLimitError("core", reset_at, limit=5000)
+
+    monkeypatch.setattr(ding, "gh_json", create_then_limit)
+    with pytest.raises(ValueError) as exc_info:
+        ding.create_sub_issue("o/r", 10, "Child", "Body")
+    message = str(exc_info.value)
+    assert "opened #77" in message and "attach it to #10" in message and "--issue 77" in message
+    assert "GitHub core API rate limited until" in message
+
+
+def test_pr_waits_records_graphql_rate_limit_and_does_not_cache_moved_head(review_pr, monkeypatch):
+    ticket = review_pr
+    calls = []
+    moved_head = {"active": True}
+
+    def fake_call(settings_arg, *args):
+        calls.append(args)
+        pr = {
+            "number": 7, "state": "OPEN", "isDraft": False,
+            "baseRefName": "main", "headRefOid": "new999",
+            "updatedAt": "2026-10-28T10:00:00Z", "url": "https://github.com/o/r/pull/7",
+            "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+            "commits": {"nodes": [{"commit": {
+                "oid": "old111" if moved_head["active"] else "new999",
+                "statusCheckRollup": {"contexts": {"nodes": [], "pageInfo": {"hasNextPage": False}}},
+            }}]},
+        }
+        payload = [{
+            "data": {
+                "rateLimit": {"limit": 5000, "remaining": 4987, "resetAt": "2026-10-28T13:00:00Z"},
+                "repository": {
+                    "defaultBranchRef": {"name": "main"},
+                    "pullRequests": {"nodes": [pr], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+                },
+            },
+        }]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(orchestrate, "call", fake_call)
+
+    with watch.poll_scope(60.0), pytest.raises(RuntimeError, match="HEAD moved"):
+        watch.pr_waits(ticket.config, "o/r", set())
+    assert github.read_cache("graphql:pr-waits:o/r", ttl=60.0) is None
+    gql = github.cached_rate_limit("graphql")
+    assert gql is not None and gql.limit == 5000 and gql.remaining == 4987 and gql.format_reset() == "13:00Z"
+
+    moved_head["active"] = False
+    with watch.poll_scope(60.0):
+        found = watch.pr_waits(ticket.config, "o/r", set())
+    assert len(found) == 1 and found[0]["head"] == "new999"
+    assert len(calls) == 2
+    assert github.read_cache("graphql:pr-waits:o/r", ttl=60.0) is not None
+
+
+def test_waits_omits_expired_rate_limit_snapshots(idle_ticket, monkeypatch, capsys):
+    ticket = idle_ticket
+    ticket.last["body"] = executor("Status: blocked\nWaiting on: Designer\nKey numbers: 1\nNext: wait")
+    monkeypatch.setattr(config, "load", lambda: ticket.config)
+    now_ts = time.time()
+
+    github.record_rate_limit(github.RateLimit("core", 5000, 100, now_ts - 60.0, now_ts - 120.0))
+    github.record_rate_limit(github.RateLimit("graphql", 5000, 200, now_ts - 60.0, now_ts - 120.0))
+    assert ding.main(["waits"]) == 0
+    assert capsys.readouterr().err == ""
+
+    github.record_rate_limit(github.RateLimit("core", 5000, 4500, now_ts + 1800.0, now_ts))
+    assert ding.main(["waits"]) == 0
+    err = capsys.readouterr().err
+    assert "GitHub core API: 4500/5000 remaining" in err
+    assert "graphql" not in err
+
+
+def test_next_due_handles_inf_naive_non_string_and_settle_drift(idle_ticket, monkeypatch):
+    assert watch.next_due("2026-10-28T12:00:00Z", float("inf")) == float("inf")
+    assert watch.next_due(None, float("inf")) == float("inf")
+    assert watch.next_due("2026-10-28T12:00:00", 900.0) == 0.0
+    assert watch.next_due(12345, 900.0) == 0.0
+    assert watch.next_due("not-a-timestamp", 900.0) == 0.0
+    assert watch.next_due("2026-10-28T12:00:00Z", 0.0) == 0.0
+    assert watch.next_due("2026-10-28T12:00:00Z", -10.0) == 0.0
+
+    ticket = idle_ticket
+    monkeypatch.setattr(config, "load", lambda: ticket.config)
+    monkeypatch.setattr(watch, "stale", lambda *args: [])
+    monkeypatch.setattr(watch, "stalled_wakes", lambda *args: ([], set()))
+    monkeypatch.setattr(watch, "idle", lambda *args: ([], {}))
+    monkeypatch.setattr(watch, "unanswered_design", lambda *args: [])
+    monkeypatch.setattr(watch, "unrouted_waits", lambda *args: [])
+    monkeypatch.setattr(watch, "missing_waiters", lambda *args: [])
+    monkeypatch.setattr(watch, "unread_roles", lambda *args: [])
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: [(watch.now(), "event", True)])
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: setattr(ticket.clock, "moment", ticket.clock.moment + timedelta(seconds=seconds)))
+
+    state = ticket.config.root / "settle-drift.json"
+    assert ding.main(["watch", "--state", str(state), "--interval", "60", "--stale-every", "3600", "--settle", "300"]) == 0
+    saved = json.loads(state.read_text())
+    assert saved["since"] == "2026-10-28T12:05:00Z"
+    assert saved["last_stale_at"] == "2026-10-28T12:00:00Z"
+    assert saved["last_idle_at"] == "2026-10-28T12:00:00Z"
+
+
+def test_role_handover_interrupts_long_rate_limit_sleep(tmp_path, monkeypatch, capsys):
+    take_role(tmp_path, monkeypatch, FIRST)
+    loaded = settings(tmp_path, ROLE_CONFIG)
+    monkeypatch.setattr(watch, "rate_limit_jitter", lambda: 5.0)
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    monkeypatch.setattr(
+        watch, "collect",
+        lambda *args, **kwargs: (_ for _ in ()).throw(github.RateLimitError("core", time.time() + 1800.0)),
+    )
+
+    slept: list[float] = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 1:
+            take_role(tmp_path, monkeypatch, SECOND)
+            as_session(monkeypatch, FIRST)
+
+    monkeypatch.setattr(watch.time, "sleep", fake_sleep)
+    state_path = tmp_path / "handover.json"
+    initial = json.dumps({"since": "2026-10-28T10:00:00Z", "seen": [], "stale": []})
+    state_path.write_text(initial)
+
+    args = SimpleNamespace(
+        state=state_path, checkout=None, since=None, skip_issue=[], role="总设计",
+        interval=60, settle=0, stale_hours=6, stale_every=3600, max_errors=1, stalled_hours=48,
+    )
+    assert watch.watch(args, loaded) == 3
+    assert sum(slept) == 60.0
+    assert f"role 总设计师 is held by {SECOND} since" in capsys.readouterr().out
+    assert state_path.read_text() == initial
+
+
+def test_tmux_issues_propagates_rate_limit_error(launched_job, kitchen, monkeypatch):
+    pane = launched_job()
+    now_ts = time.time()
+    reset_at = now_ts + 600.0
+
+    github.record_rate_limit(github.RateLimit("core", 5000, 0, reset_at, now_ts))
+    with pytest.raises(github.RateLimitError) as preflight:
+        watch.tmux_issues(pane, config.Config(root=kitchen), "o/r")
+    assert preflight.value.resource == "core" and preflight.value.reset_at == reset_at
+    assert launched_job.lookups == []
+
+    github._rate_limit_path("core").unlink()
+    monkeypatch.setattr(
+        ding, "gh_records",
+        lambda resource: (_ for _ in ()).throw(github.RateLimitError("core", reset_at, limit=5000))
+        if github.record_rate_limit(github.RateLimit("core", 5000, 0, reset_at, now_ts)) is None
+        else [],
+    )
+    with pytest.raises(github.RateLimitError) as post_lookup:
+        watch.tmux_issues(pane, config.Config(root=kitchen), "o/r")
+    assert post_lookup.value.resource == "core" and post_lookup.value.reset_at == reset_at

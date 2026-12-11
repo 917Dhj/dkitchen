@@ -3,8 +3,10 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def outside_claude_code(monkeypatch):
-    """Tests may run inside a Claude Code session; its identity must not leak into them."""
-    for key in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+    """Tests may run inside a Claude Code or Antigravity (agy) session; its identity must not leak into them."""
+    for key in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS",
+                "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_PROJECT_ID"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -15,3 +17,11 @@ def private_ding_state(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(root / "config"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude"))
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(root / "antigravity"))
+
+
+@pytest.fixture(autouse=True)
+def tickets_without_dependencies(monkeypatch):
+    """No test reads a real ticket from GitHub; a test of the dependency line sets its own ticket body."""
+    from dkitchen import ding
+    monkeypatch.setattr(ding, "ticket_body", lambda repo, number: "")

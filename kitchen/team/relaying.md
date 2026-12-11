@@ -18,7 +18,7 @@ The orchestrator, designer, and verifier message each other directly, without as
 
 All roles post from one GitHub account, so comments are told apart by how they are written, which is also how `ding watch` tells who wrote what:
 
-- Executor comments carry a `Codex session:` line, or a `Claude session:` line when a Claude Code session is the executor.
+- Executor comments carry a `Codex session:`, `Claude session:`, or `Agy session:` line.
 - The designer, verifier, and orchestrator start the first line with their role name: `Designer:`, `## Verifier:`, `Orchestrator:`.
 - A PR review comment starts with the line `ding review` writes.
 - Everything else is the user's. The user's comments never start with a role name.

@@ -48,16 +48,16 @@ Write it to `/tmp/dkitchen-handoff/<repo name>/<role>-<UTC time>.md`, outside th
 
 ### 4. Leave the role
 
-Stop your watch, since only one watch runs per state file and the incoming session must start its own. If it is still running when the incoming session takes the role, it exits on its own at its next poll. Then give the user the note's path and one line: open a new session and run `/shift-change take over <path>` in it.
+Stop your watch, since only one watch runs per state file and the incoming session must start its own; messages sent to the role meanwhile wait, and `ding role take` hands them to the incoming session. If the watch is still running when the incoming session takes the role, it exits on its own at its next poll. Then give the user the note's path and one line: open a new session (Claude Code or `agy`) and run `/shift-change take over <path>` in it.
 
 Done when the note exists, your watch is stopped, and the user has the path.
 
 ## Taking over
 
 1. **Read** the note, then `docs/agents/roles.md` and the files it points to for your role. The note is a snapshot: before acting on a ticket it lists, read that ticket's latest comments.
-2. **Sign in**: run `ding role take <role>` in this session, before starting your watch. It records this session's id as the role's holder; the previous holder's watch, if still running, exits on its own. Peers find you with `ding role <role>`, so there is nothing to tell them.
+2. **Sign in**: run `ding role take <role>` in this session, before starting your watch. It records this session's id as the role's holder; the previous holder's watch, if still running, exits on its own. Peers find you with `ding role <role>`, so there is nothing to tell them. When it prints messages the previous holder never read, they are yours: handle them with the open work.
 3. **Start your watch** as `docs/agents/watch.md` says, and check `ding night show`. If it says another watch is using its state file, the previous holder's watch has not reached its next poll yet; start yours again after it exits.
-   To message a peer role, run `ding role <peer> --to` and send with `SendMessage`, `to` set to what it prints. Look it up again for each send, and reply to an incoming message's `from`. Never use a session name or an address from the note.
+   To message a peer role, run `ding send --role <peer> --message …`; it finds the current holder each time, so never store a session id in a note.
 4. **Pick up the open work** in the note's order, each ticket from its latest comment.
 
 Done when `ding role <role>` prints your session's id, your watch runs, and you have read the latest state of every ticket the note lists.

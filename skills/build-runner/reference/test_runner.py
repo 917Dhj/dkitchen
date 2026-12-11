@@ -5,6 +5,7 @@ A repo's own runner gets the same tests in its tests area, pointed at its own en
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -98,6 +99,30 @@ def test_a_changed_input_file_stops_before_dispatch(tmp_path):
     done = finish(spec)
 
     assert done.returncode == 2 and "changed: template.txt" in done.stderr
+
+
+def test_a_resume_does_not_reread_inputs_whose_size_and_time_are_unchanged(tmp_path):
+    spec = kitchen(tmp_path, [{"id": "a"}, {"id": "b"}])
+    assert finish(spec).returncode == 0
+    (tmp_path / "outputs/toy/run/results/A--1--b.json").unlink()
+    template = tmp_path / "template.txt"
+    stat = template.stat()
+    template.write_bytes(b"x" * stat.st_size)  # same size, different bytes, original time
+    os.utime(template, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    done = finish(spec)
+
+    assert done.returncode == 0, done.stderr  # the recorded digest was trusted, so the file was not read again
+    assert set(results(spec)) == {"A--1--a", "A--1--b"}
+
+
+def test_a_touched_input_with_the_same_content_resumes(tmp_path):
+    spec = kitchen(tmp_path, [{"id": "a"}])
+    assert finish(spec).returncode == 0
+    template = tmp_path / "template.txt"
+    template.write_text(template.read_text())  # new modification time, same content
+
+    assert finish(spec).returncode == 0
 
 
 def test_changed_code_resumes_as_a_new_segment_with_a_warning(tmp_path):

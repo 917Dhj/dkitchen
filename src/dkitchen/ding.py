@@ -18,6 +18,7 @@ from pathlib import Path
 import socket
 import sys
 import time
+import unicodedata
 from uuid import UUID, uuid4
 
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +35,9 @@ ISSUE_REPOSITORY = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 STATUS_FIELDS = "Status,Waiting on,Key numbers,Next"
 SHELL_PROGRAMS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
 NO_LISTENER_EXIT = 3  # `ding send`: queued in a Claude Code inbox that no `ding inbox --wait` reads yet
+MAX_TARGET_CANDIDATES = 20
+SENDMESSAGE_ADDRESS = re.compile(r"^(?:uds|bridge|did):")
+ISSUE_MAP_WORKERS = 4  # bounded concurrent page fetches for open-issue comment scans
 
 
 class AppServerError(ValueError):
@@ -46,6 +50,12 @@ class AppServerUnavailable(ValueError):
 
 class NoFinalReply(ValueError):
     pass
+
+
+class MultipleSocketsError(ValueError):
+    def __init__(self, message: str, sockets: list[str]):
+        super().__init__(message)
+        self.sockets = sockets
 
 
 @contextmanager
@@ -78,14 +88,39 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _socket_alive(path: Path, timeout: float = 1.0) -> bool:
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(path))
+        return True
+    except OSError:
+        return False
+
+
 def discover_socket(directory: Path) -> str:
     candidates = sorted(path for path in directory.glob("*") if path.is_socket())
-    if len(candidates) != 1:
+    if len(candidates) == 1:
+        return str(candidates[0])
+    if len(candidates) == 0:
         raise ValueError(
-            f"Found {len(candidates)} App Server sockets in {directory}; "
+            f"Found 0 App Server sockets in {directory}; "
             "pass --socket with an existing App Server socket path."
         )
-    return str(candidates[0])
+    live = [path for path in candidates if _socket_alive(path)]
+    if len(live) == 1:
+        return str(live[0])
+    if len(live) > 1:
+        listing = ", ".join(str(path) for path in live)
+        raise MultipleSocketsError(
+            f"Found {len(live)} live App Server sockets in {directory}: {listing}; "
+            "pass --socket with an existing App Server socket path.",
+            [str(path) for path in live],
+        )
+    raise ValueError(
+        f"Found {len(candidates)} App Server sockets in {directory} (0 live); "
+        "pass --socket with an existing App Server socket path."
+    )
 
 
 def initialize(ws, *, deadline: float | None = None):
@@ -336,14 +371,31 @@ def worktrees(checkout: Path | None) -> list[Path]:
 
 
 def gh_json(arguments: list[str]):
+    from dkitchen import github
+
     result = subprocess.run(["gh", *arguments], capture_output=True, text=True, timeout=60)
     if result.returncode:
+        default_resource = (
+            "graphql"
+            if (
+                list(arguments[:2]) == ["api", "graphql"]
+                or list(arguments[:1]) == ["issue"]
+                or "graphql:" in (result.stderr or "").lower()
+            )
+            else "core"
+        )
+        github.check_cli_rate_limit(result, default_resource=default_resource)
         raise ValueError(f"gh failed: {result.stderr.strip()}")
     return json.loads(result.stdout)
 
 
 def gh_records(resource: str) -> list[dict]:
-    pages = gh_json(["api", "--paginate", "--slurp", resource])
+    from dkitchen import github
+
+    pages = github.retry_transient(
+        lambda _timeout: gh_json(["api", "--paginate", "--slurp", resource]),
+        max_attempts=2,
+    )
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
         raise ValueError("Malformed gh pagination result.")
     records = [record for page in pages for record in page]
@@ -362,29 +414,71 @@ def github_repository() -> str:
     return repo
 
 
-def ownership_note(repo: str, number: int, *, replace: bool = False) -> str:
-    claim = f"ding claim {repo}#{number}" + (" --replace" if replace else "")
+def ticket_body(repo: str, number: int) -> str:
+    issue = gh_json(["api", f"repos/{repo}/issues/{number}"])
+    if not isinstance(issue, dict):
+        raise ValueError("Malformed gh issue.")  # noqa: TRY004 - callers handle malformed gh data as ValueError
+    return issue.get("body") or ""
+
+
+def ticket_state(reference: str) -> str:
+    """`open` or `closed` for a ticket named OWNER/REPO#N."""
+    issue = gh_json(["api", f"repos/{reference.replace('#', '/issues/')}"])
+    if not isinstance(issue, dict) or issue.get("state") not in {"open", "closed"}:
+        raise ValueError(f"Malformed gh issue {reference}.")
+    return issue["state"]
+
+
+def dependency_references(body: str, label: str, repo: str) -> list[str]:
+    """The tickets, as OWNER/REPO#N, on the body's first line that starts with `label` (width-normalized)."""
+    prefix = unicodedata.normalize("NFKC", label).strip()
+    for line in unicodedata.normalize("NFKC", body).splitlines():
+        if line.strip().startswith(prefix):
+            found = [f"{owner or repo}#{number}"
+                     for owner, number in re.findall(rf"(?<![\w/.-])({ISSUE_REPOSITORY})?#([1-9][0-9]*)", line)]
+            return list(dict.fromkeys(found))
+    return []
+
+
+def dependency_note(settings, repo: str, number: int, reason: str | None) -> str | None:
+    """Refuse while a ticket on the body's `[watch] depends_line` line is open. With a reason, the line to leave
+    on the ticket instead; None when nothing is open."""
+    references = dependency_references(ticket_body(repo, number), settings.watch.depends_line, repo)
+    still_open = [reference for reference in references if ticket_state(reference) == "open"]
+    if not still_open:
+        return None
+    named = ", ".join(still_open)
+    if reason is None:
+        raise ValueError(f"{repo}#{number} depends on tickets that are still open: {named}; finish them first, or "
+                         "pass --deps-open REASON to go ahead and leave the reason on the ticket")
+    return f"Dependencies still open at dispatch: {named}. Reason: {reason}"
+
+
+def ownership_note(repo: str, number: int, *, replace: bool = False, deps_open: str | None = None) -> str:
+    claim = (f"ding claim {repo}#{number}" + (" --replace" if replace else "")
+             + (f" --deps-open {shlex.quote(deps_open)}" if deps_open else ""))
     return (f"You own ticket {repo}#{number}. Before anything else, run `{claim}` "
             "and do what it prints.\n\n")
 
 
-OWNER_LINE = re.compile(r"(?m)^[ \t]*(Codex|Claude) owner:[ \t]*([^\r\n]*)$")
+OWNER_LINE = re.compile(r"(?m)^[ \t]*(Codex|Claude|Agy) owner:[ \t]*([^\r\n]*)$")
+OWNER_PREFIX = {"Codex": "", "Claude": inbox.PREFIX, "Agy": inbox.AGY_PREFIX}
 
 
 def owner_references(body: str | None) -> list[str]:
-    """Owner lines in order: a Codex thread id as written, or `claude:<id>` for a Claude Code session."""
+    """Owner lines in order: a Codex thread id as written, or `claude:<id>` / `agy:<id>` for an inbox session."""
     if body is None:
         return []
     if not isinstance(body, str):
         raise ValueError("Malformed gh issue body.")  # noqa: TRY004 - callers handle malformed gh data as ValueError
-    return [value.strip().strip("`") if kind == "Codex" else inbox.PREFIX + value.strip().strip("`")
+    return [OWNER_PREFIX[kind] + value.strip().strip("`")
             for kind, value in OWNER_LINE.findall(body.replace("\r\n", "\n"))]
 
 
 def valid_owner(value: str) -> str:
     """The owner as a canonical target, or ValueError."""
     if inbox.is_target(value):
-        return inbox.target(inbox.bare(value))
+        return inbox.target(value)
     return str(UUID(value))
 
 
@@ -414,34 +508,57 @@ def live_owners(call, owners: list[str]) -> list[dict]:
 
 
 def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
-    """The ticket's owners still working: unarchived Codex sessions, Claude Code sessions with a live waiter."""
+    """The ticket's owners still working: unarchived Codex sessions, or active Claude Code / Antigravity sessions."""
     owners = ticket_owners(repo, number)
     found = []
     codex = [owner for owner in owners if not inbox.is_target(owner)]
     if codex:
         try:
-            with app_server(socket_path(path)) as call:
-                found += [{"id": thread["id"], "name": thread.get("name")} for thread in live_owners(call, codex)]
+            seen: dict[str, dict] = {}
+            probe_errors: list[str] = []
+            for sock in socket_candidates(path):
+                try:
+                    with app_server(sock) as call:
+                        for thread in live_owners(call, codex):
+                            seen.setdefault(thread["id"], {"id": thread["id"], "name": thread.get("name")})
+                except (ValueError, OSError) as exc:
+                    probe_errors.append(f"{sock}: {exc}")
+            found += list(seen.values())
+            if probe_errors and not seen:
+                raise ValueError("; ".join(probe_errors))
         except (ValueError, OSError) as exc:
             print(f"ding: could not check the ticket's Codex owners ({', '.join(codex)}): {exc}; "
                   "if one of them still works the ticket, stop", file=sys.stderr)
     for owner in owners:
-        if inbox.is_target(owner) and inbox.active(owner):
-            found.append({"id": owner, "name": f"Claude Code session, waiting or active in the last "
-                                               f"{inbox.ACTIVE_MINUTES} minutes"})
+        if not inbox.is_target(owner):
+            continue
+        kind = inbox.kind_of(owner) or "claude"
+        title, running = None, False
+        if kind == "agy":
+            from dkitchen import agy
+            conv = agy.get_conversation(owner)
+            if agy.conversation_archived(conv):
+                continue
+            title = agy.conversation_title(conv)
+            # A Desktop executor deep in a long turn may run no waiter for a while; it still works the ticket.
+            running = agy.conversation_run_state(conv) == "RUN_STATE_RUNNING"
+        if running or inbox.active(owner):
+            name = title or (f"{inbox.label(kind)} session, running" if running else
+                             f"{inbox.label(kind)} session, waiting or active in the last {inbox.ACTIVE_MINUTES} minutes")
+            found.append({"id": owner, "name": name})
     return found
 
 
-def create_sub_issue(repo: str, parent: int, title: str, first_line: str) -> int:
-    """Open a ticket whose body starts with first_line and attach it to parent as a sub-issue."""
-    child = gh_json(["api", f"repos/{repo}/issues", "-X", "POST", "-f", f"title={title}", "-f", f"body={first_line}\n"])
+def create_sub_issue(repo: str, parent: int, title: str, body: str, rerun: bool = True) -> int:
+    """Open a ticket with this body and attach it to parent as a sub-issue; `rerun` adds the `ding new --issue` hint."""
+    child = gh_json(["api", f"repos/{repo}/issues", "-X", "POST", "-f", f"title={title}", "-f", f"body={body}\n"])
     if not isinstance(child, dict) or not isinstance(child.get("number"), int) or not isinstance(child.get("id"), int):
         raise ValueError("Malformed gh issue.")
     try:
         gh_json(["api", f"repos/{repo}/issues/{parent}/sub_issues", "-X", "POST", "-F", f"sub_issue_id={child['id']}"])
-    except ValueError as exc:
-        raise ValueError(f"opened #{child['number']} but could not attach it to #{parent} ({exc}); attach it by hand, "
-                         f"then rerun with --issue {child['number']}") from exc
+    except (ValueError, RuntimeError) as exc:
+        raise ValueError(f"opened #{child['number']} but could not attach it to #{parent} ({exc}); attach it by hand"
+                         + (f", then rerun with --issue {child['number']}" if rerun else "")) from exc
     print(f"ding: opened #{child['number']} under #{parent}", file=sys.stderr)
     return child["number"]
 
@@ -496,21 +613,26 @@ def issue_session(number: int, path: str | None = None, repo: str | None = None)
         return next(iter(candidates))
     metadata = {}
     try:
-        with app_server(socket_path(path)) as call:
+        for sock in socket_candidates(path):
             try:
-                metadata = {thread["id"]: thread for thread in list_threads(call)}
+                with app_server(sock) as call:
+                    try:
+                        for thread in list_threads(call):
+                            metadata.setdefault(thread["id"], thread)
+                    except (OSError, ValueError):
+                        pass
+                    for thread_id in candidates:
+                        if thread_id in metadata:
+                            continue
+                        try:
+                            result = call("thread/read", {"threadId": thread_id, "includeTurns": False})
+                            thread = thread_metadata(result.get("thread"))
+                            if thread["id"] == thread_id:
+                                metadata[thread_id] = thread
+                        except (OSError, ValueError):
+                            pass
             except (OSError, ValueError):
                 pass
-            for thread_id in candidates:
-                if thread_id in metadata:
-                    continue
-                try:
-                    result = call("thread/read", {"threadId": thread_id, "includeTurns": False})
-                    thread = thread_metadata(result.get("thread"))
-                    if thread["id"] == thread_id:
-                        metadata[thread_id] = thread
-                except (OSError, ValueError):
-                    pass
     except (OSError, ValueError):
         pass
     rows = ["  ID\tNAME\tSTATUS\tCOMMENTS\tLAST_COMMENT\tLINK"]
@@ -526,19 +648,128 @@ def issue_session(number: int, path: str | None = None, repo: str | None = None)
         "Candidates:\n" + "\n".join(rows) + "\nSpecify a session UUID or exact session name instead.")
 
 
+def _configured_log_issue(repo: str) -> int | None:
+    try:
+        from dkitchen import config
+
+        loaded = config.load()
+        if loaded.log.issue and loaded.repository().lower() == repo.lower():
+            return loaded.log.issue
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _has_owner_line(comments: list[dict], number: int) -> bool:
+    for comment in comments:
+        if comment.get("issue_url") and int(comment["issue_url"].rsplit("/", 1)[-1]) != number:
+            continue
+        if owner_references(comment.get("body")):
+            return True
+    return False
+
+
+def _fetch_issue_comments_parallel(repo: str, records: list[dict]) -> dict[int, list[dict]]:
+    from dkitchen import github
+
+    def fetch_page(task: tuple[int, int | None]) -> tuple[int, int | None, list[dict]]:
+        number, page = task
+        if page is None:
+            return number, None, gh_records(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        data = github.rest_get(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}", ttl=0.0)
+        if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+            raise ValueError("Malformed gh comments page.")
+        return number, page, data
+
+    def fetch_batch(tasks: list[tuple[int, int | None]], dest: dict[tuple[int, int], list[dict]]) -> None:
+        if not tasks:
+            return
+        if len(tasks) == 1:
+            number, page, data = fetch_page(tasks[0])
+            dest[(number, page or 1)] = data
+            return
+        with ThreadPoolExecutor(max_workers=min(ISSUE_MAP_WORKERS, len(tasks))) as pool:
+            for number, page, data in pool.map(fetch_page, tasks):
+                dest[(number, page or 1)] = data
+
+    # Phase 1: check/fetch the last page of each issue first. If the last page already carries an
+    # owner line, earlier pages cannot override the latest owner and need not be fetched.
+    page_counts: dict[int, int] = {}
+    fetched: dict[tuple[int, int], list[dict]] = {}
+    first_wave: list[tuple[int, int | None]] = []
+    for issue in records:
+        number = issue["number"]
+        total = issue.get("comments")
+        if total == 0:
+            page_counts[number] = 0
+            continue
+        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+            last_page = (total + 99) // 100
+            page_counts[number] = last_page
+            cached = github.cached_issue_comments_page(repo, issue, last_page)
+            if cached is not None:
+                fetched[(number, last_page)] = cached
+            else:
+                first_wave.append((number, last_page))
+        else:
+            page_counts[number] = -1
+            first_wave.append((number, None))
+    fetch_batch(first_wave, fetched)
+
+    # Phase 2: for multi-page issues without an owner line on the last page, fetch pages 1..last-1.
+    second_wave: list[tuple[int, int | None]] = []
+    owner_only_last: set[int] = set()
+    for issue in records:
+        number = issue["number"]
+        last_page = page_counts[number]
+        if last_page <= 1:
+            continue
+        if _has_owner_line(fetched.get((number, last_page), []), number):
+            owner_only_last.add(number)
+            continue
+        for page in range(1, last_page):
+            cached = github.cached_issue_comments_page(repo, issue, page)
+            if cached is not None:
+                fetched[(number, page)] = cached
+            else:
+                second_wave.append((number, page))
+    fetch_batch(second_wave, fetched)
+
+    by_issue: dict[int, list[dict]] = {}
+    for issue in records:
+        number = issue["number"]
+        last_page = page_counts[number]
+        if last_page == 0:
+            by_issue[number] = []
+        elif last_page < 0:
+            by_issue[number] = fetched.get((number, 1), [])
+        elif number in owner_only_last:
+            by_issue[number] = fetched.get((number, last_page), [])
+        else:
+            comments: list[dict] = []
+            for page in range(1, last_page + 1):
+                comments.extend(fetched.get((number, page), []))
+            by_issue[number] = comments
+    return by_issue
+
+
 def issue_map(repo: str | None = None, *, raise_errors: bool = False) -> dict[str, set[int]]:
     try:
         repo = repo or github_repository()
-        issues = gh_records(f"repos/{repo}/issues?state=all&per_page=100")
-        comments = gh_records(f"repos/{repo}/issues/comments?per_page=100")
-        records = {issue["number"]: (issue, []) for issue in issues if "pull_request" not in issue}
-        for comment in comments:
-            number = int(comment["issue_url"].rsplit("/", 1)[-1])
-            if number in records:
-                records[number][1].append(comment)
+        issues = gh_records(f"repos/{repo}/issues?state=open&per_page=100")
+        log_issue = _configured_log_issue(repo)
+        records = [issue for issue in issues
+                   if "pull_request" not in issue and issue.get("number") != log_issue]
+        comments_by_issue = _fetch_issue_comments_parallel(repo, records) if records else {}
         mapping = {}
-        for number, (issue, comments) in records.items():
-            owner, candidates, _ = issue_references(issue, comments)
+        for issue in records:
+            number = issue["number"]
+            raw_comments = comments_by_issue.get(number, [])
+            comments = [comment for comment in raw_comments
+                        if not comment.get("issue_url")
+                        or int(comment["issue_url"].rsplit("/", 1)[-1]) == number]
+            owner, candidate_map, _ = issue_references(issue, comments)
+            candidates = list(candidate_map)
             if owner is not None:
                 try:
                     candidates = [valid_owner(owner)]
@@ -549,7 +780,7 @@ def issue_map(repo: str | None = None, *, raise_errors: bool = False) -> dict[st
             for thread_id in candidates:
                 mapping.setdefault(thread_id, set()).add(number)
         return mapping
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
         if raise_errors:
             raise
         print(f"ding: issue lookup failed: {' '.join(str(exc).split())}", file=sys.stderr)
@@ -587,30 +818,43 @@ def normalize_target(target: str | None, issue: int | None) -> str | None:
     return target
 
 
-def resolve_target(target: str | None, issue: int | None, path: str | None) -> str:
+def resolve_target(target: str | None, issue: int | None, path: str | None, *, role: str | None = None) -> str:
+    if role is not None:
+        from dkitchen import config, roles
+        return roles.target(role, config.load())
     target = normalize_target(target, issue)
+    if target and SENDMESSAGE_ADDRESS.match(target):
+        raise ValueError(f"{target!r} is a SendMessage address, not a ding target; "
+                         "use --role NAME, claude:<id>, agy:<id>, or '#N'.")
     if target and (inbox.is_target(target) or target.startswith("local_")):
-        return inbox.target(inbox.bare(target))
+        return inbox.target(target)
     try:
         thread_id = str(UUID(target))
     except (ValueError, TypeError, AttributeError):
         pass
     else:
-        # A bare UUID is a Codex thread unless a Claude Code waiter has run under it or recorded it as its transcript.
+        # A bare UUID is a Codex thread unless an inbox waiter has run under it or recorded it as its transcript.
         if inbox.paths(thread_id)[2].exists():
-            return inbox.target(thread_id)
+            return inbox.target(thread_id, inbox.session_kind(thread_id))
         session = inbox.by_transcript(thread_id)
-        return inbox.target(session) if session else thread_id
+        return inbox.target(session, inbox.session_kind(session)) if session else thread_id
     if target and (match := re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target)):
         return issue_session(int(match[2]), path, repo=match[1])
-    with app_server(socket_path(path)) as call:
+    sockets = socket_candidates(path)
+    if len(sockets) > 1:
+        return _resolve_target_across_sockets(target, sockets)
+    with app_server(sockets[0]) as call:
         threads = list_threads(call)
     matches = [thread for thread in threads if display_cell(thread["name"]) == target]
     if len(matches) == 1:
         return matches[0]["id"]
     candidates = matches or threads
+    shown = candidates[:MAX_TARGET_CANDIDATES]
     listing = "\n".join(f"  {display_cell(thread['name'])} ({thread['id']}) {display_cell(thread['cwd'])}"
-                        for thread in candidates) or "  none"
+                        for thread in shown) or "  none"
+    if len(candidates) > MAX_TARGET_CANDIDATES:
+        listing += (f"\n  ... and {len(candidates) - MAX_TARGET_CANDIDATES} more "
+                    "(run 'ding board --all' to list all sessions)")
     raise ValueError(f"Found {len(matches)} sessions named {target!r}. Candidates:\n{listing}")
 
 
@@ -714,7 +958,7 @@ def run_state(run: dict) -> str:
                     print(f"ding: ignoring incomplete run record tail ({run['record']})", file=sys.stderr)
                     break
                 raise
-            if isinstance(event, dict) and event.get("event") == "preflight":
+            if isinstance(event, dict) and event.get("event") in {"preflight", "no_progress"}:
                 continue
             if (not isinstance(event, dict) or not isinstance(event.get("run_id"), str)
                     or not event["run_id"] or not isinstance(event.get("event"), str)):
@@ -826,7 +1070,7 @@ def executor_comment_heads(mapping: dict[str, set[int]], fields: tuple[str, ...]
                     or not isinstance(comment.get("body"), str) for comment in comments)):
                 raise ValueError("Malformed gh comments.")
             return number, comments
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"ding: executor comment lookup failed for #{number}: {exc}", file=sys.stderr)
             return number, None
 
@@ -868,6 +1112,34 @@ def executor_comment_heads(mapping: dict[str, set[int]], fields: tuple[str, ...]
                 re.match(rf"^[ \t]*{re.escape(label)}:[ \t]*\S", line) for label, line in zip(fields, lines)):
             heads[thread_id] = " ".join(line.strip() for line in lines[:len(fields)])
     return heads
+
+
+def ready_to_close(mapping: dict[str, set[int]], settings) -> set[int]:
+    """The open tickets among those the board shows whose latest designer comment holds `[status] close_ok`."""
+    from dkitchen import watch
+    numbers = sorted({number for issues in mapping.values() for number in issues})
+    if not settings.status.close_ok or not numbers:
+        return set()
+    try:
+        repo = settings.repository()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"ding: ready-to-close lookup failed: {exc}", file=sys.stderr)
+        return set()
+
+    def cleared(number):
+        try:
+            issue = gh_json(["issue", "view", str(number), "--repo", repo, "--json", "state,comments"])
+            if issue["state"] != "OPEN":
+                return False
+            latest = next((comment for comment in reversed(issue["comments"])
+                           if watch.signer(comment["body"], settings) == settings.roles.designer), None)
+            return latest is not None and watch.clears_ticket(latest["body"], settings)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            print(f"ding: ready-to-close lookup failed for #{number}: {exc}", file=sys.stderr)
+            return False
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return {number for number, ready in zip(numbers, pool.map(cleared, numbers)) if ready}
 
 
 def process_snapshot(proc: Path = Path("/proc")) -> dict[int, dict]:
@@ -1000,14 +1272,14 @@ def infrastructure_process(argv: list[str]) -> bool:
         return (no_session or forwarding) and destination
     return (name.startswith("tmux:") or name in {
         "tmux", "sshd", "autossh", "cloudflared", "codex", "codex.js", "codex.py",
-        "claude", "claude.js", "code", "code-server", "vscode-server", "server-main.js",
+        "claude", "claude.js", "agy", "language_server", "code", "code-server", "vscode-server", "server-main.js",
         "vim", "nvim", "emacs", "zed", "sublime_text", "idea", "pycharm",
         "clangd", "gopls", "rust-analyzer", "pylsp", "pyright", "pyright-langserver",
         "pyright-langserver.js", "tsserver", "tsserver.js", "typescript-language-server",
         "eslintServer.js", "vscode-json-languageserver", "yaml-language-server",
     } or bool(re.fullmatch(r"codex-[A-Za-z0-9_-]+", name))
         or (name == "cli.js" and "claude-code" in Path(program).parts)
-        or bool({".vscode-server", ".vscode-remote"}.intersection(Path(program).parts)))
+        or bool({".vscode-server", ".vscode-remote", ".antigravity-hub-server"}.intersection(Path(program).parts)))
 
 
 def tmux_panes() -> dict[int, dict]:
@@ -1166,21 +1438,48 @@ def nonnegative_number(value: str) -> float:
 CLAUDE_BOARD_HOURS = 24  # a Claude Code session without a waiter stays on the board this long after its last activity
 
 
+def standing_holder_ids() -> set[str]:
+    """Session ids currently holding a standing role in any repository on this host, so `board --all` hides them too."""
+    try:
+        from dkitchen import roles
+        return roles.all_holder_ids()
+    except (OSError, ValueError):
+        return set()
+
+
 def claude_rows(roots: list[Path], *, all_threads: bool) -> list[tuple[list[str], str]]:
-    """Board rows, each with its claimed ticket, for Claude Code sessions that keep a ding inbox: waiting now, or
-    active within a day."""
+    """Board rows, each with its claimed ticket, for executor inbox sessions: waiting now, or active within a day.
+
+    Pure standing role holders (no claimed ticket) are listed by `ding role`, not on the executor board.
+    """
+    from dkitchen import agy
     rows = []
     cutoff = time.time_ns() - CLAUDE_BOARD_HOURS * 3600e9
+    standing_ids = standing_holder_ids()
     for entry in inbox.sessions():
         cwd = entry.get("cwd")
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            continue
+        if entry["id"] in standing_ids and not entry.get("ticket"):
             continue
         if not (entry["listening"] or entry["last_activity_ns"] >= cutoff):
             continue
         if not (all_threads or any(Path(cwd).resolve().is_relative_to(root) for root in roots)):
             continue
-        reply = inbox.last_reply(entry.get("transcript_id") or "")
-        rows.append(([inbox.target(entry["id"]), cwd, inbox.status(entry)["type"], inbox.target(entry["id"]),
+        kind = entry.get("kind") if entry.get("kind") in inbox.PREFIXES else "claude"
+        session_target = inbox.target(entry["id"], kind)
+        display_name = entry.get("title") or session_target
+        status_type = inbox.status(entry)["type"]
+        if kind == "agy":
+            conv = agy.get_conversation(session_target)
+            if conv is not None:
+                if agy.conversation_archived(conv) and not all_threads:
+                    continue
+                display_name = agy.conversation_title(conv) or display_name
+                if agy.conversation_run_state(conv) == "RUN_STATE_RUNNING":
+                    status_type = "active"
+        reply = inbox.entry_last_reply(entry)
+        rows.append(([display_name, cwd, status_type, session_target,
                       " ".join(reply_head(reply).splitlines()) if reply else ""], entry.get("ticket") or ""))
     return rows
 
@@ -1262,10 +1561,12 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
         fallback = issue_map()
         mapping.update({thread_id: fallback.get(thread_id, set()) for thread_id in unmatched})
     heads = executor_comment_heads({row[3]: mapping.get(row[3], set()) for row in rows}, status) if status else {}
+    ready = ready_to_close({row[3]: mapping.get(row[3], set()) for row in rows}, settings) if not no_issue_lookup else set()
     shown = any("progress" in run for run in runs.values())
     print("NAME\tCWD\tSTATUS\tISSUE\tHEAD\tRUN" + ("\tPROGRESS" if shown else ""))
     for name, cwd, status, thread_id, head in rows:
-        issue = ",".join(f"#{number}" for number in sorted(mapping.get(thread_id, set())))
+        issue = ",".join(f"#{number}" + (" (ready to close)" if number in ready else "")
+                         for number in sorted(mapping.get(thread_id, set())))
         state = run_state(runs[thread_id]) if thread_id in runs else ""
         cells = [name, cwd, status, issue, heads.get(thread_id, head), state]
         if shown:
@@ -1275,6 +1576,137 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
 
 def socket_path(explicit: str | None) -> str:
     return explicit or discover_socket(Path(f"/tmp/codex-daemon-{os.getuid()}"))
+
+
+def socket_candidates(explicit: str | None) -> list[str]:
+    try:
+        return [socket_path(explicit)]
+    except MultipleSocketsError as exc:
+        return list(exc.sockets)
+
+
+def _format_socket_thread(sock: str, thread: dict) -> str:
+    status = thread.get("status", {}).get("type", "unknown")
+    return f"  {sock}: {display_cell(thread['name'])} ({thread['id']}) [{status}] {display_cell(thread['cwd'])}"
+
+
+def _format_probed_sockets(sockets: list[str], errors: list[tuple[str, str]]) -> str:
+    error_by_socket = dict(errors)
+    lines = []
+    for sock in sockets:
+        detail = f" (probe failed: {error_by_socket[sock]})" if sock in error_by_socket else ""
+        lines.append(f"  {sock}{detail}")
+    return "\n".join(lines)
+
+
+def _unique_socket_match(matches: list[tuple[str, dict]]) -> tuple[str, dict] | None:
+    """Return the unique (socket, thread) match, or None when zero or ambiguous.
+
+    When multiple live daemons share a Codex session store, the same thread UUID appears as
+    loaded (idle/active) on its owning daemon and notLoaded on peers; route only if exactly
+    one daemon has that single UUID loaded and every other matching daemon reports notLoaded.
+    Distinct UUIDs, unexpected statuses, or multiple loaded/unloaded matches are refused.
+    """
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1 and len({thread["id"] for _, thread in matches}) == 1:
+        loaded = [(sock, thread) for sock, thread in matches if thread["status"]["type"] in {"idle", "active"}]
+        unloaded = [(sock, thread) for sock, thread in matches if thread["status"]["type"] == "notLoaded"]
+        if len(loaded) == 1 and len(loaded) + len(unloaded) == len(matches):
+            return loaded[0]
+    return None
+
+
+def _resolve_target_across_sockets(target: str | None, sockets: list[str]) -> str:
+    socket_matches: list[tuple[str, dict]] = []
+    all_threads: list[tuple[str, dict]] = []
+    errors: list[tuple[str, str]] = []
+    for sock in sockets:
+        try:
+            with app_server(sock) as call:
+                threads = list_threads(call)
+        except (OSError, ValueError) as exc:
+            errors.append((sock, str(exc) or type(exc).__name__))
+            continue
+        for thread in threads:
+            all_threads.append((sock, thread))
+            if display_cell(thread["name"]) == target:
+                socket_matches.append((sock, thread))
+    if errors:
+        probed = _format_probed_sockets(sockets, errors)
+        detail = ("\nMatches found on reachable sockets:\n"
+                  + "\n".join(_format_socket_thread(sock, thread) for sock, thread in socket_matches)
+                  if socket_matches else "")
+        raise ValueError(
+            f"Could not probe all {len(sockets)} live App Server sockets for session {target!r}; "
+            f"refusing to route on partial results (pass --socket to pick one).\n"
+            f"Probed sockets:\n{probed}{detail}"
+        )
+    chosen = _unique_socket_match(socket_matches)
+    if chosen is not None:
+        return chosen[1]["id"]
+    if len(socket_matches) > 1:
+        listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in socket_matches)
+        hint = ("pass --socket or specify a session UUID"
+                if len({sock for sock, _ in socket_matches}) > 1 else "specify a session UUID")
+        raise ValueError(
+            f"Found {len(socket_matches)} matches for session {target!r} across live App Server sockets; "
+            f"{hint}:\n{listing}"
+        )
+    probed = _format_probed_sockets(sockets, errors)
+    shown = all_threads[:MAX_TARGET_CANDIDATES]
+    candidates_listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in shown) or "  none"
+    if len(all_threads) > MAX_TARGET_CANDIDATES:
+        candidates_listing += (f"\n  ... and {len(all_threads) - MAX_TARGET_CANDIDATES} more "
+                               "(run 'ding board --all' to list all sessions)")
+    raise ValueError(
+        f"Found 0 sessions named {target!r} across {len(sockets)} live App Server sockets.\n"
+        f"Probed sockets:\n{probed}\nCandidates:\n{candidates_listing}"
+    )
+
+
+def socket_for_thread(thread_id: str, explicit: str | None) -> str:
+    sockets = socket_candidates(explicit)
+    if len(sockets) == 1:
+        return sockets[0]
+    matches: list[tuple[str, dict]] = []
+    errors: list[tuple[str, str]] = []
+    for sock in sockets:
+        try:
+            with app_server(sock) as call:
+                try:
+                    result = call("thread/read", {"threadId": thread_id, "includeTurns": False})
+                except AppServerError:
+                    continue
+                thread = thread_metadata(result.get("thread"))
+                if thread["id"] == thread_id:
+                    matches.append((sock, thread))
+        except (OSError, ValueError) as exc:
+            errors.append((sock, str(exc) or type(exc).__name__))
+    if errors:
+        probed = _format_probed_sockets(sockets, errors)
+        detail = ("\nMatches found on reachable sockets:\n"
+                  + "\n".join(_format_socket_thread(sock, thread) for sock, thread in matches)
+                  if matches else "")
+        raise ValueError(
+            f"Could not probe all {len(sockets)} live App Server sockets for session {thread_id}; "
+            f"refusing to route on partial results (pass --socket to pick one).\n"
+            f"Probed sockets:\n{probed}{detail}"
+        )
+    chosen = _unique_socket_match(matches)
+    if chosen is not None:
+        return chosen[0]
+    if len(matches) > 1:
+        listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in matches)
+        raise ValueError(
+            f"Session {thread_id} matched {len(matches)} live App Server sockets; "
+            f"pass --socket to pick one:\n{listing}"
+        )
+    probed = _format_probed_sockets(sockets, errors)
+    raise ValueError(
+        f"Session {thread_id} was not found on any live App Server socket. "
+        f"Probed sockets:\n{probed}"
+    )
 
 
 def same_message(inputs: object, message: str) -> bool:
@@ -1480,12 +1912,17 @@ def new_task(args) -> int:
     thread_id = None
     stage = "validation"
     try:
+        from dkitchen import agy
         executor = args.executor
-        printing = getattr(args, "print", False) or executor == "claude"
+        explicit_print = getattr(args, "print", False)
+        agy_desktop = executor == "agy" and not explicit_print and agy.available()
+        agy_fallback = getattr(args, "agy_fallback", "tmux")
+        agy_tmux = executor == "agy" and not explicit_print and not agy_desktop and agy_fallback == "tmux"
+        printing = explicit_print or executor == "claude" or (executor == "agy" and not agy_desktop and not agy_tmux)
         cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
-        if (cwd is None and not printing) or (cwd is not None and not cwd.is_dir()):
+        if (cwd is None and (executor == "codex" and not printing or agy_tmux)) or (cwd is not None and not cwd.is_dir()):
             raise ValueError("--cwd must name an existing directory.")
-        if not printing and not (args.name or "").strip():
+        if executor == "codex" and not printing and not (args.name or "").strip():
             raise ValueError("--name is required to create a Codex session.")
         message = message_text(args.message, args.message_file, None)
         if not message.strip():
@@ -1499,10 +1936,13 @@ def new_task(args) -> int:
                                  f"Open a sub-ticket for the new run with --parent {args.issue}, "
                                  "or pass --replace to hand the ticket to a new session")
         if args.issue is not None:
-            note = ownership_note(args.repo, args.issue, replace=getattr(args, "replace", False))
-            if printing and cwd is not None:
+            note = ownership_note(args.repo, args.issue, replace=getattr(args, "replace", False),
+                                  deps_open=getattr(args, "deps_open", None))
+            if (printing or executor == "agy") and cwd is not None:
                 note += f"Work in {cwd}.\n\n"
             message = note + message
+        elif executor == "agy" and cwd is not None:
+            message = f"Work in {cwd}.\n\n{message}"
         pointer = getattr(args, "pointer", None)
         if printing:
             if pointer:
@@ -1514,7 +1954,53 @@ def new_task(args) -> int:
                     print("ding: give that session the kitchen's checkout as an additional directory (`claude "
                           "--add-dir <kitchen>`, or add the folder to the session), so it can read the house rules",
                           file=sys.stderr)
+            elif executor == "agy" and not explicit_print:
+                print('ding: Antigravity ConversationService is unavailable here and [executor] agy_fallback = "print"; '
+                      "open an Antigravity session with the message below, or hand it to the user to open; "
+                      "nothing was created", file=sys.stderr)
             sys.stdout.write(message if message.endswith("\n") else message + "\n")
+            return 0
+        if executor == "agy":
+            if pointer:
+                message = f"{pointer}\n\n{message}"
+            agy_model = getattr(args, "agy_model", "") or ""
+            if agy_desktop:
+                stage = "ConversationService/CreateConversation"
+                tags = ["dkitchen", *([f"issue:{args.issue}"] if args.issue is not None else [])]
+                conv = agy.create_conversation(
+                    prompt=message,
+                    title=args.name,
+                    model=agy_model or None,
+                    project_id=getattr(args, "agy_project", "") or None,
+                    tags=tags,
+                )
+                cid = conv["id"]
+                thread_id = inbox.target(cid, "agy")
+                inbox.note_claim(
+                    cid,
+                    kind="agy",
+                    ticket=f"{args.repo}#{args.issue}" if args.issue is not None else None,
+                    cwd=str(cwd) if cwd is not None else None,
+                    title=args.name,
+                )
+                print(thread_id)
+                return 0
+            stage = "tmux launch"
+            kitchen_root = getattr(args, "kitchen_root", None)
+            add_dirs = (kitchen_root,) if kitchen_root is not None and kitchen_root != cwd else ()
+            session_name = agy.launch_tmux(
+                cwd=cwd,
+                message=message,
+                issue=args.issue,
+                name=args.name,
+                model=agy_model or None,
+                project=getattr(args, "agy_project", "") or None,
+                add_dirs=add_dirs,
+            )
+            # stdout stays empty: it carries a `ding send` address, and this session has none until it claims.
+            print(f"ding: started an agy executor in tmux session {session_name} (`tmux attach -t {session_name}`). "
+                  f"It has no ding address yet: once it runs `ding claim`, #{args.issue}'s `Agy owner:` line names it, "
+                  f"so send to '#{args.issue}'", file=sys.stderr)
             return 0
         stage = "connection"
         with app_server(socket_path(args.socket)) as call:
@@ -1600,22 +2086,28 @@ def send_task(args) -> int:
     record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with writer(record, blocking=True):
         record.chmod(0o600)
+    role_name = getattr(args, "role", None)
     event = {
         "event": "send_intent", "client_message_id": str(uuid4()), "sender": args.sender,
-        "target": args.thread_id if args.issue is None else f"#{args.issue}",
+        "target": f"role:{role_name}" if role_name is not None else (
+            args.thread_id if args.issue is None else f"#{args.issue}"),
         "thread_id": None, "message": args.message, "outcome": "failed", "error": None,
     }
     modes = {name: True for name in ("steer", "supersede", "interrupt") if getattr(args, name, False)}
     event.update(modes)
     path = None
     try:
-        event["target"] = normalize_target(args.thread_id, args.issue)
-        event["thread_id"] = resolve_target(event["target"], None, args.socket)
+        if role_name is not None:
+            event["thread_id"] = resolve_target(None, None, args.socket, role=role_name)
+        else:
+            event["target"] = normalize_target(args.thread_id, args.issue)
+            event["thread_id"] = resolve_target(event["target"], None, args.socket)
         if inbox.is_target(event["thread_id"]):
             if modes.get("interrupt"):
-                raise ValueError("--interrupt cannot stop a Claude Code session's turn; send without it")
+                name = inbox.label(inbox.kind_of(event["thread_id"]))
+                raise ValueError(f"--interrupt cannot stop a {name} session's turn; send without it")
         else:
-            path = socket_path(args.socket)
+            path = socket_for_thread(event["thread_id"], args.socket)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         event["error"] = str(exc) or type(exc).__name__
     if event["error"] is None:
@@ -1657,14 +2149,20 @@ def send_task(args) -> int:
     warning = "; do not blindly resend" if event["outcome"] in {"queued", "unknown"} else ""
     detail = f"; {event['error']}" if event["error"] else ""
     print(f"ding: {event['outcome']}{warning}{detail}; record: {record}", file=sys.stderr)
+    if event["outcome"] == "queued_behind_active" and not modes.get("steer") and not modes.get("interrupt"):
+        print("ding: hint: session is active; pass --steer to insert into the current turn", file=sys.stderr)
     return 0 if event["outcome"] in {"started", "steered", "queued_behind_active"} else (
         130 if event["error"] == "KeyboardInterrupt" else 1)
 
 
 def send_to_inbox(args, event: dict, record: Path, modes: dict) -> int:
-    """Deliver to a Claude Code session's inbox; succeed only when its waiter is there to read it."""
+    """Deliver to an inbox-backed session (Claude Code or Antigravity).
+
+    Exits NO_LISTENER_EXIT (3) when no waiter is listening unless --allow-no-listener is passed.
+    """
     if modes.get("steer"):
-        print("ding: a Claude Code session reads its inbox between turns; --steer queues the message there",
+        name = inbox.label(inbox.kind_of(event["thread_id"]))
+        print(f"ding: a {name} session reads its inbox between turns; --steer queues the message there",
               file=sys.stderr)
     try:
         delivery = inbox.deliver(event["thread_id"], args.message, args.sender,
@@ -1682,6 +2180,10 @@ def send_to_inbox(args, event: dict, record: Path, modes: dict) -> int:
     if event.get("withdrawn"):
         print(f"ding: withdrew {len(event['withdrawn'])} earlier unread message(s) from {args.sender}",
               file=sys.stderr)
+    if event["outcome"] == "no_listener" and getattr(args, "allow_no_listener", False):
+        print(f"ding: inbox_queued (no live listener; message saved to inbox); "
+              f"inbox: {event.get('inbox')}; record: {record}", file=sys.stderr)
+        return 0
     detail = f"; {event['error']}" if event.get("error") else ""
     print(f"ding: {event['outcome']}{detail}; inbox: {event.get('inbox')}; record: {record}", file=sys.stderr)
     return {"inbox_queued": 0, "no_listener": NO_LISTENER_EXIT}.get(event["outcome"], 1)
@@ -1733,7 +2235,7 @@ def run_task(args, command: list[str]) -> int:
             if inbox.is_target(args.thread_id):
                 notification.update(inbox.deliver(args.thread_id, args.message, "ding run", message_id=client_id))
             else:
-                path = socket_path(args.socket)
+                path = socket_for_thread(args.thread_id, args.socket)
                 notification.update(deliver_message(args.thread_id, args.message, path, client_id))
         except (OSError, ValueError, KeyboardInterrupt) as exc:
             notification["error"] = str(exc) or type(exc).__name__
@@ -1795,6 +2297,25 @@ def launch_preflight(args, command: list[str], record: Path, launch_id: str, set
     return True
 
 
+def launch_requirements(args, settings) -> None:
+    """Refuse a launch that lacks a flag `[launch] require` lists; --no-progress REASON exempts --progress."""
+    missing = []
+    if "progress" in settings.require and not args.progress and args.no_progress is None:
+        missing.append("--progress PATH (or --no-progress REASON for a task with no progress file)")
+    if "expect_hours" in settings.require and args.expect_hours is None:
+        missing.append("--expect-hours H")
+    if missing:
+        raise ValueError("[launch] require in .dkitchen.toml needs " + " and ".join(missing) + "; nothing was started")
+
+
+def record_no_progress(args, record: Path, launch_id: str) -> None:
+    if args.no_progress is None:
+        return
+    with writer(record):
+        append_jsonl(record, {"event": "no_progress", "launch_id": launch_id, "name": args.name,
+                              "reason": args.no_progress, "timestamp_ns": time.time_ns()})
+
+
 LAUNCH_LOG = re.compile(r"(?P<name>[A-Za-z0-9][A-Za-z0-9_-]{0,63})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.log")
 
 
@@ -1839,15 +2360,17 @@ def launch_task(args, command: list[str]) -> int:
         raise ValueError("launch name must be 1-64 letters, digits, underscores or hyphens, starting with a letter or digit")
     caller = inbox.current_session()
     if caller is None:
-        raise ValueError("launch must run inside a Codex session (CODEX_THREAD_ID) or a Claude Code session "
-                         "(CLAUDE_CODE_SESSION_ID), which it wakes when the task exits")
+        raise ValueError("launch must run inside a Codex session (CODEX_THREAD_ID), a Claude Code session "
+                         "(CLAUDE_CODE_SESSION_ID), or an Antigravity session (ANTIGRAVITY_CONVERSATION_ID), "
+                         "which it wakes when the task exits")
     kind, caller_id = caller
-    thread_id = caller_id if kind == "codex" else inbox.target(caller_id)
+    thread_id = caller_id if kind == "codex" else inbox.target(caller_id, kind)
     tmux = shutil.which("tmux")
     if tmux is None:
         raise ValueError("tmux executable not found in the caller's PATH")
     from dkitchen import config
     settings = config.load().launch
+    launch_requirements(args, settings)
     launch_id = str(uuid4())
     launch_records = (run_registry().parent / "launch-records").resolve()
     record = (Path(args.record) if args.record else launch_records / f"{launch_id}.jsonl").resolve()
@@ -1863,6 +2386,7 @@ def launch_task(args, command: list[str]) -> int:
     launch_records.mkdir(parents=True, exist_ok=True, mode=0o700)
     launch_records.chmod(0o700)
     prune_launch_logs(launch_records, settings.keep_days, tmux)
+    record_no_progress(args, record, launch_id)
     if not launch_preflight(args, command, record, launch_id, settings):
         return 1
     message_path = launch_records / f"{launch_id}.message.txt"
@@ -1901,7 +2425,7 @@ def launch_task(args, command: list[str]) -> int:
     if result.returncode:
         raise ValueError(f"tmux launch failed: {result.stderr.strip() or result.returncode}")
     print(f"ding: created ding-{args.name}/{args.name}; log: {log}; record: {record}")
-    if kind == "claude" and inbox.listener(caller_id) is None:
+    if kind in inbox.PREFIXES and inbox.listener(caller_id) is None:
         print("ding: the exit wake goes to this session's inbox; keep `ding inbox --wait` running as a background "
               "task to receive it", file=sys.stderr)
     return 0
@@ -1915,59 +2439,155 @@ def status_block(settings) -> str:
 
 
 def show_claude(args) -> int:
-    """`read`, `status`, and `info` for a Claude Code session, from its inbox record and transcript."""
+    """`read`, `status`, `info`, and `rename` (agy) for a Claude Code or Antigravity session."""
+    from dkitchen import agy
     session_id = inbox.bare(args.thread_id)
+    kind = inbox.kind_of(args.thread_id) or inbox.session_kind(session_id)
+    name = inbox.label(kind)
     if args.action == "rename":
-        raise ValueError(f"rename works on Codex sessions only; rename the Claude Code session {session_id} "
-                         "in Claude Code itself")
+        if kind == "agy":
+            if not agy.available():
+                raise ValueError(f"rename for Antigravity session {session_id} needs Antigravity ConversationService "
+                                 "(run inside Antigravity Desktop SSH, or rename it in Antigravity itself)")
+            agy.rename_conversation(session_id, args.name)
+            if inbox.known(session_id):
+                inbox._record(session_id, title=args.name)
+            print(inbox.target(session_id, "agy"))
+            return 0
+        raise ValueError(f"rename works on Codex sessions only; rename the {name} session {session_id} "
+                         f"in {name} itself")
     if not inbox.known(session_id):
-        raise ValueError(f"no inbox or record for Claude Code session {session_id} on this host")
+        raise ValueError(f"no inbox or record for {name} session {session_id} on this host")
     entry = inbox.session(session_id)
+    entry_kind = entry.get("kind") if entry.get("kind") in inbox.PREFIXES else kind
+    name = inbox.label(entry_kind)
     if args.action in {"status", "info"}:
-        print(json.dumps(inbox.status(entry) if args.action == "status" else inbox.describe(entry),
-                         ensure_ascii=False))
+        status_data = inbox.status(entry)
+        conv = agy.get_conversation(session_id) if entry_kind == "agy" else None
+        if conv is not None:
+            run_state = agy.conversation_run_state(conv)
+            if run_state == "RUN_STATE_RUNNING":
+                status_data["type"] = "active"
+            if run_state:
+                status_data["run_state"] = run_state
+            status_data["archived"] = agy.conversation_archived(conv)
+        if args.action == "status":
+            print(json.dumps(status_data, ensure_ascii=False))
+        else:
+            info_data = inbox.describe(entry)
+            info_data["status"] = status_data
+            if entry_kind == "agy":
+                info_data["name"] = agy.conversation_title(conv) or entry.get("title")
+            print(json.dumps(info_data, ensure_ascii=False))
         return 0
-    if not entry.get("transcript_id"):
-        raise NoFinalReply(f"no transcript recorded for Claude Code session {session_id}: "
-                           "it records one when it first runs `ding inbox --wait`")
-    reply = inbox.last_reply(entry["transcript_id"])
+    if entry_kind == "agy":
+        reply = inbox.agy_last_reply(session_id, entry.get("app_data_dir"))
+    else:
+        if not entry.get("transcript_id"):
+            raise NoFinalReply(f"no transcript recorded for {name} session {session_id}: "
+                               "it records one when it first runs `ding inbox --wait`")
+        reply = inbox.last_reply(entry["transcript_id"])
     if reply is None:
-        raise NoFinalReply(f"no assistant reply found in the transcript of Claude Code session {session_id}")
+        hint = (" (ding reads Antigravity's internal transcript, whose place or format may have changed; "
+                "read the reply in agy itself)" if entry_kind == "agy" else "")
+        raise NoFinalReply(f"no assistant reply found in the transcript of {name} session {session_id}{hint}")
     print(reply_head(reply) if args.head else reply)
     return 0
 
 
+def _parse_iso_timestamp(value: object) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def recent_open_issues(repo: str, *, hours: float = 24, now: float | None = None) -> list[dict]:
+    """Open issues (excluding PRs) created or updated within the last `hours` via `github.rest_get`."""
+    from dkitchen import github
+
+    moment = time.time() if now is None else float(now)
+    cutoff = moment - hours * 3600.0
+    items = github.rest_get(
+        f"repos/{repo}/issues?state=open&per_page=50&sort=updated&direction=desc",
+        ttl=0.0,
+        timeout=15.0,
+        now=moment,
+    )
+    if not isinstance(items, list):
+        return []
+    recent: list[dict] = []
+    for issue in items:
+        if not isinstance(issue, dict) or "pull_request" in issue or not isinstance(issue.get("number"), int):
+            continue
+        stamp = _parse_iso_timestamp(issue.get("updated_at") or issue.get("created_at"))
+        if stamp is not None and stamp >= cutoff:
+            recent.append(issue)
+    return recent
+
+
+def print_recent_open_issues(repo: str, *, hours: float = 24, exclude: int | None = None) -> None:
+    """Print a compact 1-line-per-issue stderr list of recent open issues to prevent duplicate tickets."""
+    try:
+        issues = [issue for issue in recent_open_issues(repo, hours=hours) if issue["number"] != exclude]
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"ding: could not list recent open issues in {repo}: {exc}", file=sys.stderr)
+        return
+    if not issues:
+        return
+    print(f"ding: recent open issues in {repo} (last {hours:g}h):", file=sys.stderr)
+    for issue in issues[:20]:
+        title = " ".join(str(issue.get("title") or "").split())
+        updated = str(issue.get("updated_at") or "")
+        print(f"  #{issue['number']} {title} ({updated})", file=sys.stderr)
+    if len(issues) > 20:
+        print(f"  ... and {len(issues) - 20} more", file=sys.stderr)
+
+
 def claim_task(args) -> int:
     """Post this session's owner line on a ticket, then say what to do next."""
-    from dkitchen import config
+    from dkitchen import config, copies
     settings = config.load()
     caller = inbox.current_session()
-    if caller is None:
-        raise ValueError("claim must run inside the executor's own session: a Codex session (CODEX_THREAD_ID) "
-                         "or a Claude Code session (CLAUDE_CODE_SESSION_ID)")
+    if caller is None or caller[0] not in {"codex", "claude", "agy"}:
+        raise ValueError("claim must run inside the executor's own session: a Codex session (CODEX_THREAD_ID), "
+                         "a Claude Code session (CLAUDE_CODE_SESSION_ID), or an Antigravity session "
+                         "(ANTIGRAVITY_CONVERSATION_ID)")
     kind, session_id = caller
-    target = normalize_target(args.ticket, None)
+    raw_ticket = args.ticket.strip() if isinstance(args.ticket, str) else args.ticket
+    if isinstance(raw_ticket, str) and re.fullmatch(r"[1-9][0-9]*", raw_ticket):
+        raw_ticket = f"#{raw_ticket}"
+    target = normalize_target(raw_ticket, None)
     match = re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target or "")
     if not match:
-        raise ValueError("claim takes a ticket: '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
+        raise ValueError("claim takes a ticket: 'NUMBER', '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     repo, number = match[1], int(match[2])
-    me = session_id if kind == "codex" else inbox.target(session_id)
+    me = session_id if kind == "codex" else inbox.target(session_id, kind)
     if not args.replace:
         others = [owner for owner in live_ticket_owners(repo, number, args.socket) if owner["id"] != me]
         if others:
             named = ", ".join(f"{owner['id']} ({owner.get('name') or 'unnamed'})" for owner in others)
             raise ValueError(f"{repo}#{number} already has an executor that is still working: {named}; "
                              "pass --replace only when this session is taking the ticket over")
-    label = "Codex" if kind == "codex" else "Claude"
-    body = f"{status_block(settings)}\n\n{label} owner: {session_id}\n\n{label} session: {session_id}\n"
+    override = dependency_note(settings, repo, number, args.deps_open)
+    label = {"codex": "Codex", "claude": "Claude", "agy": "Agy"}[kind]
+    body = (f"{status_block(settings)}\n\n" + (f"{override}\n\n" if override else "")
+            + f"{label} owner: {session_id}\n\n{label} session: {session_id}\n")
     result = subprocess.run(["gh", "issue", "comment", str(number), "--repo", repo, "--body-file", "-"],
                             input=body, capture_output=True, text=True, timeout=60, check=False)
     if result.returncode:
         raise ValueError(f"could not post the owner line: {result.stderr.strip() or result.returncode}")
-    if kind == "claude":
-        inbox.note_claim(session_id, ticket=f"{repo}#{number}", cwd=os.getcwd())
+    if kind in inbox.PREFIXES:
+        inbox.note_claim(session_id, kind=kind, ticket=f"{repo}#{number}", cwd=os.getcwd())
+    copies.register_worktree(f"{repo}#{number}", Path.cwd(), session_id)
     print(f"ding: claimed {repo}#{number} as {label} owner {session_id}: {result.stdout.strip()}", file=sys.stderr)
-    if kind == "claude":
+    print(f"Sign every issue body or comment you post with the line `{label} session: {session_id}`.")
+    if kind in inbox.PREFIXES:
         print("Next: run `ding inbox --wait` as a background task, on its own (no &, no redirection, nothing "
               "chained before it). Messages and task-exit wakes for this ticket arrive through it. When it wakes "
               "you, start it again at once, then handle what it printed; keep it running whenever you are working.")
@@ -1991,14 +2611,17 @@ def main(argv=None) -> int:
         installed = "unknown"
     parser.add_argument("--version", action="version", version=f"ding {installed}")
     commands = parser.add_subparsers(dest="action", required=True)
-    sub = commands.add_parser("new", help="Dispatch an executor: create a Codex session with its first message, "
-                                          "or print the first message for a Claude Code session")
-    sub.add_argument("--cwd", help="Existing working directory for the session (required to create a Codex session)")
+    sub = commands.add_parser("new", help="Dispatch an executor: create a Codex or Antigravity (agy) session with "
+                                          "its first message, or print the first message for a Claude Code session")
+    sub.add_argument("--cwd", help="Existing working directory for the session (required for Codex and agy tmux)")
     sub.add_argument("--name", help="Session title; with --issue, filled into the [sessions] name template "
                                     "(required to create a Codex session)")
-    sub.add_argument("--executor", choices=("codex", "claude"),
+    sub.add_argument("--executor", choices=("codex", "claude", "agy"),
                      help="Executor kind for this dispatch (default: [executor] default in .dkitchen.toml, else codex); "
                           "claude implies --print")
+    sub.add_argument("--model", help="With --executor agy: model ID (default: [executor] agy_model in .dkitchen.toml)")
+    sub.add_argument("--project", help="With --executor agy: Antigravity Desktop projectId "
+                                       "(default: [executor] agy_project, else $ANTIGRAVITY_PROJECT_ID)")
     sub.add_argument("--print", action="store_true",
                      help="Check ownership and print the full first message; create no session")
     owned = sub.add_mutually_exclusive_group()
@@ -2009,6 +2632,11 @@ def main(argv=None) -> int:
                                                   "as with --issue")
     sub.add_argument("--title", help="With --parent: the sub-ticket's title (default: --name)")
     sub.add_argument("--replace", action="store_true", help="With --issue: take over a ticket another session owns")
+    sub.add_argument("--deps-open", metavar="REASON",
+                     help="Go ahead although a ticket on the ticket's dependency line is still open, and leave "
+                          "REASON on the ticket")
+    sub.add_argument("--show-recent", action="store_true",
+                     help="Print open issues created or updated in the last 24h on stderr before creating a session")
     message = sub.add_mutually_exclusive_group(required=True)
     message.add_argument("--message", help="First message text, or '-' to read stdin")
     message.add_argument("--message-file", help="UTF-8 file holding the first message")
@@ -2017,7 +2645,7 @@ def main(argv=None) -> int:
     board.add_argument("--all", action="store_true", help="Include all non-archived sessions")
     board.add_argument("--status", action="store_true", help="Show the latest executor comment status block")
     board.add_argument("--no-issue-lookup", action="store_true",
-                       help="Attribute tickets only from [sessions] name; skip GitHub ownership lookup")
+                       help="Attribute tickets only from [sessions] name; skip GitHub ownership and ready-to-close lookups")
     board.add_argument("--status-fields", type=status_fields,
                        help="Comma-separated field names that open a status block (default: $DING_STATUS_FIELDS, "
                             f"then [status] fields in .dkitchen.toml, then '{STATUS_FIELDS}')")
@@ -2026,6 +2654,7 @@ def main(argv=None) -> int:
                        help="Minimum age in seconds for the local unwrapped process audit (default: 600)")
     board.add_argument("--min-cpu", type=nonnegative_number, default=10,
                        help="Minimum lifetime CPU percent per core outside tmux panes (default: 10)")
+    send_parser = None
     for action, summary in (("read", "Print a session's latest final reply"),
                             ("status", "Print a session's App Server status as JSON"),
                             ("info", "Print a session's ID, name, working directory, and status as JSON"),
@@ -2036,18 +2665,33 @@ def main(argv=None) -> int:
         sub = commands.add_parser(action, help=summary)
         if action == "launch":
             sub.add_argument("--skip-preflight", metavar="REASON", help="Skip the repository preflight and record why")
+            sub.add_argument("--no-progress", metavar="REASON",
+                             help="The task has no progress file; exempts [launch] require's progress and records why")
             sub.add_argument("name", help="Name of the dedicated ding-NAME tmux session and its first window")
+        elif action == "send":
+            send_parser = sub
+            sub.add_argument("target_or_message", nargs="?", metavar="TARGET",
+                             help="Target (UUID, claude:<id>, agy:<id>, name, '#NUMBER', OWNER/REPO#NUMBER, or URL), or message when --issue/--role is given")
+            sub.add_argument("positional_message", nargs="?", metavar="MESSAGE",
+                             help="Optional message text (alternative to --message / --message-file)")
+            target = sub.add_mutually_exclusive_group()
+            target.add_argument("--issue", type=int, help="Issue's latest owner line, or its unique Codex session")
+            target.add_argument("--role", metavar="NAME",
+                                help="Standing role held by a session (`ding role take NAME`), aliases included")
         else:
             target = sub.add_mutually_exclusive_group(required=True)
-            target.add_argument("thread_id", nargs="?", help="Session UUID, exact name, '#NUMBER', OWNER/REPO#NUMBER, or GitHub issue/pull URL")
+            target.add_argument("thread_id", nargs="?", help="Session UUID, claude:<id>, agy:<id>, exact name, '#NUMBER', OWNER/REPO#NUMBER, or GitHub issue/pull URL")
             target.add_argument("--issue", type=int, help="Issue's latest owner line, or its unique Codex session")
+            if action != "rename":
+                target.add_argument("--role", metavar="NAME",
+                                    help="Standing role held by a session (`ding role take NAME`), aliases included")
         sub.add_argument("--socket", help="Existing local App Server Unix socket path")
         if action == "read":
             sub.add_argument("--head", action="store_true", help="Print only the first paragraph of the final reply")
         if action == "rename":
             sub.add_argument("--name", required=True, help="New session name, preserved exactly as supplied")
         if action in {"send", "run", "launch"}:
-            message = sub.add_mutually_exclusive_group(required=action != "launch")
+            message = sub.add_mutually_exclusive_group(required=action == "run")
             message.add_argument("--message", help="Message text, or '-' to read stdin")
             message.add_argument("--message-file", help="UTF-8 message file")
             sub.add_argument("--from", dest="sender", help="Prefix the message with '[from NAME]' on its own line")
@@ -2058,6 +2702,8 @@ def main(argv=None) -> int:
                              help="First delete this --from sender's earlier messages still queued for the session")
             sub.add_argument("--interrupt", action="store_true",
                              help="First stop the session's current turn; only when that work is known to be obsolete")
+            sub.add_argument("--allow-no-listener", action="store_true",
+                             help="Exit 0 with inbox_queued when an inbox-backed session has no live listener (default: exit 3)")
         if action in {"run", "launch"}:
             sub.add_argument("--record", required=action == "run", help="Append-only local exit/notification JSONL")
             sub.add_argument("--progress", help="The task's progress.json (progress-v1), shown by `ding board`")
@@ -2067,16 +2713,35 @@ def main(argv=None) -> int:
             sub.epilog = ("Task command follows --, for example: launch NAME -- python task.py" if action == "launch" else
                           "Task command follows --, for example: run UUID --message TEXT --record exit.jsonl -- python task.py")
     sub = commands.add_parser("claim", help="Post this session's owner line on a ticket and print the next step",
-                              description="Run by the executor itself. Posts `Codex owner:` or `Claude owner:` with a "
-                                          "status block, refusing while another working executor owns the ticket.")
-    sub.add_argument("ticket", help="'#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
+                              description="Run by the executor itself. Posts `Codex owner:`, `Claude owner:`, or "
+                                          "`Agy owner:` with a status block, refusing while another working executor "
+                                          "owns the ticket.")
+    sub.add_argument("ticket", help="'NUMBER', '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     sub.add_argument("--replace", action="store_true", help="Take over a ticket another working session owns")
+    sub.add_argument("--deps-open", metavar="REASON",
+                     help="Claim although a ticket on the ticket's dependency line is still open, and put REASON "
+                          "in the claim comment")
     sub.add_argument("--socket", help="Existing local App Server Unix socket path")
-    sub = commands.add_parser("inbox", help="Print a Claude Code session's unread messages; --wait blocks until one arrives",
-                              description="Messages ding sends to a Claude Code session wait in its inbox. Keep "
-                                          "`ding inbox --wait` running as a background task: it exits when messages "
-                                          "arrive, which wakes the session; start it again after handling them.")
-    sub.add_argument("session", nargs="?", help="Claude Code session id (default: the calling session)")
+    sub = commands.add_parser("own", help="Record a copy a tool made for a ticket, so `ding close` removes it",
+                              description="Registers PATH, a directory or git worktree made for the ticket, on this "
+                                          "machine. `ding claim` already registers the executor's own worktree.")
+    sub.add_argument("path", help="Existing directory, not a symbolic link or a main checkout")
+    sub.add_argument("--ticket", type=int, required=True, metavar="N", help="Ticket that owns the copy")
+    sub = commands.add_parser("close", help="Close a ticket, then remove the worktrees and copies registered to it",
+                              description="Refuses while a working session owns the ticket. Closes it with gh, then "
+                                          "removes what `ding claim` and `ding own` registered for it: a worktree "
+                                          "with `git worktree remove` (never --force: a dirty one is kept), a "
+                                          "registered directory with a recursive delete. Unregistered paths are "
+                                          "never touched.")
+    sub.add_argument("ticket", type=int, metavar="N")
+    sub.add_argument("--comment", help="Comment to leave when closing")
+    sub.add_argument("--dry-run", action="store_true", help="Print what would be closed and removed; change nothing")
+    sub.add_argument("--socket", help="Existing local App Server Unix socket path")
+    sub = commands.add_parser("inbox", help="Print a Claude Code or Antigravity (agy) session's unread messages; --wait blocks until one arrives",
+                              description="Messages ding sends to a Claude Code or Antigravity (agy) session wait in "
+                                          "its inbox. Keep `ding inbox --wait` running as a background task: it exits "
+                                          "when messages arrive, which wakes the session; start it again after handling them.")
+    sub.add_argument("session", nargs="?", help="Session id (claude:<id>, agy:<id>, or bare id; default: the calling session)")
     reading = sub.add_mutually_exclusive_group()
     reading.add_argument("--wait", action="store_true", help="Wait for a message; hold the session's listener lock")
     reading.add_argument("--all", action="store_true", help="Print every message, read or not, and mark nothing")
@@ -2119,16 +2784,22 @@ def main(argv=None) -> int:
                      help="PR number, reviewed HEAD (full SHA or prefix), and pass or changes; with --ticket, only the verdict")
     sub.add_argument("--ticket", type=int, help="Ticket whose run stage was verified, instead of a PR; with PR SHA, the ticket whose code issues the text may cite")
     sub.add_argument("--body-file", required=True, type=Path, help="UTF-8 review text")
+    sub.add_argument("--repo", help="Target PR repository OWNER/REPO (overrides configured code repo)")
     sub = commands.add_parser("merge", help="Merge a reviewed PR at the reviewed HEAD",
                               description="Merge only at the reviewed HEAD into the default branch. With [merge] review_check set, "
                                           "require that review status on the HEAD. In .dkitchen.toml, [merge] required_checks = [\"ci\"] "
                                           "requires success on that exact HEAD. Default: [] (no check gate). "
                                           "Missing, pending, failed, neutral or skipped checks refuse immediately; "
-                                          "there is no bypass flag. With [merge] refresh = \"CMD {pr} --base {tip}\", CMD then "
+                                          "there is no bypass flag. Refuses PRs or linked tickets carrying [merge] hold_label "
+                                          "(default 'hold-merge') or unacknowledged post-review actionable rulings (--ack-ruling). "
+                                          "With [merge] refresh = \"CMD {pr} --base {tip}\", CMD then "
                                           "runs in the repo root and must validate against {tip}: a nonzero exit refuses, and it runs again (at most 3 times) while the "
                                           "default branch moves.")
     sub.add_argument("pr", type=int, help="PR number")
     sub.add_argument("sha", help="The HEAD that was reviewed (full or prefix)")
+    sub.add_argument("--repo", help="Target PR repository OWNER/REPO (overrides configured code repo)")
+    sub.add_argument("--ack-ruling", action="store_true",
+                     help="Proceed despite post-review actionable rulings on linked ticket(s)")
     sub = commands.add_parser("log", help="Post an entry to the orchestrator log ticket",
                               description="Post a signed, UTC-stamped entry to the orchestrator log ticket. With [log] issue "
                                           "set, --issue N for any other ticket is refused (use `gh issue comment` for a note on "
@@ -2192,7 +2863,7 @@ def main(argv=None) -> int:
     sub.add_argument("--skip-issue", type=int, action="append", default=[],
                        help="Ticket to ignore; the orchestrator log ticket is always ignored")
     sub.add_argument("--checkout", type=Path, help="Checkout where `ding board` lists ticket sessions (default: this repository)")
-    sub.add_argument("--interval", type=float, default=90, help="Seconds between polls (default: 90)")
+    sub.add_argument("--interval", type=float, default=30, help="Seconds between polls (default: 30)")
     sub.add_argument("--settle", type=float, default=300, help="After the first trigger, seconds to wait to batch more (default: 300)")
     sub.add_argument("--stale-hours", type=float, default=6, help="Executor silence that counts as stale (default: 6)")
     sub.add_argument("--stale-every", type=float, default=3600, help="Seconds between stale checks (default: 3600)")
@@ -2240,18 +2911,17 @@ def main(argv=None) -> int:
                                           "(default ~/.config/dkitchen/kitchens.toml).")
     sub.add_argument("words", nargs="*", metavar="[link CODE_CHECKOUT]")
     sub = commands.add_parser("role", help="Record or print which session holds each role, by session id",
-                              description="ding role: list every role with a holder (role, kind, id, since). "
+                              description="ding role: list every role with a holder (role, kind, id, status, since). "
                                           "ding role NAME: print only NAME's holder id; exit 1 when nobody holds it. "
-                                          "ding role NAME --to: print the address that reaches the holder now, for "
-                                          "SendMessage's to: uds:<socket> of its one live Claude Code process, or "
-                                          "a Codex thread id; exit 1 when there is none or more than one. "
+                                          "ding role NAME --to: print the `ding send` target that reaches the holder "
+                                          "(claude:<id>, agy:<id>, or Codex thread id). "
                                           "ding role take NAME: record this session as NAME's holder; run it inside "
                                           "that session. NAME is the orchestrator, a designer line, or the verifier, aliases included. "
                                           "Records are per repository, on this host, under "
                                           "~/.local/state/ding/roles/OWNER-REPO.jsonl.")
     sub.add_argument("words", nargs="*", metavar="[take] NAME")
-    sub.add_argument("--to", action="store_true", help="Print the address that reaches NAME's holder now, "
-                                                       "looked up fresh; never store it")
+    sub.add_argument("--to", action="store_true", help="Print the `ding send` target that reaches NAME's holder "
+                                                       "(claude:<id>, agy:<id>, or Codex thread id)")
     sub = commands.add_parser(
         "rule", help="Post the designer's ruling on a ticket after checking it, and tell a session",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2272,17 +2942,19 @@ def main(argv=None) -> int:
                "  ding rule 42 reply.md --reply-to https://github.com/o/r/issues/42#issuecomment-123 --notify '#42'\n"
                "  gh api repos/o/r/issues/42 --jq .body > base.md   # take the baseline, edit a copy, then:\n"
                "  ding rule 42 new-body.md --edit-body --base base.md\n"
-               "  ding rule 42 reply.md --no-notify   # an actionable ruling meant for the orchestrator\n"
-               "--notify takes what `ding send` takes: a Codex session (UUID, name), '#N', or a ticket URL, which\n"
-               "also reach a Claude Code executor's inbox. A SendMessage address (uds:, bridge:, did:) is refused;\n"
-               "tell those sessions with SendMessage after the URL is printed.")
+               "  ding rule 42 reply.md --notify-role Orchestrator   # an actionable ruling meant for the orchestrator\n"
+               "--notify takes what `ding send` takes: a Codex session (UUID, name), claude:<id>, agy:<id>, '#N', or\n"
+               "a ticket URL, which also reaches a Claude Code executor's inbox; --notify-role takes a standing role.\n"
+               "A SendMessage address (uds:, bridge:, did:) is refused before posting; use --notify-role instead.")
     sub.add_argument("ticket", type=int, help="Ticket number")
     sub.add_argument("draft", help="Draft file (UTF-8): the comment, or with --edit-body the new ticket body")
     sub.add_argument("--reply-to", help="Comment answered, as its link or id; stops when later comments exist")
     sub.add_argument("--force", action="store_true", help="With --reply-to: post although later comments exist")
     tell = sub.add_mutually_exclusive_group()
-    tell.add_argument("--notify", help="Session to tell, as for `ding send` (UUID, name, '#N', ticket URL); "
+    tell.add_argument("--notify", help="Session to tell, as for `ding send` (UUID, claude:<id>, agy:<id>, name, '#N', ticket URL); "
                                        "default for a type in [rule] notify_types: '#N'")
+    tell.add_argument("--notify-role", metavar="NAME",
+                      help="Standing role to tell, resolved via `ding role` before posting")
     tell.add_argument("--no-notify", action="store_true",
                       help="Tell nobody, although the type notifies the ticket's executor by default")
     sub.add_argument("--edit-body", action="store_true", help="Replace the ticket body, not add a comment; needs --base")
@@ -2295,6 +2967,21 @@ def main(argv=None) -> int:
     sub.add_argument("--tolerance", type=int, default=0, help="check-refs: lines around a reference that may hold its name")
     sub.add_argument("--repo", help="Repository (default: repo in .dkitchen.toml, then the one gh sees)")
     sub.add_argument("--offline", action="store_true", help="check-refs: do not ask GitHub")
+    sub = commands.add_parser("ticket", help="Open a ticket from a draft after `ding check-refs` finds nothing wrong "
+                                              "in it")
+    sub.add_argument("draft", help="Draft file (UTF-8): the ticket's body")
+    sub.add_argument("--title", required=True, help="The ticket's title")
+    sub.add_argument("--parent", type=int, help="Open it as a sub-ticket of this ticket: the body then starts with "
+                                                "the [sessions] parent line, and it is attached as a sub-issue")
+    where = sub.add_mutually_exclusive_group()
+    where.add_argument("--ref", default="origin/main", help="check-refs: Git revision the references point into "
+                                                            "(default: origin/main)")
+    where.add_argument("--root", type=Path, help="check-refs: directory to read files from instead")
+    sub.add_argument("--tolerance", type=int, default=0, help="check-refs: lines around a reference that may hold its name")
+    sub.add_argument("--repo", help="Repository (default: repo in .dkitchen.toml, then the one gh sees)")
+    sub.add_argument("--offline", action="store_true", help="check-refs: do not ask GitHub")
+    sub.add_argument("--show-recent", action="store_true",
+                     help="Print open issues created or updated in the last 24h on stderr before creating the ticket")
     sub = commands.add_parser("check", help="Run the repo checks: layout of added files, Ruff, import contracts, "
                                             "guard changes, and the repo's own checks",
                               description="Layout rules apply to the files added since --base; Ruff, import-linter "
@@ -2324,13 +3011,42 @@ def main(argv=None) -> int:
         separator = argv.index("--")
         command = argv[separator + 1:]
         argv = argv[:separator]
-    args = parser.parse_args(argv)
+    if argv and argv[0] == "send" and send_parser is not None:
+        args = send_parser.parse_intermixed_args(argv[1:])
+        args.action = "send"
+    else:
+        args = parser.parse_args(argv)
+    if args.action == "send":
+        positionals = [value for value in (args.target_or_message, args.positional_message) if value is not None]
+        has_flag_target = args.issue is not None or args.role is not None
+        if has_flag_target:
+            if len(positionals) > 1:
+                send_parser.error("too many positional arguments for send")
+            args.thread_id = None
+            if len(positionals) == 1:
+                if args.message is not None or args.message_file is not None:
+                    send_parser.error("positional message cannot be combined with --message or --message-file")
+                args.message = positionals[0]
+        else:
+            if not positionals:
+                send_parser.error("send requires a target (TARGET, --issue, or --role)")
+            args.thread_id = positionals[0]
+            if len(positionals) == 2:
+                if args.message is not None or args.message_file is not None:
+                    send_parser.error("positional message cannot be combined with --message or --message-file")
+                args.message = positionals[1]
+        if args.message is None and args.message_file is None:
+            send_parser.error("send requires a message (positional MESSAGE, --message, or --message-file)")
     if args.action == "rename" and not args.name.strip():
         parser.error("--name must contain non-whitespace text")
     if getattr(args, "issue", None) is not None and args.issue <= 0:
         parser.error("--issue must be a positive issue number")
     if getattr(args, "parent", None) is not None and args.parent <= 0:
         parser.error("--parent must be a positive issue number")
+    if getattr(args, "deps_open", None) is not None and not args.deps_open.strip():
+        parser.error("--deps-open requires a nonempty reason")
+    if args.action in {"own", "close"} and args.ticket <= 0:
+        parser.error("ticket must be a positive issue number")
     if args.action == "rule":
         if args.ticket <= 0:
             parser.error("ticket must be a positive issue number")
@@ -2340,12 +3056,16 @@ def main(argv=None) -> int:
             parser.error("--edit-body and --base go together")
         if args.force and not args.reply_to:
             parser.error("--force goes with --reply-to")
+    if args.action == "ticket" and not args.title.strip():
+        parser.error("--title must contain non-whitespace text")
     if args.action in {"watch", "waits"} and args.role is not None and not args.role:
         parser.error("--for must contain non-whitespace text")
     if args.action == "waits" and args.minutes is not None and (not math.isfinite(args.minutes) or args.minutes < 0):
         parser.error("--minutes must be a nonnegative finite number")
     if args.action == "launch" and args.skip_preflight is not None and not args.skip_preflight.strip():
         parser.error("--skip-preflight requires a nonempty reason")
+    if args.action == "launch" and args.no_progress is not None and (not args.no_progress.strip() or args.progress):
+        parser.error("--no-progress requires a nonempty reason and excludes --progress")
     if args.action in {"run", "launch"} and not command:
         parser.error(f"{args.action} requires a task command after --")
     try:
@@ -2358,6 +3078,10 @@ def main(argv=None) -> int:
             where = Path(args.cwd).expanduser().resolve() if args.cwd and Path(args.cwd).expanduser().is_dir() else None
             settings = config.load(where)
             args.executor = args.executor or settings.executor.default
+            args.agy_model = (args.model if args.model is not None else settings.executor.agy_model).strip()
+            args.agy_project = (args.project if args.project is not None else settings.executor.agy_project).strip()
+            args.agy_fallback = settings.executor.agy_fallback
+            args.kitchen_root = settings.root if settings.split else None
             if settings.split:
                 from dkitchen import kitchens
                 if where is None:
@@ -2368,8 +3092,20 @@ def main(argv=None) -> int:
                 for flag, value in (("--cwd", args.cwd), ("--name", args.name)):
                     if value is None:
                         parser.error(f"{flag} is required to create a Codex session (or pass --print)")
+            if args.executor == "agy" and not args.print:
+                from dkitchen import agy
+                if not agy.available() and args.agy_fallback == "tmux":
+                    if args.cwd is None:
+                        parser.error("--cwd is required to launch an agy CLI session in tmux (or pass --print)")
+                    if args.issue is None and args.parent is None:
+                        # The tmux session has no address until it runs `ding claim`, which needs a ticket.
+                        parser.error("--issue or --parent is required to launch an agy CLI session in tmux: it gets "
+                                     "its address only from the owner line `ding claim` posts (or pass --print)")
             if args.issue is not None or args.parent is not None:
                 args.repo = settings.repository()
+                override = dependency_note(settings, args.repo, args.parent or args.issue, args.deps_open)
+                if args.parent is not None or not override:
+                    args.deps_open = None
                 if args.parent is not None:
                     args.message, args.message_file = message_text(args.message, args.message_file, None), None
                     if not args.message.strip():
@@ -2377,14 +3113,27 @@ def main(argv=None) -> int:
                     title = (args.title or args.name or "").strip()
                     if not title:
                         parser.error("--parent needs --title or --name for the sub-ticket's title")
+                    if args.show_recent:
+                        print_recent_open_issues(args.repo, exclude=args.parent)
                     args.issue = create_sub_issue(args.repo, args.parent, title,
-                                                  settings.sessions.parent.format(parent=args.parent))
+                                                  settings.sessions.parent.format(parent=args.parent)
+                                                  + (f"\n\n{override}" if override else ""))
+                elif args.show_recent:
+                    print_recent_open_issues(args.repo, exclude=args.issue)
                 if args.name is not None:
                     args.name = settings.sessions.session_name(issue=args.issue, name=args.name, repo=args.repo)
+            elif args.show_recent:
+                try:
+                    print_recent_open_issues(settings.repository())
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    pass
             return new_task(args)
         if args.action == "rule":
             from dkitchen import config, rule
             return rule.rule(args, config.load())
+        if args.action == "ticket":
+            from dkitchen import config, ticket
+            return ticket.ticket(args, config.load())
         if args.action in {"check", "map"}:
             from dkitchen import check, config
             return (check.check if args.action == "check" else check.module_map)(args, config.load())
@@ -2449,26 +3198,38 @@ def main(argv=None) -> int:
             return launch_task(args, command)
         if args.action == "claim":
             return claim_task(args)
+        if args.action in {"own", "close"}:
+            from dkitchen import config, copies
+            return getattr(copies, args.action)(args, config.load())
         if args.action == "inbox":
             session = args.session
+            kind = None
             if session is None:
                 caller = inbox.current_session()
-                if caller is None or caller[0] != "claude":
-                    raise ValueError("inbox needs a Claude Code session id outside a Claude Code session")
-                session = caller[1]
-            return inbox.wait(inbox.bare(session), block=args.wait, show_all=args.all)
+                if caller is None or caller[0] not in inbox.PREFIXES:
+                    raise ValueError("inbox needs a session id outside a Claude Code or Antigravity (agy) session")
+                kind, session = caller
+            return inbox.wait(session, block=args.wait, show_all=args.all, kind=kind)
+        if args.action == "send" and args.sender is None:
+            try:
+                from dkitchen import config, roles
+                args.sender = roles.current_role(config.load())
+            except (OSError, ValueError, RuntimeError):
+                pass
         if args.action in {"send", "run"}:
             args.message = message_text(args.message, args.message_file, args.sender)
         if args.action == "send":
             if args.supersede and args.sender is None:
                 parser.error("--supersede needs --from, to tell whose queued messages to delete")
             return send_task(args)
-        args.thread_id = resolve_target(args.thread_id, args.issue, args.socket)
+        role_name = getattr(args, "role", None)
+        args.thread_id = (resolve_target(args.thread_id, args.issue, args.socket, role=role_name)
+                          if role_name is not None else resolve_target(args.thread_id, args.issue, args.socket))
         if args.action == "run":
             return run_task(args, command)
         if inbox.is_target(args.thread_id):
             return show_claude(args)
-        path = socket_path(args.socket)
+        path = socket_for_thread(args.thread_id, args.socket)
         if args.action == "rename":
             with app_server(path) as call:
                 call("thread/name/set", {"threadId": args.thread_id, "name": args.name})

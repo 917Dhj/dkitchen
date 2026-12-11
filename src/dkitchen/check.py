@@ -2,7 +2,8 @@
 
 - check: compare --base with the working tree (tracked files, plus untracked ones Git does not ignore). Layout rules
   apply to added files only; Ruff, the import contracts, and the repo's own commands look at the whole tree; a change
-  to a check needs a Guard-change trailer. Exits 1 on any problem, 2 when the check cannot run.
+  to a check needs a Guard-change trailer, and one that adds a check needs its `exit:` clause; the kitchen's rule files
+  are held to the byte caps in [check]. Exits 1 on any problem, 2 when the check cannot run.
 - map: each Python module under an area, with the first line of its docstring.
 The areas and switches come from [tool.dkitchen.check] in the code repo's pyproject.toml when it has one, else from
 the [check] table of .dkitchen.toml.
@@ -27,15 +28,19 @@ from dkitchen import kitchens
 from dkitchen.config import FILE, Check, Config, check_section
 
 ROOT_FILES = ("README*", "LICENSE*", "COPYING*", "NOTICE*", "CHANGELOG*", "CONTRIBUTING*", "CODE_OF_CONDUCT*",
-              "SECURITY*", "CITATION*", "AGENTS.md", "CLAUDE.md", "GLOSSARY.md", "GLOSSARY-MAP.md", "pyproject.toml",
-              "setup.py", "setup.cfg", "MANIFEST.in", "requirements*.txt", "*.lock", "Makefile", "Dockerfile",
-              "environment.yml", "tox.ini", "noxfile.py", "conftest.py")
+              "SECURITY*", "CITATION*", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "GLOSSARY.md", "GLOSSARY-MAP.md",
+              "pyproject.toml", "setup.py", "setup.cfg", "MANIFEST.in", "requirements*.txt", "*.lock", "Makefile",
+              "Dockerfile", "environment.yml", "tox.ini", "noxfile.py", "conftest.py")
 CODE = {".py", ".pyi", ".ipynb", ".sh", ".bash", ".zsh", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".c", ".cc",
         ".cpp", ".h", ".hpp", ".rs", ".go", ".java", ".r", ".jl", ".lua", ".pl", ".rb"}
 TICKET = re.compile(r"(?i)(?:^|[^a-z])(?:issue|ticket)[-_]?\d+")
 VERSION = re.compile(r"(?i)(?:^|[_-])v\d+(?=$|[_.-])")
 SNAKE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
 TRAILER = re.compile(r"#?\d+\s+\S")
+EXIT = re.compile(r"(?i)(?<![\w-])exit:\s*\S")
+RULE_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".claude/CLAUDE.md", "docs/agents/**/*.md",
+              ".agents/skills/**/SKILL.md", ".claude/skills/**/SKILL.md")
+RULE_HISTORY = "docs/agents/improve-kitchen-history.md"
 STANDARD = "docs/agents/code.md"
 PYPROJECT_TABLE = "[tool.dkitchen.check]"
 NO_TABLE = f"{FILE} has no [check] table and pyproject.toml has no [tool.dkitchen.check] table"
@@ -190,19 +195,29 @@ def pyproject_check(data: dict) -> object:
     return table.get("check") if isinstance(table, dict) else None
 
 
+def check_table(pyproject: dict, kitchen: dict) -> dict:
+    """The check settings as written: the pyproject table when there is one, else the kitchen's."""
+    table = pyproject_check(pyproject)
+    table = kitchen.get("check") if table is None else table
+    return table if isinstance(table, dict) else {}
+
+
 def guard_changes(root: Path, base: str, check: Check, *, own_config: bool = True, from_pyproject: bool = False,
-                  kitchen_check: bool = False) -> list[str]:
-    """What this change does to the checks: their settings, CI, and the repo's own check scripts.
+                  kitchen_check: bool = False) -> tuple[list[str], list[str]]:
+    """What this change does to the checks, and which of that adds a mechanism.
+
+    The changes are the checks' settings, CI, and the repo's own check scripts. The additions are a new `commands`
+    entry, a switch turned on, and a new check script or workflow file.
 
     `own_config` is false when the checks' settings live in a kitchen repo apart from the code repo; changes to
     them are that repo's business, and the code repo's tools and CI are still guarded. `from_pyproject` is true when the
     settings in use are the code repo's own [tool.dkitchen.check]; the kitchen's [check] is then not a check.
     `kitchen_check` says a kitchen apart from the code repo has a [check], so checks were already in force at `base`."""
-    changes = []
+    changes, added = [], []
     old, new = toml_at(root, base, "pyproject.toml"), toml_at(root, None, "pyproject.toml")
     before, after = (toml_at(root, base, FILE), toml_at(root, None, FILE)) if own_config else ({}, {})
     if pyproject_check(old) is None and "check" not in before and not (kitchen_check and not own_config):
-        return []  # no checks were in force at base: they are being installed
+        return [], []  # no checks were in force at base: they are being installed
     if own_config:
         names = ("merge",) if from_pyproject else ("check", "merge")
         changes = [f"{FILE} [{name}]" for name in names if before.get(name) != after.get(name)]
@@ -210,16 +225,46 @@ def guard_changes(root: Path, base: str, check: Check, *, own_config: bool = Tru
         changes.append(f"pyproject.toml {PYPROJECT_TABLE}")
     changes += [f"pyproject.toml [tool.{name}]" for name in ("ruff", "importlinter")
                 if old.get("tool", {}).get(name) != new.get("tool", {}).get(name)]
+    if own_config or pyproject_check(old) is not None:
+        was, now = check_table(old, before), check_table(new, after)
+        added += [f"command `{' '.join(argv)}`" for argv in now.get("commands", [])
+                  if argv not in was.get("commands", [])]
+        added += [f"{name} switched on" for name in ("ruff", "imports")
+                  if now.get(name, True) and not was.get(name, True)]
     changed = set(paths(git(root, "diff", "--name-only", "-z", "--no-renames", base, "--"))) | set(untracked(root))
+    created = set(paths(git(root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", base, "--"))) | set(
+        untracked(root))
     scripts = {item for argv in check.commands for item in argv if (root / item).is_file()}
-    changes += sorted(path for path in changed if path.startswith(".github/workflows/") or path in scripts)
-    return changes
+    guards = {path for path in changed if path.startswith(".github/workflows/") or path in scripts}
+    changes += sorted(guards)
+    added += [f"new file {path}" for path in sorted(guards & created)]
+    return changes, added
 
 
 def guard_trailers(root: Path, base: str) -> list[str]:
     """The valid Guard-change trailers on the commits after `base`."""
     log = git(root, "log", "--format=%(trailers:key=Guard-change,valueonly,separator=%x00)%x00", f"{base}..HEAD", "--")
     return [value.strip() for value in log.split("\0") if TRAILER.match(value.strip())]
+
+
+def rule_sizes(root: Path) -> dict[str, int]:
+    """The bytes of each agent-readable rule file under `root`, but for the improve-kitchen history."""
+    files = {path for pattern in RULE_FILES for path in root.glob(pattern) if path.is_file()}
+    sizes = {path.relative_to(root).as_posix(): path.stat().st_size for path in sorted(files)}
+    sizes.pop(RULE_HISTORY, None)
+    return sizes
+
+
+def rule_size_findings(sizes: dict[str, int], check: Check, table: str) -> list[dict]:
+    retire = "a rule added must retire text of equal size"
+    findings = [finding(path, "rule-size", f"{size} bytes, over the {check.rule_bytes_file}-byte cap per file "
+                        f"({table} rule_bytes_file); {retire}")
+                for path, size in sizes.items() if check.rule_bytes_file and size > check.rule_bytes_file]
+    total = sum(sizes.values())
+    if check.rule_bytes_total and total > check.rule_bytes_total:
+        findings.append(finding(".", "rule-size", f"the rule files total {total} bytes, over the "
+                                f"{check.rule_bytes_total}-byte cap ({table} rule_bytes_total); {retire}"))
+    return findings
 
 
 def run_tool(root: Path, rule: str, argv: list[str], table: str = "[check]") -> dict | None:
@@ -257,17 +302,24 @@ def check(args, config: Config) -> int:
             tools.append(("imports", ["lint-imports"]))
         tools += [("command", [*argv, "--base", base]) for argv in found.commands]
         findings += [item for rule, argv in tools if (item := run_tool(root, rule, argv, table))]
-        changes = guard_changes(root, base, found, own_config=not config.split, from_pyproject=from_pyproject,
-                                kitchen_check=config.check is not None)
+        changes, added = guard_changes(root, base, found, own_config=not config.split, from_pyproject=from_pyproject,
+                                       kitchen_check=config.check is not None)
         trailers = guard_trailers(root, base)
         if changes and not trailers:
             findings.append(finding(".", "guard-change", "this change touches the checks (" + ", ".join(changes) +
                                     "); add a commit trailer `Guard-change: #<ticket> <reason>`"))
+        if added and not any(EXIT.search(trailer) for trailer in trailers):
+            findings.append(finding(".", "guard-exit", "this change adds a check (" + ", ".join(added) + "); a "
+                                    "Guard-change trailer must say when it can go: `Guard-change: #<ticket> <what it "
+                                    "protects>; exit: <condition>`"))
+        sizes = rule_sizes(config.root)
+        findings += rule_size_findings(sizes, found, table)
     except (CheckError, OSError) as error:
         print(f"ding check: {error}", file=sys.stderr)
         return 2
     if args.json:
-        print(json.dumps({"base": base, "findings": findings, "guard_changes": changes, "trailers": trailers},
+        print(json.dumps({"base": base, "findings": findings, "guard_changes": changes, "added_guards": added,
+                          "trailers": trailers, "rule_bytes": {"files": sizes, "total": sum(sizes.values())}},
                          ensure_ascii=False, indent=2))
     else:
         for item in findings:

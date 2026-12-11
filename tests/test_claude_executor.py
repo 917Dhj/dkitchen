@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+from pathlib import Path
 import subprocess
 import threading
 import time
@@ -106,16 +107,43 @@ def test_wait_blocks_until_a_message_arrives_and_records_itself(capsys):
 def test_send_to_claude_target(waiter, capsys):
     assert ding.main(["send", CLAUDE_ID, "--from", "Orchestrator", "--message", "first"]) == ding.NO_LISTENER_EXIT == 3
     assert "no_listener" in capsys.readouterr().err
+    assert ding.main(["send", CLAUDE_ID, "--from", "Orchestrator", "--message", "allowed",
+                      "--allow-no-listener"]) == 0
+    err = capsys.readouterr().err
+    assert "inbox_queued" in err and "no live listener" in err
     waiter()
     assert ding.main(["send", f"claude:{CLAUDE_ID}", "--from", "Orchestrator", "--message", "second",
                       "--steer", "--supersede"]) == 0
     err = capsys.readouterr().err
-    assert "inbox_queued" in err and "withdrew 1" in err
+    assert "inbox_queued" in err and "withdrew 2" in err
     assert [event["text"] for event in inbox.take(CLAUDE_ID)] == ["[from Orchestrator]\nsecond"]
     assert ding.main(["send", CLAUDE_ID, "--message", "x", "--interrupt"]) == 1
     assert "--interrupt" in capsys.readouterr().err
     sent = [json.loads(line) for line in (ding.run_registry().parent / "sent.jsonl").read_text().splitlines()]
-    assert [event["outcome"] for event in sent if event["event"] == "send_result"] == ["no_listener", "inbox_queued"]
+    assert [event["outcome"] for event in sent if event["event"] == "send_result"] == [
+        "no_listener", "no_listener", "inbox_queued"]
+
+
+def test_send_allow_no_listener_still_fails_on_write_error(monkeypatch, capsys):
+    monkeypatch.setattr(inbox, "deliver", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    assert ding.main(["send", CLAUDE_ID, "--message", "x", "--allow-no-listener"]) == 1
+    err = capsys.readouterr().err
+    assert "failed" in err and "disk full" in err
+
+
+def test_send_allow_no_listener_with_role(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    monkeypatch.setattr(config, "load", lambda *args: config.Config(root=tmp_path, repo="example/project"))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    capsys.readouterr()
+
+    assert ding.main(["send", "--role", "Designer", "--message", "default"]) == ding.NO_LISTENER_EXIT
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["default"]
+    assert ding.main(["send", "--role", "Designer", "--allow-no-listener", "--message", "allowed"]) == 0
+    assert "inbox_queued" in capsys.readouterr().err
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["allowed"]
 
 
 def test_bare_uuid_is_claude_only_after_a_waiter_ran(waiter):
@@ -188,6 +216,17 @@ def test_claim_refuses_another_working_owner_unless_replace(monkeypatch, gh_comm
     assert ding.main(["claim", "example/project#42", "--replace"]) == 0
     monkeypatch.setattr(ding, "live_ticket_owners", lambda *a: [{"id": f"claude:{CLAUDE_ID}", "name": "me"}])
     assert ding.main(["claim", "example/project#42"]) == 0
+
+
+def test_claim_accepts_bare_integer_ticket(monkeypatch, gh_comments, capsys):
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *a: [])
+    assert ding.main(["claim", "2396"]) == 0
+    assert gh_comments[0]["argv"][3:6] == ["2396", "--repo", "example/project"]
+    assert f"Codex owner: {THREAD_ID}" in gh_comments[0]["body"]
+    assert ding.main(["claim", "0"]) == 1
+    assert "claim takes a ticket" in capsys.readouterr().err
 
 
 def test_claim_outside_a_session_refuses(capsys):
@@ -518,3 +557,665 @@ def test_watch_skips_an_unreadable_ticket_and_old_records(silent_owner, monkeypa
     inbox._record(CLAUDE_ID, claimed_ns=time.time_ns() - int((watch.WAITER_LOOKBACK_DAYS * 1440 + 1) * 60e9))
     monkeypatch.setattr(watch, "gh", lambda path: pytest.fail("old records are not rechecked"))
     assert silent_owner.check() == []
+
+
+AGY_ID = "aaaaaaaa-1111-4222-8333-444444444444"
+
+
+def agy_transcript(app_data_dir, session_id, *replies):
+    path = app_data_dir / "brain" / session_id / ".system_generated/logs/transcript.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [{"step_index": 0, "type": "USER_INPUT", "content": "hi"}]
+    for idx, reply in enumerate(replies, 1):
+        lines.append({"step_index": idx * 2 - 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command"}]})
+        lines.append({"step_index": idx * 2, "type": "PLANNER_RESPONSE", "content": reply})
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\nnot json\n", encoding="utf-8")
+    return path
+
+
+def test_identity_recognizes_antigravity_after_codex_and_claude():
+    assert inbox.current_session({"ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == ("agy", AGY_ID)
+    assert inbox.current_session({"CLAUDE_CODE_SESSION_ID": TRANSCRIPT_ID,
+                                  "ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == ("claude", TRANSCRIPT_ID)
+    assert inbox.current_session({"CODEX_THREAD_ID": THREAD_ID,
+                                  "ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == ("codex", THREAD_ID)
+    assert inbox.current_session({"ANTIGRAVITY_CONVERSATION_ID": "not-a-uuid"}) is None
+
+
+def test_agy_inbox_wait_read_status_info_and_bare_uuid(tmp_path, monkeypatch, capsys):
+    app_data = tmp_path / "agy-data"
+    agy_transcript(app_data, AGY_ID, "Older reply.", "Ready to review.\n\nSecond paragraph.")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data))
+
+    results = []
+    worker = threading.Thread(target=lambda: results.append(
+        inbox.wait(AGY_ID, block=True, poll=0.02, kind="agy")))
+    worker.start()
+    deadline = time.monotonic() + 5
+    while inbox.listener(AGY_ID) is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    recorded = inbox.listener(AGY_ID)
+    assert recorded["kind"] == "agy" and recorded["app_data_dir"] == str(app_data)
+    assert ding.resolve_target(AGY_ID, None, None) == f"agy:{AGY_ID}"
+    assert ding.main(["read", f"agy:{AGY_ID}"]) == 0
+    assert capsys.readouterr().out == "Ready to review.\n\nSecond paragraph.\n"
+    assert ding.main(["read", "--head", f"agy:{AGY_ID}"]) == 0
+    assert capsys.readouterr().out == "Ready to review.\n"
+    assert ding.main(["status", f"agy:{AGY_ID}"]) == 0
+    assert json.loads(capsys.readouterr().out)["type"] == "waiting"
+    assert ding.main(["info", f"agy:{AGY_ID}"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["id"] == f"agy:{AGY_ID}" and info["status"]["type"] == "waiting"
+
+    assert ding.main(["send", f"agy:{AGY_ID}", "--from", "Orchestrator", "--message", "ping"]) == 0
+    worker.join(5)
+    assert results == [0]
+    assert "ping" in capsys.readouterr().out
+
+
+def test_send_read_status_info_run_by_role_and_auto_from(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    app_data = tmp_path / "agy-data"
+    agy_transcript(app_data, AGY_ID, "Design ruling ready.\n\nMore details.")
+    (tmp_path / ".dkitchen.toml").write_text('repo = "example/project"\n', encoding="utf-8")
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+
+    # Orchestrator on Claude Code, Designer on agy.
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Orchestrator"]) == 0
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data))
+    assert ding.main(["role", "take", "Designer"]) == 0
+    capsys.readouterr()
+
+    # Record agy waiter as active.
+    _, lock, info_path = inbox.paths(AGY_ID)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    info_path.write_text(json.dumps({"kind": "agy", "pid": os.getpid(), "cwd": str(tmp_path),
+                                     "app_data_dir": str(app_data), "started_ns": time.time_ns()}))
+    with open(lock, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        # Switch back to Claude Orchestrator and send to Designer by --role without explicit --from.
+        monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+        monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+        assert ding.main(["send", "--role", "Designer", "--message", "first ping"]) == 0
+        assert ding.main(["send", "--role", "Designer", "--supersede", "--message", "updated ping"]) == 0
+        err = capsys.readouterr().err
+        assert "withdrew 1 earlier unread message(s) from Orchestrator" in err
+        assert [event["text"] for event in inbox.take(AGY_ID)] == ["[from Orchestrator]\nupdated ping"]
+
+        assert ding.main(["read", "--head", "--role", "Designer"]) == 0
+        assert capsys.readouterr().out == "Design ruling ready.\n"
+        assert ding.main(["status", "--role", "Designer"]) == 0
+        assert json.loads(capsys.readouterr().out)["type"] == "waiting"
+        assert ding.main(["info", "--role", "Designer"]) == 0
+        assert json.loads(capsys.readouterr().out)["id"] == f"agy:{AGY_ID}"
+
+        record = tmp_path / "run.jsonl"
+        assert ding.main(["run", "--role", "Designer", "--message", "done", "--record", str(record), "--",
+                          "python3", "-c", "pass"]) == 0
+        assert any("done" in event["text"] for event in inbox.take(AGY_ID))
+
+
+def test_board_filters_standing_role_holders_without_ticket(tmp_path, waiter, claude_home, monkeypatch, capsys):
+    from dkitchen import config
+    transcript(claude_home, "Working on executor ticket.")
+    waiter(CLAUDE_ID)
+    inbox.note_claim(CLAUDE_ID, ticket="example/project#42", cwd="/w")
+
+    # Standing role holder (agy) running inbox --wait in same repo, with no ticket.
+    _, lock, info_path = inbox.paths(AGY_ID)
+    info_path.write_text(json.dumps({"kind": "agy", "pid": os.getpid(), "cwd": "/w", "started_ns": time.time_ns()}))
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    capsys.readouterr()
+
+    monkeypatch.setattr(ding, "repository_roots", lambda: [inbox.Path("/w")])
+    monkeypatch.setattr(ding, "socket_path", lambda path: (_ for _ in ()).throw(ValueError("no socket")))
+    monkeypatch.setattr(ding, "unwrapped_tasks", lambda **kwargs: [])
+    with open(lock, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        assert ding.main(["board", "--no-issue-lookup"]) == 0
+    out = capsys.readouterr().out
+    assert f"claude:{CLAUDE_ID}" in out
+    assert f"agy:{AGY_ID}" not in out
+
+
+def test_claim_posts_agy_owner_and_session_and_records_inbox(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda repo, number, path: [])
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    posted = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == ["gh", "issue", "comment"]:
+            posted.append(kwargs["input"])
+            return SimpleNamespace(returncode=0, stdout="https://github.com/example/project/issues/42#issuecomment-1\n", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(ding.subprocess, "run", fake_run)
+    assert ding.main(["claim", "example/project#42"]) == 0
+    assert posted and f"Agy owner: {AGY_ID}" in posted[0] and f"Agy session: {AGY_ID}" in posted[0]
+    assert "ding inbox --wait" in capsys.readouterr().out
+    record = inbox.recorded(AGY_ID)
+    assert record["kind"] == "agy" and record["ticket"] == "example/project#42"
+
+
+def test_send_does_not_guess_from_when_one_session_holds_two_roles(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Orchestrator"]) == 0
+    assert ding.main(["role", "take", "Verifier"]) == 0
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    capsys.readouterr()
+
+    assert ding.main(["send", "--role", "Designer", "--message", "hello"]) == ding.NO_LISTENER_EXIT
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["hello"]
+    assert ding.main(["send", "--role", "Designer", "positional hi"]) == ding.NO_LISTENER_EXIT
+    assert [event["text"] for event in inbox.take(AGY_ID)] == ["positional hi"]
+
+
+def designer_watch(tmp_path, monkeypatch, collect=lambda *args, **kwargs: []):
+    """Run a Designer watch in the agy session that holds the role; returns (exit code, collect calls)."""
+    from dkitchen import config, watch
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    calls = []
+    monkeypatch.setattr(watch, "collect", lambda *args, **kwargs: calls.append(1) or collect(*args, **kwargs))
+    monkeypatch.setattr(watch, "pr_wakes", lambda *args: ([], {}))
+    args = SimpleNamespace(state=None, checkout=None, since=None, skip_issue=[], role="Designer",
+                           interval=90, settle=0, stale_hours=6, stale_every=3600, max_errors=2, stalled_hours=48)
+    return watch.watch(args, loaded), calls
+
+
+def test_watch_exits_at_once_with_messages_already_in_its_inbox(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    inbox.deliver(AGY_ID, "[from Orchestrator]\nplease look at #42", "Orchestrator")
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: pytest.fail("must not sleep"))
+    code, calls = designer_watch(tmp_path, monkeypatch)
+    out = capsys.readouterr().out
+    assert code == 0 and calls == []
+    assert "please look at #42" in out and "start the watch again" in out
+    assert inbox.pending(AGY_ID) == []
+    state = json.loads(watch.default_state("example/project", "Designer").read_text())
+    assert state["since"] and state["seen"] == []  # the start is kept, so no GitHub item is skipped next time
+    assert inbox.recorded(AGY_ID)["kind"] == "agy" and inbox.recorded(AGY_ID)["stopped_ns"]
+
+
+def test_watch_holds_the_inbox_and_wakes_on_a_peer_message(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    outcomes = []
+
+    def sleep(seconds):
+        assert seconds <= watch.INBOX_POLL_SECONDS
+        if not outcomes:
+            outcomes.append(inbox.deliver(AGY_ID, "[from Verifier]\nfound a mismatch", "Verifier")["outcome"])
+
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    code, calls = designer_watch(tmp_path, monkeypatch)
+    assert code == 0 and calls == [1]
+    assert outcomes == ["inbox_queued"]
+    assert "found a mismatch" in capsys.readouterr().out
+    assert inbox.pending(AGY_ID) == [] and inbox.listener(AGY_ID) is None
+
+
+def test_watch_prints_inbox_messages_with_a_github_batch(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: None)
+
+    def collect(*args, **kwargs):
+        inbox.deliver(AGY_ID, "peer note", "Verifier")
+        return [(watch.now(), "matching comment", True)]
+
+    code, _ = designer_watch(tmp_path, monkeypatch, collect)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert out.index("matching comment") < out.index("peer note") < out.index("start the watch again")
+    assert inbox.pending(AGY_ID) == []
+
+
+def test_watch_wakes_on_a_peer_message_in_the_middle_of_a_slow_poll(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    monkeypatch.setattr(watch, "INBOX_POLL_SECONDS", 0.01)
+    polling, release = threading.Event(), threading.Event()
+
+    def collect(*args, **kwargs):
+        polling.set()
+        assert release.wait(10), "the test never released the poll"
+        return [(watch.now(), "late comment", True)]
+
+    def send_when_polling():
+        assert polling.wait(10)
+        inbox.deliver(AGY_ID, "[from Verifier]\nurgent", "Verifier")
+
+    sender = threading.Thread(target=send_when_polling)
+    sender.start()
+    try:
+        code, _ = designer_watch(tmp_path, monkeypatch, collect)
+    finally:
+        release.set()
+        sender.join()
+    out = capsys.readouterr().out
+    assert code == 0 and "urgent" in out and "late comment" not in out
+    assert inbox.pending(AGY_ID) == [] and inbox.listener(AGY_ID) is None
+    state = json.loads(watch.default_state("example/project", "Designer").read_text())
+    assert state["seen"] == []  # the cut poll advanced nothing, so the next watch finds the comment again
+
+
+def test_watch_raises_a_poll_error_from_its_poll_thread(tmp_path, monkeypatch, capsys):
+    from dkitchen import watch
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: None)
+
+    def collect(*args, **kwargs):
+        raise RuntimeError("gh: rate limited")
+
+    code, calls = designer_watch(tmp_path, monkeypatch, collect)
+    captured = capsys.readouterr()
+    assert code == 2 and len(calls) == 2
+    assert "gh: rate limited" in captured.err and "polls failed in a row" in captured.out
+
+
+def test_watch_leaves_the_inbox_to_a_separate_waiter(tmp_path, monkeypatch, waiter, capsys):
+    from dkitchen import watch
+    waiter(AGY_ID)
+    inbox.deliver(AGY_ID, "for the waiter", "Verifier")
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(inbox.time, "sleep", lambda seconds: None)
+    code, _ = designer_watch(tmp_path, monkeypatch, lambda *a, **k: [(watch.now(), "matching comment", True)])
+    captured = capsys.readouterr()
+    assert code == 0 and "for the waiter" not in captured.out
+    assert "leaves messages to it" in captured.err
+    assert len(inbox.pending(AGY_ID)) == 1
+
+
+def test_role_take_hands_over_unread_messages(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    inbox.deliver(CLAUDE_ID, "[from Orchestrator]\nsent before the handover", "Orchestrator")
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    capsys.readouterr()
+    assert ding.main(["role", "take", "Designer"]) == 0
+    out = capsys.readouterr().out
+    assert "1 unread message(s) the previous holder never read" in out and "sent before the handover" in out
+    assert inbox.pending(CLAUDE_ID) == []
+
+
+def test_role_take_keeps_the_inbox_of_a_holder_with_another_role(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    assert ding.main(["role", "take", "Verifier"]) == 0
+    inbox.deliver(CLAUDE_ID, "for the verifier", "Orchestrator")
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    assert "never read" not in capsys.readouterr().out
+    assert len(inbox.pending(CLAUDE_ID)) == 1
+
+
+def test_orchestrator_watch_reports_a_role_that_leaves_messages_unread(tmp_path, monkeypatch, waiter):
+    from dkitchen import config, watch
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Orchestrator"]) == 0
+    message_id = inbox.deliver(AGY_ID, "old", "Orchestrator")["message_id"]
+    inbox.deliver(CLAUDE_ID, "the orchestrator's own inbox is not checked", "Designer")
+    assert watch.unread_roles(loaded, "example/project", set()) == []  # not yet past the threshold
+    real_time_ns = time.time_ns
+    monkeypatch.setattr(watch.time, "time_ns", lambda: real_time_ns() + int(31 * 60e9))
+    found = watch.unread_roles(loaded, "example/project", set())
+    assert [item[2] for item in found] == [message_id]
+    assert f"Designer (agy:{AGY_ID}) has 1 unread ding message(s)" in found[0][1]
+    assert watch.unread_roles(loaded, "example/project", {message_id}) == []
+    waiter(AGY_ID)
+    assert watch.unread_roles(loaded, "example/project", set()) == []
+
+
+def test_inbox_wait_on_another_sessions_bare_id_does_not_take_the_callers_kind(monkeypatch):
+    assert inbox._waiter_kind(CLAUDE_ID, None, None, {"ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == "claude"
+    assert inbox._waiter_kind(AGY_ID, None, None, {"ANTIGRAVITY_CONVERSATION_ID": AGY_ID}) == "agy"
+
+
+def test_board_hides_standing_holders_of_every_repository(tmp_path, monkeypatch):
+    from dkitchen import config
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    loaded = config.Config(root=tmp_path, repo="other/repo")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.setattr(config, "load", lambda *args: (_ for _ in ()).throw(OSError("outside a repo")))
+    assert ding.standing_holder_ids() == {AGY_ID}
+
+
+def test_current_session_prefers_nearest_host_ancestor_over_stale_env(tmp_path, monkeypatch):
+    def write_proc(chain):
+        proc = tmp_path / f"proc_{len(list(tmp_path.iterdir()))}"
+        for pid, ppid, argv in chain:
+            entry = proc / str(pid)
+            entry.mkdir(parents=True)
+            entry.joinpath("stat").write_text(f"{pid} (proc) S {ppid} 0 0 0\n")
+            entry.joinpath("cmdline").write_bytes(b"\0".join(part.encode() for part in argv) + b"\0")
+        return proc
+
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+
+    # agy CLI running inside tmux that inherited stale CLAUDE_CODE_* env vars.
+    agy_in_tmux = write_proc([
+        (30, 20, ["python3", "ding"]),
+        (20, 10, ["/root/.local/bin/agy"]),
+        (10, 5, ["tmux"]),
+        (5, 1, ["/root/.claude/remote/ccd-cli/2.1/claude"]),
+    ])
+    monkeypatch.setattr(inbox, "PROC", agy_in_tmux)
+    monkeypatch.setattr(os, "getpid", lambda: 30)
+    assert inbox.current_session() == ("agy", AGY_ID)
+
+    # Antigravity Desktop SSH hub language_server.
+    agy_hub = write_proc([
+        (30, 20, ["python3", "ding"]),
+        (20, 1, ["/root/.antigravity-hub-server/bin/2.38/language_server", "--override_ide_name", "antigravity"]),
+    ])
+    monkeypatch.setattr(inbox, "PROC", agy_hub)
+    assert inbox.current_session() == ("agy", AGY_ID)
+
+    # Claude Code running inside an agy shell.
+    claude_in_agy = write_proc([
+        (30, 20, ["python3", "ding"]),
+        (20, 10, ["node", "/lib/@anthropic-ai/claude-code/cli.js"]),
+        (10, 1, ["/root/.local/bin/agy"]),
+    ])
+    monkeypatch.setattr(inbox, "PROC", claude_in_agy)
+    assert inbox.current_session() == ("claude", CLAUDE_ID)
+
+
+def test_watch_refused_before_lock_never_touches_inbox(tmp_path, monkeypatch, capsys):
+    from dkitchen import config, watch
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    capsys.readouterr()
+
+    args = SimpleNamespace(state=tmp_path / "watch.json", checkout=tmp_path, since=None, skip_issue=[],
+                           role="Designer", interval=90, settle=0, stale_hours=6, stale_every=3600,
+                           max_errors=2, stalled_hours=48)
+    assert watch.watch(args, loaded) == 3
+    assert not inbox.known(AGY_ID)
+
+    # Same holder starting a duplicate watch on a locked state file exits 3 immediately without inbox warning.
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    lock_path = (tmp_path / "watch.json").with_suffix(".lock")
+    with open(lock_path, "w") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        started = time.monotonic()
+        assert watch.watch(args, loaded) == 3
+        elapsed = time.monotonic() - started
+    err = capsys.readouterr().err
+    assert "another watch is using" in err
+    assert "ding inbox --wait" not in err
+    assert elapsed < 1.0 and not inbox.known(CLAUDE_ID)
+
+
+def test_agy_owner_session_outbound_and_watch_missing_waiter(tmp_path, monkeypatch):
+    from dkitchen import config, outbound, watch
+    loaded = config.Config(root=tmp_path, repo="o/r", code="o/code")
+    body = f"Status: in progress\nWaiting on: none\nKey numbers: 1\nNext: run\n\nAgy owner: `{AGY_ID}`\n\nAgy session: {AGY_ID}\n"
+    assert ding.owner_references(body) == [f"agy:{AGY_ID}"]
+    assert ding.valid_owner(f"agy:{AGY_ID}") == f"agy:{AGY_ID}"
+    assert watch.signer(body, loaded) == loaded.roles.executor
+    assert any("Agy owner:" in item for item in outbound.leaks(loaded, body, set()))
+    assert any("Agy session:" in item for item in outbound.leaks(loaded, body, set()))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert outbound.signer(loaded, None) == f"Agy session: {AGY_ID}"
+
+    # Silent agy executor wakes orchestrator's missing_waiters check.
+    inbox.note_claim(AGY_ID, kind="agy", ticket="o/r#42", cwd=str(tmp_path))
+    inbox._record(AGY_ID, claimed_ns=time.time_ns() - int(45 * 60e9))
+    issue = {"number": 42, "state": "open", "comments": 1, "labels": [], "body": "ticket"}
+    comment = {"id": 9901, "body": body, "html_url": "https://github.com/o/r/issues/42#issuecomment-9901"}
+    monkeypatch.setattr(watch, "gh", lambda path: issue)
+    monkeypatch.setattr(watch, "comments_backwards", lambda repo, iss: [comment])
+    found = watch.missing_waiters(loaded, "o/r", set(), set())
+    assert len(found) == 1 and f"Antigravity executor {AGY_ID}" in found[0][1]
+
+
+def test_new_executor_agy_desktop_creates_conversation_with_config_and_overrides(tmp_path, monkeypatch, capsys):
+    from dkitchen import agy, config
+    work = tmp_path / "wt42"
+    work.mkdir()
+    (tmp_path / ".dkitchen.toml").write_text(
+        'repo = "example/project"\n[executor]\ndefault = "agy"\nagy_model = "gemini-4-neon-high"\nagy_project = "proj-from-toml"\n',
+        encoding="utf-8",
+    )
+    loaded = config.load(tmp_path)
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda repo, number, path: [])
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:45255")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok-123")
+    monkeypatch.setenv("ANTIGRAVITY_PROJECT_ID", "proj-from-env")
+
+    calls = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def read(self):
+            return json.dumps(self.payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=15):
+        body = json.loads(req.data.decode("utf-8"))
+        calls.append((req.full_url, dict(req.header_items()), body))
+        return FakeResp({"conversation": {"id": AGY_ID, "annotations": {"title": body.get("title")}}})
+
+    monkeypatch.setattr(agy.urllib.request, "urlopen", fake_urlopen)
+    assert ding.main(["new", "--cwd", str(work), "--issue", "42", "--name", "Ablation", "--message", "Run eval."]) == 0
+    assert capsys.readouterr().out.strip() == f"agy:{AGY_ID}"
+    url, headers, body = calls[0]
+    assert url == "http://localhost:45255/product.v1.ConversationService/CreateConversation"
+    assert headers["X-antigravity-csrf-token"] == "tok-123"
+    assert body["projectId"] == "proj-from-toml"
+    assert body["model"] == "gemini-4-neon-high"
+    assert body["title"] == "【#42】Ablation"
+    assert "dkitchen" in body["tags"] and "issue:42" in body["tags"]
+    assert f"Work in {work.resolve()}." in body["prompt"][0]["text"]
+    assert "ding claim example/project#42" in body["prompt"][0]["text"]
+    rec = inbox.recorded(AGY_ID)
+    assert rec["kind"] == "agy" and rec["ticket"] == "example/project#42" and rec["title"] == "【#42】Ablation"
+
+    # CLI --model and --project override .dkitchen.toml values.
+    assert ding.main(["new", "--cwd", str(work), "--executor", "agy", "--model", "claude-opus-5-5-high",
+                      "--project", "proj-cli", "--name", "One-off", "--message", "Check."]) == 0
+    assert calls[1][2]["model"] == "claude-opus-5-5-high"
+    assert calls[1][2]["projectId"] == "proj-cli"
+
+
+def test_new_executor_agy_fallbacks_tmux_and_print(tmp_path, monkeypatch, capsys):
+    from dkitchen import agy, config
+    work = tmp_path / "wt57"
+    work.mkdir()
+    loaded = config.Config(root=tmp_path, repo="example/project",
+                           executor=config.Executor(default="agy", agy_model="gemini-4-neon-high", agy_project="proj-1",
+                                                    agy_fallback="tmux"))
+    monkeypatch.setattr(config, "load", lambda *args: loaded)
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda repo, number, path: [])
+    monkeypatch.setattr(agy.shutil, "which", lambda name: f"/usr/bin/{name}")
+    launched = []
+
+    def fake_run(cmd, **kwargs):
+        launched.append(cmd)
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(agy.subprocess, "run", fake_run)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert ding.main(["new", "--cwd", str(work), "--issue", "57", "--name", "Run", "--message", "Do work."]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""  # stdout carries a ding address, and the tmux session has none until it claims
+    assert "ding-agy-issue57" in captured.err and "'#57'" in captured.err
+    tmux_cmd = launched[-1]
+    assert tmux_cmd[:6] == ["/usr/bin/tmux", "new-session", "-d", "-s", "ding-agy-issue57", "-c"]
+    assert "unset CLAUDE_CODE_HOST_SESSION_ID" in " ".join(tmux_cmd)
+    assert "ANTIGRAVITY_CONVERSATION_ID" in " ".join(tmux_cmd)
+    assert "--mode" in tmux_cmd and "auto" in tmux_cmd and "--dangerously-skip-permissions" in tmux_cmd
+    assert "--model" in tmux_cmd and "gemini-4-neon-high" in tmux_cmd
+    assert json.loads(tmux_cmd[tmux_cmd.index("--settings") + 1]) == {"trustedWorkspaces": [str(work.resolve())]}
+    assert tmux_cmd[tmux_cmd.index("--project") + 1] == "proj-1"
+    prompt_file = Path(tmux_cmd[tmux_cmd.index("ding-agy") + 1])
+    assert "Do work." in prompt_file.read_text()  # the runner deletes it once read; the fake tmux never ran it
+    assert 'rm -f "$1"' in " ".join(tmux_cmd)
+
+    # Without a ticket, nothing could ever address the tmux session, so new refuses before launching.
+    launched.clear()
+    with pytest.raises(SystemExit):
+        ding.main(["new", "--cwd", str(work), "--name", "Run", "--message", "Do work."])
+    assert "--issue or --parent is required" in capsys.readouterr().err and launched == []
+
+    # agy_fallback = "print" prints first message without invoking tmux.
+    launched.clear()
+    print_cfg = config.Config(root=tmp_path, repo="example/project",
+                              executor=config.Executor(default="agy", agy_fallback="print"))
+    monkeypatch.setattr(config, "load", lambda *args: print_cfg)
+    assert ding.main(["new", "--cwd", str(work), "--issue", "57", "--message", "Do work."]) == 0
+    captured = capsys.readouterr()
+    assert "Do work." in captured.out and f"Work in {work.resolve()}." in captured.out
+    assert "agy_fallback" in captured.err and launched == []
+
+
+def test_agy_rename_status_info_and_board_enrichment_with_graceful_fallback(tmp_path, monkeypatch, capsys):
+    from dkitchen import agy
+    work = tmp_path / "repo"
+    work.mkdir()
+    inbox.note_claim(AGY_ID, kind="agy", ticket="example/project#42", cwd=str(work), title="Old title")
+    # Outside Antigravity: rename refuses clearly, status/info still work from local inbox.
+    assert ding.main(["rename", f"agy:{AGY_ID}", "--name", "New title"]) == 1
+    assert "ConversationService" in capsys.readouterr().err
+    assert ding.main(["info", f"agy:{AGY_ID}"]) == 0
+    info_offline = json.loads(capsys.readouterr().out)
+    assert info_offline["id"] == f"agy:{AGY_ID}" and info_offline["name"] == "Old title"
+
+    # Inside Antigravity: rename updates via ConversationService, status/info/board enrich from GetConversation.
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:45255")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok-123")
+    conv_state = {"annotations": {"title": "Old title", "archived": False}, "state": {"runState": "RUN_STATE_RUNNING"}}
+
+    def fake_rename(cid, title, **kwargs):
+        conv_state["annotations"]["title"] = title
+        return conv_state
+
+    monkeypatch.setattr(agy, "rename_conversation", fake_rename)
+    monkeypatch.setattr(agy, "get_conversation", lambda cid, **kwargs: conv_state)
+    assert ding.main(["rename", f"agy:{AGY_ID}", "--name", "【#42】Renamed"]) == 0
+    assert capsys.readouterr().out.strip() == f"agy:{AGY_ID}"
+
+    assert ding.main(["status", f"agy:{AGY_ID}"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["type"] == "active" and st["run_state"] == "RUN_STATE_RUNNING" and st["archived"] is False
+
+    assert ding.main(["info", f"agy:{AGY_ID}"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["name"] == "【#42】Renamed" and info["status"]["type"] == "active"
+
+    monkeypatch.setattr(ding, "repository_roots", lambda: [work.resolve()])
+    monkeypatch.setattr(ding, "socket_path", lambda path: (_ for _ in ()).throw(ValueError("no socket")))
+    monkeypatch.setattr(ding, "unwrapped_tasks", lambda **kwargs: [])
+    assert ding.main(["board", "--no-issue-lookup"]) == 0
+    board_out = capsys.readouterr().out
+    assert "【#42】Renamed" in board_out and "\tactive\t" in board_out
+
+    # Archived Desktop conversation disappears from default board.
+    conv_state["annotations"]["archived"] = True
+    assert ding.main(["board", "--no-issue-lookup"]) == 1  # no remaining sessions and no App Server
+
+
+def test_agy_archived_unblocks_close_and_close_auto_archives(tmp_path, monkeypatch, capsys):
+    from dkitchen import agy, config, copies
+    inbox.note_claim(AGY_ID, kind="agy", ticket="example/project#42", cwd=str(tmp_path))
+    monkeypatch.setattr(ding, "ticket_owners", lambda repo, number: [f"agy:{AGY_ID}"])
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:45255")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok-123")
+
+    # Unarchived + recently claimed -> still counts as live owner.
+    monkeypatch.setattr(agy, "get_conversation", lambda cid, **kw: {
+        "annotations": {"title": "【#42】Run", "archived": False}, "state": {"runState": "RUN_STATE_IDLE"},
+    })
+    assert [owner["id"] for owner in ding.live_ticket_owners("example/project", 42, None)] == [f"agy:{AGY_ID}"]
+
+    # Archived -> no longer live!
+    monkeypatch.setattr(agy, "get_conversation", lambda cid, **kw: {
+        "annotations": {"title": "【#42】Run", "archived": True}, "state": {"runState": "RUN_STATE_IDLE"},
+    })
+    assert ding.live_ticket_owners("example/project", 42, None) == []
+
+    # Past ACTIVE_MINUTES with no waiter, a conversation still running its turn keeps the ticket.
+    inbox._record(AGY_ID, claimed_ns=time.time_ns() - int(45 * 60e9))
+    monkeypatch.setattr(agy, "get_conversation", lambda cid, **kw: {
+        "annotations": {"title": "【#42】Run", "archived": False}, "state": {"runState": "RUN_STATE_RUNNING"},
+    })
+    assert ding.live_ticket_owners("example/project", 42, None) == [{"id": f"agy:{AGY_ID}", "name": "【#42】Run"}]
+
+    # When close runs after a non-archived session timed out past ACTIVE_MINUTES, close auto-archives it.
+    monkeypatch.setattr(agy, "get_conversation", lambda cid, **kw: {
+        "annotations": {"title": "【#42】Run", "archived": False}, "state": {"runState": "RUN_STATE_IDLE"},
+    })
+    archived = []
+    monkeypatch.setattr(agy, "archive_conversation", lambda cid, **kw: archived.append(cid) or {})
+    monkeypatch.setattr(copies, "call", lambda settings, *cmd: SimpleNamespace(returncode=0, stdout="", stderr=""))
+    loaded = config.Config(root=tmp_path, repo="example/project")
+    args = SimpleNamespace(ticket=42, comment=None, dry_run=False, socket=None)
+    assert copies.close(args, loaded) == 0
+    assert archived == [f"agy:{AGY_ID}"]
+    assert f"archived agy:{AGY_ID}" in capsys.readouterr().out
+
+
+def test_executor_agy_config_validation(tmp_path):
+    from dkitchen import config
+    (tmp_path / ".dkitchen.toml").write_text(
+        'repo = "o/r"\n[executor]\ndefault = "agy"\nagy_model = "gemini-4-neon-high"\nagy_project = "p1"\nagy_fallback = "print"\n',
+        encoding="utf-8",
+    )
+    loaded = config.load(tmp_path)
+    assert loaded.executor == config.Executor(default="agy", agy_model="gemini-4-neon-high",
+                                              agy_project="p1", agy_fallback="print")
+    (tmp_path / ".dkitchen.toml").write_text('[executor]\nagy_fallback = "nope"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="agy_fallback"):
+        config.load(tmp_path)
+    (tmp_path / ".dkitchen.toml").write_text('[executor]\nagy_model = "a\\nb"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="agy_model"):
+        config.load(tmp_path)

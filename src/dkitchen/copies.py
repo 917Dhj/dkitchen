@@ -1,0 +1,549 @@
+"""The worktrees and copies each ticket owns, kept so `ding close` can remove them.
+
+`ding claim` registers the executor's linked worktree, and `ding own` any other copy a tool made for a ticket.
+Each entry is a line of ``$XDG_STATE_HOME/ding/copies.jsonl``:
+``{"ticket": "OWNER/REPO#N", "path": "/abs/path", "kind": "worktree" | "dir", "recorded_by": "<session id>"}``.
+Only registered paths are ever removed.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import NamedTuple
+
+from dkitchen import ding, inbox, kitchens
+from dkitchen.config import Config, validate_scratch_root
+from dkitchen.orchestrate import call, fail
+
+KINDS = ("worktree", "dir")
+DISPOSABLE_DIRTY = (".pytest_cache", "__pycache__")
+
+
+def registry_path() -> Path:
+    return inbox.state_root().parent / "copies.jsonl"
+
+
+def entries() -> list[dict]:
+    return [entry for entry in inbox.events(registry_path())
+            if entry.get("kind") in KINDS and isinstance(entry.get("ticket"), str)
+            and isinstance(entry.get("path"), str) and os.path.isabs(entry["path"])]
+
+
+def record(ticket: str, path: Path, kind: str, recorded_by: str) -> bool:
+    """Register path for the ticket; False when it already was."""
+    entry = {"ticket": ticket, "path": str(path), "kind": kind, "recorded_by": recorded_by}
+    registry = registry_path()
+    with inbox._locked(registry):
+        if any(old["ticket"] == ticket and old["path"] == entry["path"] for old in entries()):
+            return False
+        inbox._append(registry, entry)
+    return True
+
+
+def drop(done: list[dict]) -> None:
+    registry = registry_path()
+    with inbox._locked(registry):
+        temporary = registry.with_suffix(".jsonl.tmp")
+        temporary.write_text("".join(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n"
+                                     for entry in entries() if entry not in done), encoding="utf-8")
+        os.replace(temporary, registry)
+
+
+def linked_worktree(path: Path) -> Path | None:
+    """The top of the linked worktree holding path; None outside Git, or in a repository's main checkout."""
+    result = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+                            capture_output=True, text=True, timeout=10, check=False)
+    if result.returncode or not result.stdout.strip():
+        return None
+    top = Path(result.stdout.strip()).resolve()
+    return top if top in ding.worktrees(top)[1:] else None
+
+
+def register_worktree(ticket: str, cwd: Path, recorded_by: str) -> None:
+    """Register the worktree the executor works in, if it is one; a failure only warns."""
+    try:
+        tree = linked_worktree(cwd)
+        if tree is not None and record(ticket, tree, "worktree", recorded_by):
+            print(f"ding: registered worktree {tree} for {ticket}; `ding close` removes it", file=sys.stderr)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"ding: could not register the worktree of {cwd} for {ticket}: {exc}", file=sys.stderr)
+
+
+def protected(path: Path) -> str | None:
+    if path.is_symlink():
+        return "is a symbolic link"
+    if (path / ".git").is_dir():
+        return "is a main checkout"
+    return None
+
+
+def own(args, settings: Config) -> int:
+    path = Path(args.path).expanduser().absolute()
+    if not path.is_dir() and not path.is_symlink():
+        return fail(f"{path} is not an existing directory")
+    if reason := protected(path):
+        return fail(f"{path} {reason}; it cannot be registered")
+    path = path.resolve()
+    caller = inbox.current_session()
+    ticket = f"{settings.kitchen_repo()}#{args.ticket}"
+    kind = "worktree" if linked_worktree(path) == path else "dir"
+    registered = record(ticket, path, kind, caller[1] if caller else "shell")
+    print(f"ding: {'registered' if registered else 'already registered'} {kind} {path} for {ticket}",
+          file=sys.stderr)
+    return 0
+
+
+def _matches_ignore(rel: str, patterns: tuple[str, ...]) -> bool:
+    clean = rel.rstrip("/")
+    parts = Path(clean).parts
+    for pattern in patterns:
+        norm = pattern.rstrip("/")
+        if not norm:
+            continue
+        if (clean == norm or clean.startswith(norm + "/")
+                or fnmatch.fnmatch(clean, norm)
+                or any(part == norm or fnmatch.fnmatch(part, norm) for part in parts)):
+            return True
+    return False
+
+
+def _is_main_checkout_symlink(worktree: Path, rel: str, main: Path | None) -> bool:
+    candidate = worktree / rel.rstrip("/")
+    if not candidate.is_symlink():
+        return False
+    if main is None:
+        return False
+    main_counterpart = main / rel.rstrip("/")
+    try:
+        target = candidate.resolve()
+        if main_counterpart.exists() and target == main_counterpart.resolve():
+            return True
+        if target == main_counterpart:
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _inspect_dirty(path: Path, ignore: tuple[str, ...] = ()) -> tuple[bool, list[str]]:
+    """Return (has_real_dirty_entries, disposable_untracked_rel_paths)."""
+    result = subprocess.run(["git", "-C", str(path), "-c", "core.quotePath=false", "status", "--porcelain"],
+                            capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode:
+        return True, []
+    lines = [line for line in result.stdout.splitlines() if line]
+    if not lines:
+        return False, []
+    patterns = (*DISPOSABLE_DIRTY, *ignore)
+    main: Path | None = None
+    try:
+        trees = ding.worktrees(path)
+        if trees:
+            main = trees[0]
+    except (OSError, subprocess.SubprocessError):
+        main = None
+    disposable: list[str] = []
+    for line in lines:
+        status = line[:2]
+        rel = line[3:]
+        if status != "??":
+            return True, []
+        if _matches_ignore(rel, patterns) or _is_main_checkout_symlink(path, rel, main):
+            disposable.append(rel.rstrip("/"))
+        else:
+            return True, []
+    return False, disposable
+
+
+def dirty(path: Path, ignore: tuple[str, ...] = ()) -> bool:
+    has_dirty, _ = _inspect_dirty(path, ignore=ignore)
+    return has_dirty
+
+
+def plan(entry: dict, registered: list[dict], *, ignore_dirty: tuple[str, ...] = ()) -> tuple[str, str]:
+    """What closing does with one registered copy: ("remove" | "gone" | "share" | "keep", why)."""
+    path = Path(entry["path"])
+    if not path.exists() and not path.is_symlink():
+        return "gone", "no longer exists"
+    if reason := protected(path):
+        return "keep", reason
+    if Path.cwd().resolve().is_relative_to(path):
+        return "keep", "holds the current directory"
+    others = sorted({other["ticket"] for other in registered
+                     if other["path"] == entry["path"] and other["ticket"] != entry["ticket"]})
+    if others:
+        return "share", f"also registered to {', '.join(others)}"
+    if entry["kind"] == "worktree" and dirty(path, ignore=ignore_dirty):
+        return "keep", "has uncommitted or untracked files"
+    return "remove", ""
+
+
+def _clear_disposable(path: Path, rel_paths: list[str]) -> None:
+    root = path.resolve()
+    for rel in rel_paths:
+        target = path / rel
+        if not target.is_symlink() and not target.exists():
+            continue
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            if not target.resolve().is_relative_to(root):
+                continue
+            shutil.rmtree(target)
+
+
+def remove(entry: dict, *, ignore_dirty: tuple[str, ...] = ()) -> str | None:
+    """Delete the copy; the reason it stayed, or None."""
+    path = Path(entry["path"])
+    try:
+        if entry["kind"] == "dir":
+            shutil.rmtree(path)
+            return None
+        has_dirty, disposable = _inspect_dirty(path, ignore=ignore_dirty)
+        if not has_dirty and disposable:
+            _clear_disposable(path, disposable)
+        result = subprocess.run(["git", "-C", str(ding.worktrees(path)[0]), "worktree", "remove", str(path)],
+                                capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    return (result.stderr.strip().splitlines() or [f"git exited {result.returncode}"])[-1] if result.returncode else None
+
+
+class ProcScan(NamedTuple):
+    live_pids: list[int]
+    unreadable_count: int
+
+
+@dataclass(frozen=True)
+class RetentionCheck:
+    retention_path: Path | None = None
+    until_matches: tuple[tuple[int, str], ...] = ()
+    path_matches: tuple[tuple[int, str], ...] = ()
+    unreadable: bool = False
+
+    @property
+    def blocks_scratch(self) -> bool:
+        return self.unreadable or bool(self.until_matches) or bool(self.path_matches)
+
+
+@dataclass(frozen=True)
+class ScratchManifest:
+    ticket: str
+    path: str
+    bytes: int
+    manifest_sha256: str
+    unreadable_procs: int = 0
+
+
+def live_pids_using(target: Path, proc_root: Path = Path("/proc")) -> ProcScan:
+    """Return `(live_pids, unreadable_count)` for processes whose cwd or open fds resolve inside `target`.
+
+    Processes whose `/proc/<pid>/cwd` or `/proc/<pid>/fd` cannot be read (e.g. due to ptrace/permission
+    restrictions) are counted in `unreadable_count` rather than silently treated as not using `target`.
+    """
+    if not proc_root.is_dir():
+        return ProcScan([], 0)
+    resolved = target.resolve()
+    me = os.getpid()
+    found: list[int] = []
+    unreadable_count = 0
+    try:
+        pid_entries = list(proc_root.iterdir())
+    except OSError:
+        return ProcScan([], 1)
+    for pid_dir in pid_entries:
+        if not pid_dir.name.isdigit():
+            continue
+        pid = int(pid_dir.name)
+        if pid == me:
+            continue
+        used = False
+        unreadable = False
+        try:
+            cwd = Path(os.readlink(pid_dir / "cwd"))
+            if cwd.is_relative_to(resolved):
+                used = True
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError:
+            unreadable = True
+        if not used:
+            fd_dir = pid_dir / "fd"
+            try:
+                fds = list(fd_dir.iterdir())
+            except (FileNotFoundError, ProcessLookupError):
+                fds = []
+            except OSError:
+                fds = []
+                unreadable = True
+            for fd in fds:
+                try:
+                    link = Path(os.readlink(fd))
+                    if link.is_relative_to(resolved):
+                        used = True
+                        break
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except OSError:
+                    unreadable = True
+        if used:
+            found.append(pid)
+        elif unreadable:
+            unreadable_count += 1
+    return ProcScan(sorted(found), unreadable_count)
+
+
+def retention_until_matches(retention_path: Path, ticket: int) -> list[tuple[int, str]]:
+    """Return (lineno, text) for lines with `until:` (or `"until":`) referencing `#<ticket>`."""
+    if not retention_path.is_file():
+        return []
+    pattern = re.compile(rf"""(?<![0-9A-Za-z_])["']?until["']?\s*:.*(?<![0-9A-Za-z])#{ticket}(?!\d)""", re.IGNORECASE)
+    matches = []
+    for lineno, line in enumerate(retention_path.read_text(encoding="utf-8").splitlines(), 1):
+        if pattern.search(line):
+            matches.append((lineno, line.strip()))
+    return matches
+
+
+def retention_path_matches(retention_path: Path, paths: tuple[str, ...]) -> list[tuple[int, str]]:
+    """Return (lineno, text) for lines referencing any of `paths` (exact or subpath, without prefix collisions)."""
+    if not paths or not retention_path.is_file():
+        return []
+    patterns = [
+        re.compile(rf"(?<![0-9A-Za-z_./-]){re.escape(p)}(?=$|/|[^0-9A-Za-z_.-])")
+        for p in dict.fromkeys(p.rstrip("/") for p in paths if p and p.rstrip("/"))
+    ]
+    if not patterns:
+        return []
+    matches = []
+    for lineno, line in enumerate(retention_path.read_text(encoding="utf-8").splitlines(), 1):
+        if any(pattern.search(line) for pattern in patterns):
+            matches.append((lineno, line.strip()))
+    return matches
+
+
+def scratch_ticket_path(scratch_root: str, repo: str, ticket_number: int) -> tuple[Path, Path]:
+    """Validate `scratch_root` and resolve `(root_path, <scratch_root>/<owner>/<repo>/<ticket>)`."""
+    root_path = validate_scratch_root(scratch_root)
+    if not kitchens.REPO.fullmatch(repo):
+        raise ValueError(f"invalid repository name for scratch path: {repo!r}")
+    owner, name = repo.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ValueError(f"invalid repository name for scratch path: {repo!r}")
+    return root_path, root_path / owner / name / str(ticket_number)
+
+
+def scratch_manifest_sha256(ticket: str, path: str, size_bytes: int) -> str:
+    """Deterministic SHA-256 over the canonical cleanup manifest (ticket, path, bytes)."""
+    payload = json.dumps(
+        {"bytes": size_bytes, "path": path, "ticket": ticket},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _directory_bytes(root: Path) -> int:
+    total = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            entry = Path(dirpath) / name
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                if st.st_nlink > 1:
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_inodes:
+                        continue
+                    seen_inodes.add(key)
+                total += st.st_size
+    return total
+
+
+def _check_retention(settings: Config, ticket_number: int, scratch_refs: tuple[str, ...] = ()) -> RetentionCheck:
+    if not settings.storage.retention_file:
+        return RetentionCheck()
+    raw = Path(settings.storage.retention_file).expanduser()
+    retention_path = raw if raw.is_absolute() else settings.root / raw
+    try:
+        until = retention_until_matches(retention_path, ticket_number)
+        path_hits = retention_path_matches(retention_path, scratch_refs)
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"ding: could not read retention file {retention_path}: {exc}", file=sys.stderr)
+        return RetentionCheck(retention_path=retention_path, unreadable=True)
+    if until:
+        print(f"ding: retention file {retention_path} has {len(until)} `until:` row(s) referencing #{ticket_number}:",
+              file=sys.stderr)
+        for lineno, line in until:
+            print(f"  line {lineno}: {line}", file=sys.stderr)
+    if path_hits:
+        print(f"ding: retention file {retention_path} has {len(path_hits)} row(s) referencing scratch for #{ticket_number}:",
+              file=sys.stderr)
+        for lineno, line in path_hits:
+            print(f"  line {lineno}: {line}", file=sys.stderr)
+    return RetentionCheck(retention_path=retention_path, until_matches=tuple(until), path_matches=tuple(path_hits))
+
+
+def _report_scratch_manifest(
+    settings: Config,
+    repo: str,
+    ticket_number: int,
+    registered_paths: set[str],
+    retention: RetentionCheck,
+    resolved_pair: tuple[Path, Path] | None = None,
+) -> ScratchManifest | None:
+    """Inspect `<scratch_root>/<owner>/<repo>/<ticket>` and emit an approval manifest without deleting anything."""
+    if not settings.storage.scratch_root:
+        return None
+    if resolved_pair is None:
+        try:
+            root_path, scratch = scratch_ticket_path(settings.storage.scratch_root, repo, ticket_number)
+        except ValueError as exc:
+            print(f"ding: skipping scratch manifest: {exc}", file=sys.stderr)
+            return None
+    else:
+        root_path, scratch = resolved_pair
+    if not scratch.exists() and not scratch.is_symlink():
+        return None
+    if reason := protected(scratch):
+        print(f"kept scratch {scratch}: {reason}")
+        return None
+    if not scratch.is_dir():
+        print(f"kept scratch {scratch}: is not a directory")
+        return None
+    root_resolved = root_path.resolve()
+    resolved = scratch.resolve()
+    if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+        print(f"kept scratch {scratch}: resolves outside scratch_root {root_resolved}")
+        return None
+    if str(resolved) in registered_paths:
+        return None
+    if retention.blocks_scratch:
+        if retention.unreadable:
+            print(f"skipped scratch {resolved}: retention file {retention.retention_path} could not be read")
+        else:
+            print(f"skipped scratch {resolved}: referenced by retention file {retention.retention_path}")
+        return None
+    if Path.cwd().resolve().is_relative_to(resolved):
+        print(f"kept scratch {resolved}: holds the current directory")
+        return None
+    live_pids, unreadable_count = live_pids_using(resolved)
+    if live_pids:
+        listed = ", ".join(str(pid) for pid in live_pids[:5])
+        extra = f"; unreadable_procs: {unreadable_count}" if unreadable_count else ""
+        print(f"kept scratch {resolved}: in use by live process(es): {listed}{extra}")
+        return None
+    ticket = f"{repo}#{ticket_number}"
+    size_bytes = _directory_bytes(resolved)
+    digest = scratch_manifest_sha256(ticket, str(resolved), size_bytes)
+    manifest = ScratchManifest(
+        ticket=ticket,
+        path=str(resolved),
+        bytes=size_bytes,
+        manifest_sha256=digest,
+        unreadable_procs=unreadable_count,
+    )
+    print("scratch cleanup manifest (not deleted; user approval required):")
+    print(f"  ticket: {manifest.ticket}")
+    print(f"  path: {manifest.path}")
+    print(f"  bytes: {manifest.bytes}")
+    print(f"  manifest_sha256: {manifest.manifest_sha256}")
+    if manifest.unreadable_procs > 0:
+        print(f"  unreadable_procs: {manifest.unreadable_procs} "
+              "(could not inspect these /proc processes; do not assume idle, verify before cleanup)")
+        print(f"ding: scratch {manifest.path}: unreadable_procs: {manifest.unreadable_procs}; "
+              "cannot confirm no process is using this directory", file=sys.stderr)
+    print(f"  approval: 批准清理 / 清单 SHA-256: {manifest.manifest_sha256} / 目录: {manifest.path}")
+    return manifest
+
+
+def archive_agy_owners(repo: str, number: int) -> None:
+    """Archive any Antigravity Desktop executor conversations that owned this ticket; best effort."""
+    from dkitchen import agy
+    if not agy.available():
+        return
+    try:
+        owners = ding.ticket_owners(repo, number)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ding: could not look up agy owners to archive for {repo}#{number}: {exc}", file=sys.stderr)
+        return
+    for owner in owners:
+        if inbox.kind_of(owner) != "agy":
+            continue
+        conv = agy.get_conversation(owner)
+        if conv is not None and agy.conversation_archived(conv):
+            continue
+        try:
+            agy.archive_conversation(owner)
+        except RuntimeError as exc:
+            print(f"ding: could not archive {owner}: {exc}", file=sys.stderr)
+        else:
+            print(f"archived {owner}")
+
+
+def close(args, settings: Config) -> int:
+    repo = settings.kitchen_repo()
+    ticket = f"{repo}#{args.ticket}"
+    owners = ding.live_ticket_owners(repo, args.ticket, args.socket)
+    if owners:
+        named = ", ".join(f"{owner['id']} ({owner.get('name') or 'unnamed'})" for owner in owners)
+        return fail(f"{ticket} has an executor that is still working: {named}; close it once that session is "
+                    "archived or has stopped")
+    if args.dry_run:
+        print(f"would close {ticket}")
+    else:
+        command = ["gh", "issue", "close", str(args.ticket), "--repo", repo]
+        result = call(settings, *command, *(["--comment", args.comment] if args.comment else []))
+        if result.returncode:
+            return fail(f"could not close {ticket}: {result.stderr.strip() or result.returncode}")
+        print(f"closed {ticket}")
+        archive_agy_owners(repo, args.ticket)
+    scratch_pair: tuple[Path, Path] | None = None
+    scratch_invalid = False
+    scratch_refs: tuple[str, ...] = ()
+    if settings.storage.scratch_root:
+        try:
+            scratch_pair = scratch_ticket_path(settings.storage.scratch_root, repo, args.ticket)
+        except ValueError as exc:
+            print(f"ding: skipping scratch manifest: {exc}", file=sys.stderr)
+            scratch_invalid = True
+        else:
+            _, scratch = scratch_pair
+            owner, name = repo.split("/", 1)
+            refs = [str(scratch), f"{owner}/{name}/{args.ticket}"]
+            if scratch.exists() and not scratch.is_symlink():
+                refs.append(str(scratch.resolve()))
+            scratch_refs = tuple(dict.fromkeys(refs))
+    retention = _check_retention(settings, args.ticket, scratch_refs=scratch_refs)
+    registered = entries()
+    released = []
+    ignore_dirty = settings.storage.ignore_dirty
+    registered_paths = set()
+    for entry in (entry for entry in registered if entry["ticket"] == ticket):
+        registered_paths.add(str(Path(entry["path"]).resolve()) if Path(entry["path"]).exists() else entry["path"])
+        action, why = plan(entry, registered, ignore_dirty=ignore_dirty)
+        if action == "remove" and not args.dry_run:
+            why = remove(entry, ignore_dirty=ignore_dirty)
+            action = "keep" if why else "removed"
+        if action != "keep":
+            released.append(entry)
+        verb = {"remove": "would remove", "removed": "removed", "gone": "dropped", "share": "kept", "keep": "kept"}[action]
+        print(f"{verb} {entry['kind']} {entry['path']}" + (f": {why}" if why else ""))
+    if released and not args.dry_run:
+        drop(released)
+    if not scratch_invalid:
+        _report_scratch_manifest(settings, repo, args.ticket, registered_paths, retention, resolved_pair=scratch_pair)
+    return 0

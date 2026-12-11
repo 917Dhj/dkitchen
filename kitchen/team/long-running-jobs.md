@@ -8,7 +8,7 @@ ding launch issue42-stage1 --message "$message" --record /absolute/path/task-exi
 
 After launching, end your turn: the job's exit wakes you. Look at progress only when the user asks.
 
-Add `--progress /absolute/path/progress.json` so a hung job shows on the board and wakes the orchestrator once its progress stops moving for `[watch] stale_minutes` (default 30), and `--expect-hours H` so a job running past `[watch] overrun_factor` × H (default 1.5) wakes it once. Both wake the orchestrator, not you, and a job with neither is never reported while it runs.
+Add `--progress /absolute/path/progress.json` so a hung job shows on the board and wakes the orchestrator once its progress stops moving for `[watch] stale_minutes` (default 30), and `--expect-hours H` so a job running past `[watch] overrun_factor` × H (default 1.5) wakes it once. Both wake the orchestrator, not you, and a job with neither is never reported while it runs. When `.dkitchen.toml` sets `[launch] require`, `ding launch` refuses to start without the flags it lists; a job with no progress file (a download, a one-shot copy) passes `--no-progress REASON` instead, and the reason is recorded in the launch record.
 
 - **Environment**: tmux carries over only `PATH`, `HOME`, `PYTHONPATH`, `XDG_STATE_HOME`, and the session ID. Pass anything else the job needs as `env K=V` in the command.
 - **After exit**: the tmux session closes itself, however the job ended. Its output and errors are in the log the wake-up names; read it there.
@@ -21,7 +21,7 @@ Add `--progress /absolute/path/progress.json` so a hung job shows on the board a
 Every long job is resumable: rerunning the original command continues it. This is what lets the kitchen recover from a crash or reboot without asking anyone.
 
 - A result counts only once it is durably on disk, written atomically. A killed job loses no committed result and counts none twice.
-- On resume, the job first checks that its inputs and config still match the existing outputs. On a mismatch or corrupt output, it keeps the originals and stops with a clear error. Otherwise it skips committed results and redoes only unfinished work.
+- On resume, the job compares its config and the recorded digests of its inputs with the current ones, re-hashing an input only when its size or modification time changed. A real change, or a committed result that does not parse, keeps the originals and stops with a clear error. Otherwise it skips committed results and redoes only unfinished work, including items a stop or a signal cut off.
 - A clear failure of one sample is final: record it, move on, and keep it in the evaluation's denominator. Service, environment, resource, and unknown failures are retried a bounded number of times, then the job pauses with the work left pending, ready for a rerun.
 
 ## Compute
@@ -45,10 +45,10 @@ Every host the repo uses has the same roots, so where a file goes is never an ag
 
 <!-- fill: the absolute path of each root on each host, and the free space each host keeps in reserve. -->
 
-- **Starting a run** sets `TMPDIR`, the model hub's cache, and the run's scratch folder to `scratch/<ticket>/`, and reads weights only from `models/`. A training run deletes its resume checkpoints when it finishes successfully; only the final weights stay, in `runs/`.
+- **Starting a run** sets `TMPDIR`, the model hub's cache, and the run's scratch folder to `scratch/<ticket>/`, registers that folder with `ding own scratch/<ticket> --ticket N`, and reads weights only from `models/`. A training run deletes its resume checkpoints when it finishes successfully; only the final weights stay, in `runs/`.
 - **Another host**: a run on a host without its own worktrees goes through one wrapper script. The wrapper unpacks the commit into `code/`, points outputs at `runs/` and caches at `scratch/<ticket>/`, maps model and data paths to that host's roots, and refuses to start when the host's free space is below the run request's Disk line plus the reserve. Agents never create checkouts or clones on another host. <!-- fill: the wrapper and how to call it, or remove this item when the repo uses one host. -->
 - **Disk gate**: the `[launch] preflight` in `.dkitchen.toml` refuses a local launch when the host's free space is below the reserve.
-- **Closing a ticket**: before the ticket closes, its executor posts one storage line per host, listing each worktree, scratch folder, and run folder the ticket left with its size, and what happens to it: kept in `runs/`, promoted to `models/` or `datasets/`, or deleted. Scratch and the worktree are always deleted; deleting a run folder is the designer's call. The orchestrator closes the ticket only once that line is carried out.
+- **Closing a ticket**: `ding close` removes the worktree `ding claim` registered and every folder registered with `ding own`, and keeps and reports a worktree with uncommitted files. Before that, the executor posts one storage line per host with what `ding` cannot know: each run folder the ticket left, with its size, and whether it is kept in `runs/`, promoted to `models/` or `datasets/`, or deleted. Deleting a run folder is the designer's call. The orchestrator runs `ding close` only once that line is carried out.
 
 ## Shared services
 

@@ -79,7 +79,7 @@ A set of repo paths that hold one kind of thing — library, tools, experiments,
 _Avoid_: Category, folder type, zone
 
 **Guard change**:
-A change to a check, its configuration, or CI, which must say why in a `Guard-change:` commit trailer.
+A change to a check, its configuration, or CI, which must say why in a `Guard-change: #<ticket> <reason>` commit trailer. A change that adds a check, script or workflow also says when it can go, as `exit: <condition>` inside the trailer.
 _Avoid_: Check tweak
 
 ## Running experiments

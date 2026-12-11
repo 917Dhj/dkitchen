@@ -24,13 +24,15 @@ Code issue: <the code repo issue it comes from, as owner/name#N, or leave the li
 <the tier and budget, who executes, and the role that answers questions on the ticket>
 ```
 
+A ticket adds no stop, limit, gate, or read-time re-check the user did not ask for. One it does need says what it protects, what happens without it, and what that would cost to fix (for long jobs, the Long jobs section of `code.md`).
+
+List the tickets on the `Depends on:` line as `#N` or `owner/name#N`. `ding new` and `ding claim` refuse the ticket while any of them is open; `--deps-open REASON` goes ahead and leaves the reason on the ticket, for the designer's call.
+
 ## Executor comments
 
-When you take over a ticket, post a comment with the line `Codex owner: <CODEX_THREAD_ID>`. `ding` delivers messages for the ticket to the latest owner line, so a new executor taking over posts its own.
+When you take over a ticket, run `ding claim`, which posts your owner line (`Codex owner:`, `Claude owner:`, or `Agy owner:`). `ding` delivers messages for the ticket to the latest owner line, so a new executor taking over posts its own.
 
-Every comment you post carries `Codex session: <CODEX_THREAD_ID>`, with your current session's ID.
-
-A Claude Code session working as the executor signs with `Claude session: <its session name>` instead, and posts no `Codex owner:` line, since `ding` cannot message a Claude Code session. Everything else here applies to it unchanged. When Claude Code and Codex sessions take turns on one ticket, the latest executor comment of either kind is the one that counts.
+Every comment you post carries your session line: `Codex session: <CODEX_THREAD_ID>`, or on Claude Code and `agy` the `Claude session:` or `Agy session:` line `ding claim` printed, which matches your owner line. Everything else here applies identically across Codex, Claude Code, and Antigravity (`agy`) executors; when different kinds take turns on one ticket, the latest executor comment of any kind is the one that counts.
 
 Open every comment with the status block, and put the details after it inside `<details>`:
 
@@ -69,10 +71,10 @@ A comment that reports results against the ticket's gates (a finished stage, a c
 ```text
 | Gate | Result | Evidence |
 | --- | --- | --- |
-| <the gate as the ticket words it> | pass / fail / cannot check: <the number> | <link to the report line, file, or comment> |
+| <the gate as the ticket words it> | pass / fail / cannot check: <the number> | <a line of this comment's details, an output-folder file, or a comment link> |
 ```
 
-The designer rules on this table alone, so a gate that fails or cannot be checked says why in its Result cell. The full account, such as the method, per-item numbers, and logs, goes into a report file in your PR or the run's output folder, linked from Evidence.
+The designer rules on this table alone, so a gate that fails or cannot be checked says why in its Result cell. The full account, such as the method, per-item numbers, and logs, goes in the same comment inside `<details>`: it leaves nothing in any checkout and stays readable after the run's files are pruned. A per-item table too long for a comment (GitHub holds 65,536 characters) goes in the run's output folder, linked from Evidence, and is pruned with the run. A PR carries code, not reports: a script worth keeping goes in the library or the tests, and a one-off script goes in `<details>`.
 
 Originals, such as the run's records, summaries, and progress files, stay in the output folder. The comment gives their paths and sha256 inside `<details>`, not their contents; a reader who needs them reads the files.
 

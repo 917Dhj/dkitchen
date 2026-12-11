@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/917Dhj/dkitchen/main/docs/assets/dkitchen.png" width="240" alt="两个像素风机器人厨师：大的按响服务铃，小的端着锅应声而来">
+  <img src="https://raw.githubusercontent.com/917Dhj/dkitchen/main/docs/assets/dkitchen.png" width="200" alt="两个像素风机器人厨师：大的按响服务铃，小的端着锅应声而来">
 </p>
 
 <h1 align="center">dkitchen</h1>
 
 <p align="center">
-  <a href="README.md">English</a> | <b>简体中文</b>
+  <a href="https://github.com/917Dhj/dkitchen/blob/main/README.md">English</a> | <b>简体中文</b>
 </p>
 
 <p align="center">
@@ -20,7 +20,12 @@
   <a href="https://x.com/dahuoji09"><img src="https://img.shields.io/badge/follow-%40dahuoji09-000000?logo=x" alt="X: @dahuoji09"></a>
 </p>
 
-dkitchen 是我每天用来跑科研仓库的多 agent 工作流。它给一组 Claude Code 和 Codex 会话分好岗位，约定它们怎么通过 GitHub issue 交接工作、什么时候必须停下来问你，并配齐把这一切串起来的工具。只有你能做的决定留给你：研究什么、试什么、花多少。
+dkitchen 是一套面向 **Claude Code**、**Antigravity（`agy`）** 和 **Codex** 的多 agent 工作流。它给不同会话分好岗位，约定它们如何通过 GitHub issue 交接工作、什么时候必须停下来问你，并配齐把这一切串起来的 `ding` 命令行工具。它诞生在我每天跑科研的仓库里，同样适用于任何有长任务或并行开发需求的代码仓库。
+
+- **定岗分工，不再当传话筒：** 总编排、总设计、总核查和一票一个的执行者，通过 GitHub issue 与 `ding` 直接协作，不再靠你来回粘上下文。
+- **长任务结束自动叫醒：** `ding launch` 在 `tmux` 里跑实验或构建，退出、卡死或超时时自动唤醒对应会话。
+- **清楚的边界，安心过夜：** 离开前用 `/goodnight` 收齐批准，各岗位后台 watch 彻夜推进，回来后 `/goodmorning` 只把需要你拍板的事带给你。
+- **单仓库或独立私有厨房：** 可以全放在同一个仓库里，也可以把厨房单独放进私有仓库，向团队共用仓库只提交干净的 PR 和 issue，不泄漏任何厨房内部信息。
 
 ## 🍽️ 为什么是厨房
 
@@ -40,22 +45,74 @@ dkitchen 就这样组织你的 agent。你是主厨。
 
 | 岗位 | 在后厨相当于 | 做什么 | 由谁担任 |
 | --- | --- | --- | --- |
-| 👑 **你** | 主厨 | 定方向，批设计和预算，判断结果对论文意味着什么。 | 你 |
-| 🤖 **总编排** | 出菜口的副主厨 | 排票、排 GPU 和并发；合并 PR、关票，向你汇报事实。 | Claude Code · Claude Opus 5.5 |
-| 🤔 **总设计** | 研发菜谱的厨师 | 写票，设计方法和所有模型会看到的文字，解读结果。 | Claude Code · Claude Opus 5.5 |
-| 🔍 **总核查** | 试菜的人 | 对照代码和数据抽查跑完的运行和产物，并审 PR。只报告查到了什么，不做决定。 | Claude Code · Claude Sonnet 5.5 |
-| 🔪 **执行者** | 各灶台的厨师 | 一张票一个新会话，各自一个工作树。实现、运行，并在票里汇报。 | Codex · GPT-6.1 Sol |
+| 👑 **你** | 主厨 | 定方向，批设计和预算，判断结果对工作的意义。 | 你 |
+| 🤖 **总编排** | 出菜口的副主厨 | 排票、排算力和并发；合并 PR、关票，向你汇报事实。 | Claude Code 或 Antigravity（`agy`） |
+| 🤔 **总设计** | 研发菜谱的厨师 | 写票，设计方法和所有模型会看到的文字，解读结果。 | Claude Code 或 Antigravity（`agy`） |
+| 🔍 **总核查** | 试菜的人 | 对照代码和数据抽查跑完的运行和产物，并审 PR。只报告查到了什么，不做决定。 | Claude Code 或 Antigravity（`agy`） |
+| 🔪 **执行者** | 各灶台的厨师 | 一张票一个新会话，各自一个工作树。实现、运行，并在票里汇报。 | Codex、Claude Code 或 Antigravity（`agy`） |
 
 每个岗位都有成文的规则：自己负责什么、交给谁、什么时候必须停下。哪个岗位都不归的事，agent 会来问你。
+
+## 🚀 快速开始
+
+**环境要求：** Linux 或其他 POSIX 系统（装有 `tmux`）· Python 3.10+ · 一个 GitHub 仓库与已登录的 `gh` 命令行 · **Claude Code** 或 **Antigravity（`agy`）**（若使用 Codex 作为执行者，需在同一用户下运行 Codex App Server）。
+
+### 1. 安装 `ding`
+
+```bash
+pipx install dkitchen
+```
+
+### 2. 安装 Skills 插件
+
+Claude Code：
+
+```bash
+claude plugin marketplace add 917Dhj/dkitchen
+claude plugin install dkitchen@dkitchen
+```
+
+Antigravity（`agy` CLI 与 Antigravity App 通用）：
+
+```bash
+agy plugin install https://github.com/917Dhj/dkitchen
+```
+
+### 3. 搭你自己的厨房
+
+在你的仓库里打开 Claude Code 或 Antigravity（`agy`），运行：
+
+```text
+/setup-dkitchen
+```
+
+这个 skill 会先读你的仓库（现有 agent 说明、测试、GPU、长任务，以及是否多人协作），检查前提条件，然后按轮次向你确认：语言、放当前仓库还是独立私有厨房、需要哪几块（团队、代码规范、运行器、夜班）。打算写入的每一条规则、每个脚本和每项 GitHub 改动都会先给你看，同意后才写。之后想调整设置，随时再跑一次。
+
+从 0.5 升级？先读 [CHANGELOG](https://github.com/917Dhj/dkitchen/blob/main/CHANGELOG.md)（英文）里的 *Upgrading*。
 
 ## 🎫 一张票怎么走完整个厨房
 
 1. **你和总设计商量好要做什么。** 总设计把它写成一个 GitHub issue：目标、具体步骤、一张说明什么时候算做完的门槛表，以及预计的花费。
-2. **总编排派发这张票**，开一个新的执行者会话，挑空闲的 GPU。
+2. **总编排派发这张票**，在独立工作树里开一个新的执行者会话，挑空闲的算力。
 3. **执行者开工前核对票面的前提**，对照代码和数据；有一条不成立，就把票交回总设计。
-4. **执行者干活，并在票里汇报。** 每条留言开头都是同样的四行：状态、在等谁、关键数字、下一步。长任务用 `ding launch` 启动，任务退出时 `ding` 唤醒执行者，让它看输出、接着干。
-5. **结果直接交给总设计解读。** 总核查按提交逐次审 PR；审查和 CI 都通过后，总编排合并。
-6. **你读一份简短的汇报**，做下一个决定。
+4. **执行者干活，并在票里汇报。** 长任务用 `ding launch` 启动，任务退出时 `ding` 唤醒执行者看输出、接着干。每条状态留言开头都是同样的四行：
+
+   ```text
+   状态：进行中
+   在等：无
+   关键数字：412/500 样本
+   下一步：跑完阶段 1，然后贴门槛结果表
+   ```
+
+5. **结果直接交给总设计解读。** 总核查按提交逐次审 PR；审查和 CI 都通过后，总编排合并（在多人仓库里则交回团队合并）。
+6. **你看一眼看板或简短汇报**，做下一个决定：
+
+   ```text
+   $ ding board
+   NAME              CWD                     STATUS  ISSUE  HEAD                          RUN
+   eval-runner       /work/repo/.wt/issue42  active  #42    Stage 1 finished.             running
+   data-cleanup      /work/repo/.wt/issue57  idle    #57    Merged the loader fix.        exited(0)
+   ```
 
 每个决定、申请和结果都留在票里。任何一个会话，或者一周后的你，都能从 GitHub 上把来龙去脉接上。
 
@@ -63,7 +120,7 @@ dkitchen 就这样组织你的 agent。你是主厨。
 
 规则写明了哪些决定属于主厨：
 
-- 研究方向、数据集怎么用、论文里怎么说；
+- 项目或研究方向、数据集与评测怎么用、以你的名义对外声称或发布什么；
 - 装了运行预算模块时：每张票的预算（批一次）、换模型或换端点、启动服务。
 
 在这些事上，agent 只提建议，然后等你。批准只认你自己的原话，总编排和总设计都不能替你批。
@@ -74,52 +131,60 @@ dkitchen 就这样组织你的 agent。你是主厨。
 
 ## ⚖️ 一个统一的资源池
 
-一个科研仓库手里的资源，比任何单个 agent 看得到的都多：几台服务器上的 GPU、共享的模型服务、CPU 时间、API 预算、token，还有一天里的时间。在 dkitchen 里，总编排用你手上最强的模型，把它们当成一个池子统一调度。
+一个科研或工程仓库手里的资源，比任何单个 agent 看得到的都多：几台服务器上的 GPU、共享的模型服务、CPU 时间、API 预算、token，还有一天里的时间。在 dkitchen 里，总编排用你手上最强的模型，把它们当成一个池子统一调度。
 
 - 🖥️ **算力。** 在空闲的 GPU 之间排票；加并发之前先看共享模型服务的负载。
 - 💰 **钱。** 每张要跑模型的票都带一份批好的估算，包括调用数、费用和 GPU 卡·时。运行对照它汇报，预计花费超过估算 1.5 倍时提醒一次；只有失控的花费才会让运行停下。
-- 🪙 **Token。** 一张票一个会话，每个会话的上下文都很小；核对事实交给更便宜的模型。
-- ⏱️ **时间。** 任务一退出就唤醒负责它的会话，不用等谁想起来去看。
+- 🪙 **Token。** 一张票一个新会话，每个会话的上下文都很小；核对事实交给更便宜的模型。
+- ⏱️ **时间。** 任务退出、卡死或超时都会自动唤醒负责它的会话，不用等谁想起来去看。
 
 ## 🧰 厨具
 
 ### 🛎️ `ding`，出菜铃
 
-`ding` 在 agent 会话之间传话，并在长任务结束时唤醒对应的会话。
+`ding` 用来拉起执行者会话、在会话之间传话，并在长任务结束时唤醒对应会话。
 
 ```bash
-ding new --cwd . --issue 42 --name '消融实验' --message-file brief.md   # 为 #42 新建 Codex 会话，打印它的 UUID
-ding board                                            # 这个仓库里谁在做什么
-ding send '#42' --from orchestrator --message-file note.md
-ding launch train -- python train.py                  # 在 tmux 里跑，退出时唤醒我
+ding new --cwd . --issue 42 --name '消融实验' --message-file brief.md   # 为 #42 拉起执行者会话
+ding board                                                              # 这个仓库里谁在做什么
+ding send '#42' --from orchestrator --message-file note.md              # 给认领该票的会话发消息
+ding launch train -- python train.py                                    # 在 tmux 里跑，退出时唤醒我
 ```
 
-指定会话可以用 UUID、会话名，或者 GitHub issue，比如 `'#42'`；`ding` 会找到认领这张票的会话。在 Linux 上，`ding board` 还会列出没用 `ding` 启动的长时间进程，方便你发现那些跑完了也没人会被唤醒的任务。
+指定会话可以用 ID、会话名、常驻岗位（`--role 总设计`），或者 GitHub issue（如 `'#42'`）。在 Linux 上，`ding board` 还会列出没用 `ding` 启动的长时间进程，方便你发现那些跑完了也没人会被唤醒的任务。完整用法见 [docs/ding.md](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md)（英文）。
 
-`ding` 通过 Codex App Server 和 Codex 会话通信。完整用法见 [docs/ding.md](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md)（英文）。
+<details>
+<summary><b>展开查看厨房的全部日常命令</b>（<code>ding relay</code>、<code>review</code>、<code>watch</code>、<code>role</code>、<code>waits</code>、<code>log</code>、<code>night</code>、<code>check</code>、<code>pr</code>、<code>close</code> …）</summary>
 
-### 📋 厨房的日常流程
+<br>
 
 各岗位每天要做的固定动作也做成了 `ding` 命令，每次都按同样稳妥的方式执行：
 
 - `ding relay` 给票的执行者发消息，确认送达后才在票里留记录。
-- `ding review` 将审查结论绑定到当前 PR HEAD。配置 `[merge] review_check` 后，`ding merge`、`ding watch` 和 `ding waits` 共用 PR 就绪判断；所有合并都要求目标为默认分支。详见 [review 与 merge 文档](docs/ding.md)。
-- `ding watch` 在每个岗位后台等着，票需要它时唤醒它。
+- `ding review` 将审查结论绑定到当前 PR HEAD 或某个运行阶段。配置 `[merge] review_check` 后，`ding merge`、`ding watch` 和 `ding waits` 共用 PR 就绪判断；所有合并都要求目标为默认分支。详见 [docs/ding.md](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md)。
+- `ding watch` 在每个岗位后台等着，有票、同伴消息、卡住的任务或自定义检查触发时唤醒它。
 - `ding role take NAME` 按会话 id 记录谁持有某个角色；`ding role NAME` 打印该 id，同伴不再靠会话名互相寻找。
 - `ding waits` 列出超时未回应的等待，包括上一批 watch 之后还没处理的，以及没写等待却停滞的工作线。
-- `ding log` 记下你不在时总编排做了什么。
-- `ding night` 在这份日志上开启、查看和关闭有时限的夜间指令。在总编排会话里运行 `/goodnight` 和 `/goodmorning`，收集指令并汇报使用情况。
-- `ding check-refs` 核对总核查引用的每个文件、行号和摘要。
-- `ding check` 在每个 PR 上跑仓库检查，`ding map` 列出库里的模块，让改动落到已有的模块上。
-- `ding pr` 和 `ding code-issue` 在代码仓库里开 PR 或 issue，并记到票上。厨房单独放在一个仓库时，带有厨房内部信息的文字会被拒绝；在别人也在用的仓库里，它们还需要你的批准。`ding kitchen link` 告诉一台机器厨房和代码仓库各 checkout 在哪里。
+- `ding close` 关票并自动清理登记在该票下的工作树和临时目录（`ding own`）。
+- `ding log` 记下你不在时总编排做了什么，`ding night` 在这份日志上管理有时限的夜间指令（由 `/goodnight` 和 `/goodmorning` 驱动）。
+- `ding ticket` 和 `ding check-refs` 在发票或发核查报告前核对其中引用的每个文件、行号和摘要。
+- `ding check` 在每个 PR 上跑仓库布局与质量检查，`ding map` 列出库里的模块，让改动落到已有的模块上。
+- `ding pr` 和 `ding code-issue` 在代码仓库里开 PR 或 issue，并记到票上。厨房单独放在一个仓库时，带有厨房内部信息的文字会被拒绝；在多人仓库里，它们还需要你的批准。`ding kitchen link` 告诉一台机器厨房和代码仓库各 checkout 在哪里。
 
-### 📜 厨房规矩
+</details>
 
-每个岗位遵守的规则在 [kitchen/](https://github.com/917Dhj/dkitchen/blob/main/kitchen/README.md)（英文），厨房的每一块一个目录：团队（谁负责什么、票、审 PR、什么时候停下来问你，以及运行预算和模型提示词两个可选模块）、仓库的代码规范和检查、运行器，以及你不在时的夜班。规则管的是以后，不是清理过去；改检查要在提交里用 `Guard-change:` 写明理由。
+### 📜 厨房规矩与 Skills
 
-### 🧩 Skills
+每个岗位遵守的规则在 [kitchen/](https://github.com/917Dhj/dkitchen/blob/main/kitchen/README.md)（英文），拆成四个按需组合的目录：**团队**（岗位、票、审 PR、止步规则，以及运行预算和模型提示词两个可选模块）、**仓库**（代码规范与 `ding check` CI 关卡）、**运行器**（用于逐条处理任务的可续跑运行器）和 **夜班**（夜间指令与总编排日志）。
 
-插件会装上十一个 skill。搭建类 skill 各搭厨房的一块，以后可以再跑一次原地更新：
+插件共安装 **11 个 skill**：`/setup-dkitchen` 和四个搭建类 skill 用来安装或原地更新各模块；日常运转则配合 `write-ticket`、`/shift-change`、`/goodnight`、`/goodmorning` 以及 `/improve-kitchen`（把反复出错的地方变成检查、工具或规则，并删掉被替代的文字）。
+
+<details>
+<summary><b>展开查看全部 11 个 Skills</b></summary>
+
+<br>
+
+搭建类 skill（各搭厨房的一块，以后可随时再跑原地更新）：
 
 | Skill | 做什么 |
 | --- | --- |
@@ -129,7 +194,7 @@ ding launch train -- python train.py                  # 在 tmux 里跑，退出
 | `build-runner` | 一个可续跑的运行器，用于逐条处理的工作，比如评测和批量推理（Python 仓库） |
 | `build-night` | 夜间指令和总编排日志，你不在时工作也能往前走 |
 
-日常类 skill 在厨房运转时使用：
+日常类 skill（在厨房运转时使用）：
 
 | Skill | 什么时候用 |
 | --- | --- |
@@ -139,53 +204,21 @@ ding launch train -- python train.py                  # 在 tmux 里跑，退出
 | `/improve-kitchen` | 每两周左右一次：把反复出错的地方做成检查、工具或规则，并删掉被它们取代的文字 |
 | `/goodnight`、`/goodmorning` | 你走开之前和回来之后 |
 
-## 🚀 开始使用
-
-### 环境要求
-
-- Linux 或其他 POSIX 系统，装有 `tmux`
-- Python 3.10 及以上
-- 一个 GitHub 仓库和 `gh` 命令行
-- Claude Code，以及在同一用户下运行着 App Server 的 Codex
-
-### 1. 安装 `ding`
-
-```bash
-pipx install dkitchen
-```
-
-### 2. 把 skill 加进 Claude Code
-
-```bash
-claude plugin marketplace add 917Dhj/dkitchen
-claude plugin install dkitchen@dkitchen
-```
-
-### 3. 搭你自己的厨房
-
-在你的仓库里打开 Claude Code，运行：
-
-```text
-/setup-dkitchen
-```
-
-这个 skill 会先读你的仓库，了解你在做什么、已经有什么：agent 说明文件、测试、GPU、模型调用、长任务。它检查前提条件，定好语言，问厨房放在哪里（你的仓库里，还是单独的私有仓库），再问你需要哪几块：团队、代码规范、运行器、夜班。然后依次走每一块的搭建 skill；每个 skill 一次问一个问题，把打算写入的每一条规则、每个脚本和每项 GitHub 改动先拿给你看，你同意后才写。之后想改设置，随时再运行一次。
-
-从 0.5 升级？先读 [CHANGELOG](https://github.com/917Dhj/dkitchen/blob/main/CHANGELOG.md)（英文）里的 *Upgrading*。
+</details>
 
 ## ❓ 常见问题
+
+**必须同时用 Claude Code 和 Codex 吗？**
+不需要。常驻岗位（总编排、总设计、总核查）支持 **Claude Code** 或 **Antigravity（`agy`）**，可以自由混搭；执行者支持 **Codex**、**Claude Code** 或 **Antigravity（`agy`）**（在 `.dkitchen.toml` 里配置 `[executor] default`，或派发时传 `--executor`）。只用你手上已有的一套工具就能跑，也可以混搭（例如 Claude Code / `agy` 跑常驻岗位，Codex 跑执行者）。
 
 **让 agent 无人值守地跑，安全吗？**
 凡是会改变方向、结果或花费的事，它们都会停下；批准只认你在票里的原话。每个动作都是 GitHub 上的一条留言或一个 PR，第二天早上喝咖啡的时候就能把昨晚的事查一遍。
 
 **适合我的仓库吗？**
-这些规则是为计算类科研写的，其中大部分也适用于任何有长任务的仓库。安装 skill 会按你的仓库改写这些规则。团队和夜班不挑编程语言；代码检查和运行器只支持 Python 仓库。
+这套规则诞生在计算类科研仓库里，同样适用于任何有长任务或并行工作线的仓库。`/setup-dkitchen` 会按你的仓库改写术语和规则。团队和夜班不挑编程语言；代码检查和运行器只支持 Python 仓库。
 
 **能用在别人也在开发的仓库里吗？**
 可以，把厨房放进一个单独的私有仓库。规则、票和 `.dkitchen.toml` 都留在那里；团队的仓库只收到 PR 和 issue，以你的名义、按它自己的规范写，不带任何厨房的东西。在多人仓库里，PR 转为可审、issue 发出去都要你批准，审查结论留在你的票上，合并交给团队。队友的评论会唤醒总编排，但永远不算你的原话。`/setup-dkitchen` 发现仓库里还有别人时会推荐这种方式；详见 [A kitchen in its own repo](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md#a-kitchen-in-its-own-repo)（英文）。
-
-**必须同时用 Claude Code 和 Codex 吗？**
-目前是的，这是我每天在用的组合。
 
 **我的仓库里已经有很多不合规的老代码，装了会不会 CI 一片红？**
 不会。布局检查只看 PR 新加的文件，老代码永远不会让它失败。Ruff 和导入规则看整个仓库，所以对每一项已有违规的检查，`build-repo` 要么在这次安装里顺手修掉（违规少、改法机械时），要么先关掉这项检查，另开一张清理票，清理完再打开。没有基线，也没有例外清单：这两样只会越积越多。
@@ -195,10 +228,10 @@ claude plugin install dkitchen@dkitchen
 
 ## 💡 关于
 
-*d* 是我的记号。dkitchen 是我管自己厨房的方式，写下来，好让你也能开起自己的厨房。它诞生在我的科研仓库里：这个仓库在最初的四周里，用这套工作流处理了 171 个 issue，合并了 111 个 PR。
+*d* 是我的记号。dkitchen 是我管自己厨房的方式，写下来，好让你也能开起自己的厨房。
 
 米其林后厨这个比喻来自 Lauren Tan，网名 [Poteto](https://github.com/poteto)。这套工作流的很多做法都受到了 Poteto 管理 agent 方式的启发。用 GitHub issue 管票的做法，最初改自 [Matt Pocock 的 skills](https://github.com/mattpocock/skills) 里的 issue tracker 配置。谢谢两位。🙏
 
 ## 许可证
 
-[MIT](LICENSE)
+[MIT](https://github.com/917Dhj/dkitchen/blob/main/LICENSE)

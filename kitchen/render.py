@@ -6,10 +6,10 @@ Usage: render.py --templates team[,repo,runner,night] [--modules run-budgets,mod
 
 Each build skill renders its own templates: `team` for build-team, `repo` for build-repo, `runner` for build-runner,
 `night` for build-night. Writes each chosen template, plus the chosen modules' files, into --out, keeping each
-chosen module's marked text and dropping the others', with every module marker removed. Then prints the AGENTS.md
-and CLAUDE.md pointer blocks, keeping only the pointers whose `docs/agents/` file exists in --out, so the blocks
-always match what is installed, whichever skill ran last. `<!-- fill: … -->` gaps are left in place for the skill to
-fill.
+chosen module's marked text and dropping the others', with every module marker removed. Then prints the AGENTS.md,
+CLAUDE.md, and GEMINI.md pointer blocks, keeping only the pointers whose `docs/agents/` file exists in --out, so the
+blocks always match what is installed, whichever skill ran last. `<!-- fill: … -->` gaps are left in place for the
+skill to fill.
 
 `split` and `shared` are modules without a file of their own: they describe the kitchen rather than add a rule. Pass
 `split` whenever `.dkitchen.toml` sets `code` (the kitchen lives in its own repo), and `shared` too when it sets
@@ -45,11 +45,20 @@ def render(text: str, modules: set[str]) -> str:
 
 
 def blocks(text: str, installed: set[str] | None = None) -> dict[str, str]:
-    """The fenced Markdown blocks of agents-block.md, keyed by the heading above each.
+    """The fenced Markdown blocks of agents-block.md, keyed by target file heading.
 
+    A `Standing roles` block expands to both `CLAUDE.md` (with `@AGENTS.md`) and `GEMINI.md` (without `@AGENTS.md`,
+    since Antigravity loads `AGENTS.md` and `GEMINI.md` together while Codex loads only `AGENTS.md`).
     With `installed`, a line pointing at a `docs/agents/` file outside that set is dropped."""
-    found = {heading: body.strip("\n") for heading, body in
-             re.findall(r"^## (\S+)\n\n```markdown\n(.*?)^```", text, flags=re.S | re.M)}
+    raw = {heading.strip(): body.strip("\n") for heading, body in
+           re.findall(r"^## ([^\n]+)\n\n```markdown\n(.*?)^```", text, flags=re.S | re.M)}
+    found: dict[str, str] = {}
+    for heading, body in raw.items():
+        if heading == "Standing roles":
+            found["CLAUDE.md"] = f"@AGENTS.md\n\n{body}"
+            found["GEMINI.md"] = body
+        else:
+            found[heading] = body
     if installed is None:
         return found
     return {heading: "\n".join(line for line in body.splitlines()

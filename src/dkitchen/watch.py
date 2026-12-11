@@ -5,6 +5,11 @@ Wakes on:
 - idle executors still marked "in progress", after [watch] idle_minutes with no running job;
 - Claude Code executors still marked "in progress" whose `ding inbox --wait` has been gone for
   [watch] executor_listener_minutes, once per executor comment;
+- (orchestrator) another standing role on Claude Code or agy whose inbox has held an unread `ding send` message for
+  [watch] executor_listener_minutes while nothing reads it, once per oldest unread message;
+- messages in the calling session's own inbox: a watch run in a Claude Code or agy session holds that session's
+  `ding inbox` listener, so `ding send --role` reaches a standing role through its watch, and a message ends the
+  watch at once, printed and marked read, without advancing the state;
 - unanswered designer/verifier requests older than [watch] design_answer_minutes, once per executor comment;
 - comments from the user (no role signature);
 - a ticket finishing (an executor `done` status, or closed) while another open ticket's latest executor status
@@ -14,7 +19,10 @@ Wakes on:
 - stalled lines, at most once a day each: open draft PRs, and in-progress tickets whose status names no wait,
   not updated for --stalled-hours;
 - stale tickets: no newer status label, last comment an executor "in progress" older than --stale-hours,
-  no running `ding run` for the ticket, and no live tmux job whose session name holds issue<N>.
+  no running `ding run` for the ticket, and no live tmux job whose session name holds issue<N>;
+- the stdout of a [watch] commands entry for the watched role, run from the checkout on its own interval: nonempty
+  output ends the watch with that text, once until the output changes or goes empty; a command that fails or
+  times out is reported once on stderr and retried on its interval.
 On tickets labelled awaiting-user, executor comments wake only for blocked, done, and waiting on design,
 or when their "waiting on" names the orchestrator, designer, or verifier.
 In orchestrator mode, a verifier comment wakes only when it carries the `changes` verdict line of
@@ -31,71 +39,126 @@ session refuses to start, and a running one exits once another session takes the
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
 import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
+import random
 import re
+import shlex
 import subprocess
 import sys
+import threading
 import time
+from types import SimpleNamespace
+from typing import TypeVar
 import unicodedata
 from urllib.parse import quote
 
-from dkitchen import inbox, kitchens, truncate
+from dkitchen import github, inbox, kitchens, truncate
 from dkitchen.config import Config, Sessions
 
 SHELLS = {"bash", "sh", "zsh", "dash", "fish"}
 PR_NAMED = re.compile(r"(?<![A-Za-z])PR\s*#?\s*(\d+)|https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)"
                       r"|(?<![A-Za-z])PR\s+([\w.-]+/[\w.-]+)#(\d+)")
 VIEWER: list[str] = []  # the gh login, read once: in a split kitchen, the user's and the agents' code repo account
+COMMAND_TIMEOUT = 120  # seconds a [watch] commands entry may run before it counts as failed
+INBOX_POLL_SECONDS = 1.0  # how often a watch holding its session's inbox looks for peer messages, during polls too
 STALLED_EVERY_HOURS = 24  # the orchestrator's watch reports each stalled item at most once a day
+DONE_STALLED_HOURS = 24  # open tickets marked done untouched for this long appear under stalled:
+COMMENT_PREFETCH_WORKERS = 4  # bounded concurrent comment-page prefetch during waits/polls
 WAITER_LOOKBACK_DAYS = 7  # older inbox records are not rechecked; a silent executor was reported long before
 TICKET_NAMED = re.compile(r"(?<![A-Za-z0-9_/#])#([1-9]\d*)(?!\d)")
-RECENT: ContextVar[dict[tuple, list[dict] | str] | None] = ContextVar("RECENT", default=None)
-# newer() results and ticket bodies shared by the checks of one poll; set only while a watch runs
+RECENT: ContextVar[dict[tuple, object] | None] = ContextVar("RECENT", default=None)
+CACHE_TTL: ContextVar[float] = ContextVar("CACHE_TTL", default=0.0)
+ISSUE_AUTHOR_TTL = 7 * 86400
+T = TypeVar("T")
 
 
-def gh(path: str) -> list[dict]:
-    result = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or f"gh api {path} failed")
-    return json.loads(result.stdout)
+@contextmanager
+def poll_scope(ttl: float = 0.0):
+    recent_token = RECENT.set({})
+    ttl_token = CACHE_TTL.set(ttl)
+    try:
+        yield
+    finally:
+        CACHE_TTL.reset(ttl_token)
+        RECENT.reset(recent_token)
+
+
+def cache_ttl(interval: float) -> float:
+    return max(0.0, min(interval * 0.8, 60.0)) if interval > 0 else 0.0
+
+
+def rate_limit_jitter() -> float:
+    return random.uniform(2.0, 15.0)
+
+
+def next_due(last_at: str | None, every: float) -> float:
+    """Monotonic deadline for a periodic check given its persisted UTC timestamp, or 0.0 when due now."""
+    if every == float("inf"):
+        return float("inf")
+    if not every or every <= 0 or not isinstance(last_at, str) or not last_at:
+        return 0.0
+    try:
+        previous = datetime.fromisoformat(last_at.replace("Z", "+00:00"))
+        if previous.tzinfo is None:
+            return 0.0
+        elapsed = (datetime.now(timezone.utc) - previous).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if 0 <= elapsed < every:
+        return time.monotonic() + (every - elapsed)
+    return 0.0
+
+
+def gh(path: str):
+    return github.rest_get(path, ttl=CACHE_TTL.get())
+
+
+def _cached(key: tuple, fetch: Callable[[], T]) -> T:
+    shared = RECENT.get()
+    if shared is not None and key in shared:
+        return shared[key]
+    value = fetch()
+    if shared is not None:
+        shared[key] = value
+    return value
+
+
+def gh_cached(path: str):
+    return _cached(("gh", path), lambda: gh(path))
 
 
 def newer(path: str, field: str, since: str, pages: int = 3) -> list[dict]:
     """Pages of a newest-first listing until an item is older than `since`."""
-    key = (path, field, since, pages)
-    shared = RECENT.get()
-    if shared is not None and key in shared:
-        return shared[key]
+    sep = "" if path.endswith(("?", "&")) else ("&" if "?" in path else "?")
     items = []
     for page in range(1, pages + 1):
-        batch = gh(f"{path}&per_page=100&page={page}")
+        batch = gh_cached(f"{path}{sep}per_page=100&page={page}")
         items.extend(item for item in batch if item[field] >= since)
         if len(batch) < 100 or batch[-1][field] < since:
             break
-    if shared is not None:
-        shared[key] = items
     return items
+
+
+def issue_info(repo: str, number: int) -> dict:
+    """One issue payload, read once per poll."""
+    return gh_cached(f"repos/{repo}/issues/{number}")
 
 
 def ticket_body(repo: str, number: int) -> str:
     """The ticket's body, read once per poll."""
-    key = ("body", repo, number)
-    shared = RECENT.get()
-    if shared is not None and key in shared:
-        return shared[key]
-    body = gh(f"repos/{repo}/issues/{number}").get("body") or ""
-    if shared is not None:
-        shared[key] = body
-    return body
+    return issue_info(repo, number).get("body") or ""
 
 
 def recent_comments(repo: str, since: str) -> list[dict]:
-    return newer(f"repos/{repo}/issues/comments?since={since}&sort=updated&direction=desc", "updated_at", since)
+    return newer(f"repos/{repo}/issues/comments?sort=updated&direction=desc", "updated_at", since)
 
 
 def recent_events(repo: str, since: str) -> list[dict]:
@@ -109,22 +172,35 @@ def viewer() -> str:
     return VIEWER[0]
 
 
+def issue_author(code: str, number: int) -> str:
+    """The author login of a code repo issue or PR, cached in memory and on disk."""
+    def fetch() -> str:
+        cache_key = f"issue-author:{code}#{number}"
+        entry = github.read_cache(cache_key, ttl=ISSUE_AUTHOR_TTL)
+        if entry is not None and entry.fresh and isinstance(entry.body, str) and entry.body:
+            return entry.body
+        login = (issue_info(code, number).get("user") or {}).get("login", "")
+        if login:
+            github.write_cache(cache_key, login)
+        return login
+
+    return _cached(("author", code, number), fetch)
+
+
 def outside_comments(config: Config, since: str) -> list[tuple[str, str, bool]]:
     """Comments by other people, since `since`, on code repo PRs and issues the kitchen's account opened.
 
     They wake the orchestrator; they never count as the user's words, even when they come from the user's login."""
-    code, me, targets = config.code_repo(), viewer(), {}
-    items = newer(f"repos/{code}/issues/comments?since={since}&sort=updated&direction=desc", "updated_at", since)
-    items += newer(f"repos/{code}/pulls/comments?since={since}&sort=updated&direction=desc", "updated_at", since)
+    code, me = config.code_repo(), viewer()
+    items = newer(f"repos/{code}/issues/comments?sort=updated&direction=desc", "updated_at", since)
+    items += newer(f"repos/{code}/pulls/comments?sort=updated&direction=desc", "updated_at", since)
     found = []
     for comment in items:
         author = (comment.get("user") or {}).get("login", "")
         if author == me:
             continue
         number = issue_number(comment.get("issue_url") or comment.get("pull_request_url"))
-        if number not in targets:
-            targets[number] = gh(f"repos/{code}/issues/{number}")
-        if (targets[number].get("user") or {}).get("login") != me:
+        if issue_author(code, number) != me:
             continue
         edited = " (edited)" if comment["created_at"] < since else ""
         first = next((line.strip() for line in (comment.get("body") or "").splitlines() if line.strip()), "")
@@ -227,7 +303,7 @@ def signer(body: str, config: Config) -> str:
                    if any(first.startswith(variant) for variant in role_variants(name, config))), None)
     if signed:
         return signed
-    return roles.executor if re.search(r"(?m)^[ \t]*(?:Codex|Claude) session:", body) else roles.user
+    return roles.executor if re.search(r"(?m)^[ \t]*(?:Codex|Claude|Agy) session:", body) else roles.user
 
 
 def changes_verdict(body: str, config: Config) -> bool:
@@ -282,20 +358,45 @@ def design_owner(ticket: str, config: Config) -> str:
     return config.roles.designer
 
 
-def design_request(body: str, config: Config, ticket: str = "") -> list[str]:
+def clears_ticket(body: str, config: Config) -> bool:
+    """Whether a comment is the designer's and holds `[status] close_ok`: the designer cleared the ticket for closing."""
+    phrase = config.status.close_ok
+    return (bool(phrase) and signer(body, config) == config.roles.designer
+            and normalized(phrase).strip() in normalized(body))
+
+
+def designer_cleared(config: Config, repo: str, number: int) -> bool:
+    """Whether the ticket's latest designer comment clears it for closing. Reads the ticket's comments, once per
+    poll, and only when asked: the checks that ask are about to report the ticket."""
+    if not config.status.close_ok:
+        return False
+
+    def fetch() -> bool:
+        issue = issue_info(repo, number)
+        latest = next((comment for comment in comments_backwards(repo, issue)
+                       if signer(comment["body"], config) == config.roles.designer), None)
+        return latest is not None and clears_ticket(latest["body"], config)
+
+    return _cached(("cleared", repo, number), fetch)
+
+
+def design_request(body: str, config: Config, ticket: str = "",
+                   cleared: Callable[[], bool] = lambda: False) -> list[str]:
     """The designers an executor comment asks for: those its waiting field names; else, when it waits on design
-    naming no role at all, the ticket's design owner."""
+    naming no role at all, the ticket's design owner, unless `cleared()` says the designer cleared the ticket."""
     state, _ = state_and_waiting(body, config)
     if state == config.status.paused:
         return []
     designers = [name for name in designer_roles(config) if waiting_for(body, name, config)]
-    if designers or state != config.status.waiting_on_design or names_role(body, config):
+    if designers or state != config.status.waiting_on_design or names_role(body, config) or cleared():
         return designers
     return [design_owner(ticket, config)]
 
 
-def role_wakes(body: str, role: str, config: Config, ticket: Callable[[], str] = lambda: "") -> bool:
-    """Whether a comment wakes `role`'s watch; `ticket` reads the ticket body, only when the design fallback needs it."""
+def role_wakes(body: str, role: str, config: Config, ticket: Callable[[], str] = lambda: "",
+               cleared: Callable[[], bool] = lambda: False) -> bool:
+    """Whether a comment wakes `role`'s watch; `ticket` reads the ticket body and `cleared` tells whether the designer
+    cleared the ticket for closing, each only when the design fallback needs it."""
     who = signer(body, config)
     if who == config.roles.designer:
         return False
@@ -308,7 +409,8 @@ def role_wakes(body: str, role: str, config: Config, ticket: Callable[[], str] =
         variants = role_variants(role, config)
         if (state == config.status.waiting_on_design and not names_role(body, config)
                 and any(variants & role_variants(name, config) for name in designer_roles(config))
-                and variants & role_variants(design_owner(ticket(), config), config)):
+                and variants & role_variants(design_owner(ticket(), config), config)
+                and not cleared()):
             return True
         next_step = fields(body, config).get(config.status.fields[3], "") if len(config.status.fields) > 3 else ""
         return named(next_step, role, config, markers=handoff(config))
@@ -331,7 +433,7 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
             skip: set[int], role: str | None = None) -> list[tuple[str, str, bool]]:
     """(time, line, wakes) for every item after the given times; comment and PR times use `since`."""
     awaiting = config.labels.awaiting_user
-    waiting = ({issue["number"] for issue in gh(f"repos/{repo}/issues?state=open&labels={awaiting}&per_page=100")}
+    waiting = ({issue["number"] for issue in gh_cached(f"repos/{repo}/issues?state=open&labels={awaiting}&per_page=100")}
                if role is None else set())
     verifier, user, executor = config.roles.verifier, config.roles.user, config.roles.executor
     found = []
@@ -346,7 +448,8 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
                 found.append((comment["updated_at"], f"PR {code}#{pull} opened, recorded on #{number} "
                               f"{comment['html_url']}", True))
         if role is not None:
-            if not role_wakes(body, role, config, lambda: ticket_body(repo, number)):
+            if not role_wakes(body, role, config, lambda: ticket_body(repo, number),
+                              lambda: designer_cleared(config, repo, number)):
                 continue
         elif not (who in {verifier, user} or (who == executor and executor_wakes(body, number in waiting, config))):
             continue
@@ -421,6 +524,26 @@ def own_run(run: dict, config: Config) -> bool:
     return False
 
 
+def _issue_map(repo: str, *, raise_errors: bool = False) -> dict[str, set[int]]:
+    from dkitchen import ding
+    shared = RECENT.get()
+    key = ("issue_map", repo)
+    if shared is not None and key in shared:
+        return shared[key]
+    if raise_errors:
+        owned = ding.issue_map(repo or None, raise_errors=True)
+    else:
+        github.check_preflight_limit("core")
+        owned = ding.issue_map(repo or None)
+        if not owned:
+            limit = github.cached_rate_limit("core")
+            if limit is not None and limit.remaining == 0 and time.time() < limit.reset_at:
+                raise github.RateLimitError("core", limit.reset_at, limit=limit.limit)
+    if shared is not None and (raise_errors or owned):
+        shared[key] = owned
+    return owned
+
+
 def tmux_issues(panes: str, config: Config, repo: str = "") -> set[int]:
     """Tickets of this kitchen with a live tmux job: a pane still running something other than a shell. The ticket
     comes from issue<N> in the session name, unless the pane's pid is a running `ding run` started outside this
@@ -448,7 +571,7 @@ def tmux_issues(panes: str, config: Config, repo: str = "") -> set[int]:
             running.add(number)
     threads = {live[pid]["thread_id"] for pid in unnamed if pid in live and own_run(live[pid], config)}
     if threads:
-        owned = ding.issue_map(repo or None)
+        owned = _issue_map(repo)
         for thread in threads:
             running |= owned.get(thread, set())
     return running
@@ -465,22 +588,79 @@ def tmux_panes() -> str:
     return result.stdout if result.returncode == 0 else ""
 
 
-def open_issues(repo: str):
-    page, seen = 1, set()
-    while True:
-        issues = gh(f"repos/{repo}/issues?state=open&per_page=100&page={page}")
-        for issue in issues:
-            if issue["number"] not in seen:
-                seen.add(issue["number"])
-                yield issue
-        if len(issues) < 100:
-            return
-        page += 1
+def open_issues(repo: str) -> list[dict]:
+    def fetch() -> list[dict]:
+        page, seen, collected = 1, set(), []
+        while True:
+            issues = gh(f"repos/{repo}/issues?state=open&per_page=100&page={page}")
+            for issue in issues:
+                if issue["number"] not in seen:
+                    seen.add(issue["number"])
+                    collected.append(issue)
+            if len(issues) < 100:
+                break
+            page += 1
+        return collected
+
+    return _cached(("open_issues", repo), fetch)
+
+
+def open_issue(repo: str, number: int) -> dict | None:
+    """One open issue payload, reusing the poll's open_issues listing when already fetched."""
+    shared = RECENT.get()
+    key = ("open_issues", repo)
+    if shared is not None and key in shared:
+        return next((issue for issue in shared[key] if issue["number"] == number), None)
+    issue = issue_info(repo, number)
+    return issue if issue.get("state") == "open" else None
+
+
+def _prefetch_comment_pages(repo: str, requests: list[tuple[dict, int]]) -> None:
+    """Populate `RECENT` for comment pages using disk-validated cache or bounded concurrent GETs."""
+    shared = RECENT.get()
+    if shared is None:
+        return
+    pending: list[str] = []
+    seen: set[str] = set()
+    for issue, page in requests:
+        if page <= 0:
+            continue
+        path = f"repos/{repo}/issues/{issue['number']}/comments?per_page=100&page={page}"
+        key = ("gh", path)
+        if key in shared or path in seen:
+            continue
+        seen.add(path)
+        cached = github.cached_issue_comments_page(repo, issue, page)
+        if cached is not None:
+            shared[key] = cached
+        else:
+            pending.append(path)
+    if len(pending) <= 1:
+        return
+    with ThreadPoolExecutor(max_workers=min(COMMENT_PREFETCH_WORKERS, len(pending))) as pool:
+        futures = [pool.submit(copy_context().run, gh, path) for path in pending]
+        for path, future in zip(pending, futures):
+            shared[("gh", path)] = future.result()
 
 
 def comments_backwards(repo: str, issue: dict):
-    for page in range((issue["comments"] + 99) // 100, 0, -1):
-        yield from reversed(gh(f"repos/{repo}/issues/{issue['number']}/comments?per_page=100&page={page}"))
+    number = issue["number"]
+    last_page = (issue["comments"] + 99) // 100
+    shared = RECENT.get()
+    for page in range(last_page, 0, -1):
+        if page == last_page - 1 and last_page > 2:
+            _prefetch_comment_pages(repo, [(issue, p) for p in range(last_page - 1, 0, -1)])
+        path = f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
+        key = ("gh", path)
+        if shared is not None and key in shared:
+            batch = shared[key]
+        elif (cached := github.cached_issue_comments_page(repo, issue, page)) is not None:
+            if shared is not None:
+                shared[key] = cached
+            batch = cached
+        else:
+            batch = gh_cached(path)
+        yield from reversed(batch)
 
 
 def label_suppresses(config: Config, repo: str, issue: dict, comment: dict) -> bool:
@@ -492,7 +672,7 @@ def label_suppresses(config: Config, repo: str, issue: dict, comment: dict) -> b
     added = {}
     page = 1
     while True:
-        events = gh(f"repos/{repo}/issues/{issue['number']}/events?per_page=100&page={page}")
+        events = gh_cached(f"repos/{repo}/issues/{issue['number']}/events?per_page=100&page={page}")
         for event in events:
             name = (event.get("label") or {}).get("name")
             if event["event"] == "labeled" and name in labels:
@@ -535,7 +715,7 @@ def ticket_prs(config: Config, ticket: int, cache: dict) -> set[int]:
     if key not in cache:
         from dkitchen.outbound import PR_LINE
         kitchen, code = config.kitchen_repo(), config.code_repo()
-        issue = gh(f"repos/{kitchen}/issues/{ticket}")
+        issue = issue_info(kitchen, ticket)
         texts = [issue.get("body") or "", *(comment["body"] or "" for comment in comments_backwards(kitchen, issue))]
         cache[key] = {int(number) for text in texts for repo, number in PR_LINE.findall(text) if repo == code}
     return cache[key]
@@ -564,9 +744,9 @@ def finished_prs(waiting: str, ticket: int, config: Config, repo: str,
     for number in numbers:
         if number not in cache:
             try:
-                cache[number] = gh(f"repos/{repo}/pulls/{number}")
+                cache[number] = gh_cached(f"repos/{repo}/pulls/{number}")
             except RuntimeError as error:
-                if "404" not in str(error):
+                if isinstance(error, github.RateLimitError) or "404" not in str(error):
                     raise
                 cache[number] = {"state": "open"}  # `PR #N` naming no PR: keep the wait as written
     prs = {number: cache[number] for number in numbers}
@@ -583,17 +763,73 @@ def finished_prs(waiting: str, ticket: int, config: Config, repo: str,
                             for number, pr in finished.items())
 
 
+def _role_cleared(role: str, done: set[str], config: Config) -> bool:
+    return any(role_variants(role, config) & role_variants(other, config) for other in done)
+
+
+def _pr_wait_status(waiting_text: str, role: str, ticket: int, config: Config, repo: str,
+                    cache: dict[int, dict]) -> tuple[bool, str]:
+    """Whether `role`'s wait is cleared by finished own PRs, and any finished-PR note to keep.
+
+    Semicolon-separated clauses are evaluated independently so a merged own PR in one clause clears
+    its role without being blocked by an open PR in another clause."""
+    clauses = [part.strip() for part in re.split(r"[;；]+", waiting_text) if part.strip()]
+    if len(clauses) <= 1:
+        done, note = finished_prs(waiting_text, ticket, config, repo, cache)
+        return _role_cleared(role, done, config), note
+    role_clauses = [part for part in clauses if named(part, role, config)]
+    if not role_clauses:
+        done, note = finished_prs(waiting_text, ticket, config, repo, cache)
+        return _role_cleared(role, done, config), note
+    code_repo = config.code_repo()
+    notes: list[str] = []
+    any_active = False
+    for clause in role_clauses:
+        if named_prs(clause, code_repo):
+            done, note = finished_prs(clause, ticket, config, repo, cache)
+            if _role_cleared(role, done, config):
+                continue
+            any_active = True
+            if note:
+                notes.append(note)
+        else:
+            done_all, note = finished_prs(waiting_text, ticket, config, repo, cache)
+            if _role_cleared(role, done_all, config):
+                continue
+            any_active = True
+            if note:
+                notes.append(note)
+    if not any_active:
+        return True, ""
+    return False, "; ".join(dict.fromkeys(notes))
+
+
 def unanswered_waits(config: Config, repo: str, minutes: float, skip: set[int], *,
                      roles: list[str] | None = None, design_fallback: bool = False) -> list[dict]:
     names = role_names(config) if roles is None else roles
     moment = datetime.now(timezone.utc)
     found, prs = [], {}
-    for issue in open_issues(repo):
-        if "pull_request" in issue or issue["number"] in skip or not issue["comments"]:
-            continue
-        answered = set()
-        for comment in comments_backwards(repo, issue):
+    candidates = [issue for issue in open_issues(repo)
+                  if "pull_request" not in issue and issue["number"] not in skip and issue["comments"]]
+    _prefetch_comment_pages(repo, [(issue, (issue["comments"] + 99) // 100) for issue in candidates])
+    for issue in candidates:
+        answered, designer_seen = set(), []
+        comments = comments_backwards(repo, issue)
+
+        def cleared() -> bool:
+            """Whether the ticket's latest designer comment clears it for closing; reads on past the executor comment
+            the walk stopped at, within the page already fetched."""
+            if not config.status.close_ok:
+                return False
+            if not designer_seen:
+                designer_seen.extend(itertools.islice(
+                    (c for c in comments if signer(c["body"], config) == config.roles.designer), 1))
+            return bool(designer_seen) and clears_ticket(designer_seen[0]["body"], config)
+
+        for comment in comments:
             who = signer(comment["body"], config)
+            if who == config.roles.designer and not designer_seen:
+                designer_seen.append(comment)
             if who != config.roles.executor:
                 answered.update(name for name in names if answered_by(comment["body"], name, config))
                 if design_fallback and who == config.roles.designer:
@@ -604,15 +840,16 @@ def unanswered_waits(config: Config, repo: str, minutes: float, skip: set[int], 
                 continue
             if state_and_waiting(comment["body"], config)[0] == config.status.paused:
                 break
-            implicit = design_request(comment["body"], config, issue.get("body") or "") if design_fallback else []
+            implicit = (design_request(comment["body"], config, issue.get("body") or "", cleared)
+                        if design_fallback else [])
             elapsed = (moment - datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))).total_seconds() / 60
             if elapsed > minutes:
                 waiting = [name for name in names
                            if name not in answered and (waiting_for(comment["body"], name, config) or name in implicit)]
-                done, note = (finished_prs(state_and_waiting(comment["body"], config)[1], issue["number"], config,
-                                           repo, prs) if waiting else (set(), ""))
+                waiting_text = state_and_waiting(comment["body"], config)[1] if waiting else ""
                 for name in waiting:
-                    if not any(role_variants(name, config) & role_variants(other, config) for other in done):
+                    cleared_role, note = _pr_wait_status(waiting_text, name, issue["number"], config, repo, prs)
+                    if not cleared_role:
                         found.append({"ticket": issue["number"], "role": name, "minutes": elapsed,
                                       "summary": summary(comment["body"], config) + (f" ({note})" if note else ""),
                                       "url": comment["html_url"],
@@ -630,6 +867,7 @@ def pr_waits(config: Config, repo: str, skip: set[int]) -> list[dict]:
     from dkitchen import orchestrate
     owner, name = repo.split("/", 1)
     query = """query($owner:String!, $name:String!, $endCursor:String) {
+      rateLimit { limit remaining resetAt }
       repository(owner:$owner, name:$name) {
         defaultBranchRef { name }
         pullRequests(states:OPEN, first:100, after:$endCursor) {
@@ -646,14 +884,21 @@ def pr_waits(config: Config, repo: str, skip: set[int]) -> list[dict]:
         }
       }
     }"""
-    response = orchestrate.call(config, "gh", "api", "graphql", "--paginate", "--slurp",
+    def fetch():
+        return orchestrate.call(config, "gh", "api", "graphql", "--paginate", "--slurp",
                                 "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
-    if response.returncode:
-        raise RuntimeError(f"cannot read PR readiness: {response.stderr.strip()}")
+
+    def validate(pages: list[dict]) -> None:
+        for page in pages:
+            for pr in page["data"]["repository"]["pullRequests"]["nodes"]:
+                if pr["commits"]["nodes"][-1]["commit"]["oid"] != pr["headRefOid"]:
+                    raise RuntimeError(f"PR #{pr['number']} HEAD moved during readiness query")
+                if pr["labels"]["pageInfo"]["hasNextPage"]:
+                    raise RuntimeError(f"PR #{pr['number']} has too many labels to route its review safely")
+
+    pages = github.cached_graphql(f"pr-waits:{repo}", fetch, ttl=CACHE_TTL.get(), validate=validate)
     found = []
-    for page in json.loads(response.stdout):
-        if page.get("errors"):
-            raise RuntimeError(f"cannot read PR readiness: {page['errors']}")
+    for page in pages:
         repository = page["data"]["repository"]
         branch = repository["defaultBranchRef"]["name"]
         for pr in repository["pullRequests"]["nodes"]:
@@ -661,8 +906,6 @@ def pr_waits(config: Config, repo: str, skip: set[int]) -> list[dict]:
                 continue
             commit = pr["commits"]["nodes"][-1]["commit"]
             checks = {}
-            if commit["oid"] != pr["headRefOid"]:
-                raise RuntimeError(f"PR #{pr['number']} HEAD moved during readiness query")
             rollup = commit["statusCheckRollup"]
             contexts = rollup["contexts"] if rollup else {"nodes": [], "pageInfo": {"hasNextPage": False}}
             if contexts["pageInfo"]["hasNextPage"]:
@@ -678,8 +921,6 @@ def pr_waits(config: Config, repo: str, skip: set[int]) -> list[dict]:
             result = orchestrate.readiness(config, repo, pr, branch, checks)
             if pr["isDraft"] and result["review"] != "failure":
                 continue
-            if pr["labels"]["pageInfo"]["hasNextPage"]:
-                raise RuntimeError(f"PR #{pr['number']} has too many labels to route its review safely")
             reviewers = [label["name"][7:].strip() for label in pr["labels"]["nodes"]
                          if label["name"].startswith("review:") and label["name"][7:].strip()]
             reviewer = reviewers[0] if reviewers else config.roles.verifier
@@ -768,7 +1009,7 @@ def stalled(config: Config, repo: str, checkout: Path, hours: float, skip: set[i
     code, mine = config.code_repo(), viewer() if config.split else None
     pr_skip = set() if config.split else skip
     while True:
-        batch = gh(f"repos/{code}/pulls?state=open&sort=updated&direction=asc&per_page=100&page={page}")
+        batch = gh_cached(f"repos/{code}/pulls?state=open&sort=updated&direction=asc&per_page=100&page={page}")
         pulls = batch if mine is None else [pull for pull in batch if (pull.get("user") or {}).get("login") == mine]
         found += [{"ticket": pull["number"], "pr": True, "kind": "stalled", "role": config.roles.orchestrator,
                    "minutes": age(pull["updated_at"]), "created_at": pull["updated_at"], "url": pull["html_url"],
@@ -778,24 +1019,37 @@ def stalled(config: Config, repo: str, checkout: Path, hours: float, skip: set[i
         if any(pull["updated_at"] >= cutoff for pull in batch) or len(batch) < 100:
             break
         page += 1
+    done_hours = min(hours, DONE_STALLED_HOURS)
+    done_cutoff = stamp(moment - timedelta(hours=done_hours))
+    done_labels = {f"{config.labels.prefix}done", f"{config.labels.prefix}{config.status.done}"}
     candidates = [issue for issue in open_issues(repo)
-                  if "pull_request" not in issue and issue["number"] not in skip and issue["comments"]
-                  and issue["updated_at"] < cutoff
-                  and not any(label["name"] == config.labels.awaiting_user for label in issue["labels"])]
+                  if "pull_request" not in issue and issue["number"] not in skip
+                  and issue["updated_at"] < done_cutoff
+                  and not any(label["name"] == config.labels.awaiting_user for label in issue.get("labels", []))]
     running = running_issues(checkout, config.sessions, repo) | tmux_issues(tmux_panes(), config, repo) if candidates else set()
     for issue in candidates:
         if issue["number"] in running:
             continue
-        last = next((comment for comment in comments_backwards(repo, issue)
-                     if signer(comment["body"], config) == config.roles.executor), None)
-        if last is None:
-            continue
-        state, waiting = state_and_waiting(last["body"], config)
-        if state == config.status.in_progress and (not waiting or waiting.startswith(config.status.none)):
+        has_done_label = any(label["name"] in done_labels for label in issue.get("labels", []))
+        last = (next((comment for comment in comments_backwards(repo, issue)
+                      if signer(comment["body"], config) == config.roles.executor), None)
+                if issue.get("comments") else None)
+        state, waiting = state_and_waiting(last["body"], config) if last is not None else ("", "")
+        if (issue["updated_at"] < cutoff and last is not None
+                and state == config.status.in_progress
+                and (not waiting or waiting.startswith(config.status.none))):
             found.append({"ticket": issue["number"], "pr": False, "kind": "stalled",
                           "role": config.roles.orchestrator, "minutes": age(issue["updated_at"]),
                           "created_at": issue["updated_at"], "url": last["html_url"],
                           "summary": summary(last["body"], config)})
+        elif has_done_label or state == config.status.done:
+            text = f"done (unclosed): {summary(last['body'], config)}" if last is not None else "done (unclosed)"
+            url = (last["html_url"] if last is not None
+                   else issue.get("html_url") or f"https://github.com/{repo}/issues/{issue['number']}")
+            found.append({"ticket": issue["number"], "pr": False, "kind": "stalled",
+                          "role": config.roles.orchestrator, "minutes": age(issue["updated_at"]),
+                          "created_at": issue["updated_at"], "url": url,
+                          "summary": text})
     return sorted(found, key=lambda item: (item["created_at"], item["ticket"]))
 
 
@@ -805,29 +1059,33 @@ def stalled_line(item: dict) -> str:
 
 
 def waits(args, config: Config) -> int:
-    names = role_names(config)
-    if args.role is not None:
-        names = [name for name in names if role_variants(name, config) & role_variants(args.role, config)]
-    minutes = config.watch.design_answer_minutes if args.minutes is None else args.minutes
-    found = unanswered_waits(config, config.repository(), minutes, set(), roles=names) if names else []
-    found += [item for item in pr_waits(config, config.code_repo(), set())
-              if item["minutes"] > minutes and (args.role is None or
-                 role_variants(args.role, config) & role_variants(item["role"], config))]
-    found.sort(key=lambda item: (item["created_at"], item["ticket"], item["role"]))
-    quiet = (stalled(config, config.repository(), config.root, args.stalled_hours, set())
-             if args.role is None or role_variants(args.role, config)
-             & role_variants(config.roles.orchestrator, config) else [])
-    if args.json:
-        print(json.dumps([{**item, "station": item["role"]} for item in found + quiet], ensure_ascii=False))
-    else:
-        for item in found:
-            print(f"{'PR ' if 'head' in item else ''}#{item['ticket']} waiting on {item['role']} for {item['minutes']:.0f} minutes: "
-                  f"{item['summary']} {item['url']}")
-        if quiet:
-            print("stalled:")
-            for item in quiet:
-                print(stalled_line(item))
-    return 0
+    with poll_scope():
+        names = role_names(config)
+        if args.role is not None:
+            names = [name for name in names if role_variants(name, config) & role_variants(args.role, config)]
+        minutes = config.watch.design_answer_minutes if args.minutes is None else args.minutes
+        skip = {config.log.issue} if config.log.issue else set()
+        found = unanswered_waits(config, config.repository(), minutes, skip, roles=names) if names else []
+        found += [item for item in pr_waits(config, config.code_repo(), set() if config.split else skip)
+                  if item["minutes"] > minutes and (args.role is None or
+                     role_variants(args.role, config) & role_variants(item["role"], config))]
+        found.sort(key=lambda item: (item["created_at"], item["ticket"], item["role"]))
+        quiet = (stalled(config, config.repository(), config.root, args.stalled_hours, skip)
+                 if args.role is None or role_variants(args.role, config)
+                 & role_variants(config.roles.orchestrator, config) else [])
+        if args.json:
+            print(json.dumps([{**item, "station": item["role"]} for item in found + quiet], ensure_ascii=False))
+        else:
+            for item in found:
+                print(f"{'PR ' if 'head' in item else ''}#{item['ticket']} waiting on {item['role']} for {item['minutes']:.0f} minutes: "
+                      f"{item['summary']} {item['url']}")
+            if quiet:
+                print("stalled:")
+                for item in quiet:
+                    print(stalled_line(item))
+        if budget := github.format_rate_limit_summary():
+            print(budget, file=sys.stderr)
+        return 0
 
 
 def unanswered_design(config: Config, repo: str, reported: set[int], skip: set[int]) -> list[tuple[str, str, int]]:
@@ -857,8 +1115,9 @@ def stale(config: Config, repo: str, checkout: Path, hours: float, reported: set
     for issue in candidates:
         if issue["number"] in running:
             continue
-        last = gh(f"repos/{repo}/issues/{issue['number']}/comments?per_page=1&page={issue['comments']}")[-1]
-        if (last["id"] not in reported and signer(last["body"], config) == config.roles.executor
+        last = next(comments_backwards(repo, issue), None)
+        if (last is not None and last["id"] not in reported
+                and signer(last["body"], config) == config.roles.executor
                 and state_and_waiting(last["body"], config)[0] == config.status.in_progress
                 and not label_suppresses(config, repo, issue, last)):
             found.append((last["created_at"], f"#{issue['number']} executor silent for over {hours:g} hours, with no "
@@ -925,16 +1184,21 @@ def missing_waiters(config: Config, repo: str, reported: set[int], skip: set[int
         return []
     from dkitchen.ding import owner_references
     moment = time.time_ns()
-    found = []
+    candidates = []
     for entry in inbox.sessions():
         minutes = inbox.silent_minutes(entry, moment)
         ticket = re.fullmatch(r"(.+)#([1-9][0-9]*)", entry.get("ticket") or "")
         if (minutes is None or not config.watch.executor_listener_minutes < minutes <= WAITER_LOOKBACK_DAYS * 1440
                 or not ticket or ticket[1].lower() != repo.lower() or int(ticket[2]) in skip):
             continue
+        candidates.append((entry, minutes, int(ticket[2])))
+    found = []
+    for entry, minutes, number in candidates:
+        kind = entry.get("kind") if entry.get("kind") in inbox.PREFIXES else "claude"
+        label = inbox.label(kind)
         try:
-            issue = gh(f"repos/{repo}/issues/{ticket[2]}")
-            if (issue.get("state") != "open" or "pull_request" in issue or not issue["comments"]
+            issue = open_issue(repo, number)
+            if (issue is None or "pull_request" in issue or not issue["comments"]
                     or any(label["name"] == config.labels.awaiting_user for label in issue["labels"])):
                 continue
             last, owner = None, None
@@ -944,16 +1208,18 @@ def missing_waiters(config: Config, repo: str, reported: set[int], skip: set[int
                 owner = owner or next(reversed(owner_references(comment["body"])), None)
                 if last is not None and owner is not None:
                     break
+        except github.RateLimitError:
+            raise
         except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             # One unreadable ticket in an old record must not stop the watch.
-            print(f"ding: could not check #{ticket[2]} for Claude Code session {entry['id']}: {error}", file=sys.stderr)
+            print(f"ding: could not check #{number} for {label} session {entry['id']}: {error}", file=sys.stderr)
             continue
         owner = owner or next(reversed(owner_references(issue.get("body"))), None)
-        if (last is None or owner != inbox.target(entry["id"]) or last["id"] in reported
+        if (last is None or owner != inbox.target(entry["id"], kind) or last["id"] in reported
                 or state_and_waiting(last["body"], config)[0] != config.status.in_progress
                 or label_suppresses(config, repo, issue, last)):
             continue
-        line = (f"#{issue['number']} Claude Code executor {entry['id']} has run no `ding inbox --wait` for "
+        line = (f"#{issue['number']} {label} executor {entry['id']} has run no `ding inbox --wait` for "
                 f"{minutes:.0f} minutes while in progress, so ding messages and task-exit wakes cannot reach it "
                 f"until it starts one: {summary(last['body'], config)} {last['html_url']}")
         found.append((now(), line, last["id"]))
@@ -1033,6 +1299,35 @@ def finished_waits(config: Config, repo: str, since: str, reported: set[str], ch
     return found
 
 
+def closable_tickets(config: Config, repo: str, since: str, reported: set[str], checked: set[str],
+                     skip: set[int]) -> list[tuple[str, str, str]]:
+    """(time, line, comment id) for each open ticket whose latest designer comment holds `[status] close_ok`, once.
+
+    Reads the comment listing the poll's `collect` already fetched, so a poll with no such comment costs no GitHub
+    call. The ticket's state is read only for a comment not yet in `reported` or `checked`; a comment on a closed
+    ticket or a PR is added to `checked`, so it is not read again."""
+    if not config.status.close_ok:
+        return []
+    latest = {}
+    for comment in recent_comments(repo, since):
+        number = issue_number(comment["issue_url"])
+        if (number not in skip and signer(comment["body"], config) == config.roles.designer
+                and (number not in latest or comment["created_at"] >= latest[number]["created_at"])):
+            latest[number] = comment
+    found = []
+    for number, comment in sorted(latest.items()):
+        key = str(comment["id"])
+        if key in reported or key in checked or not clears_ticket(comment["body"], config):
+            continue
+        issue = issue_info(repo, number)
+        if issue.get("state") != "open" or "pull_request" in issue:
+            checked.add(key)
+            continue
+        found.append((comment["updated_at"], f"#{number} is ready to close: the designer wrote "
+                      f"{config.status.close_ok!r} {comment['html_url']}", key))
+    return found
+
+
 def job_label(run: dict) -> str:
     return f"{Path(run['progress']).parent.name}/{Path(run['progress']).name}" if "progress" in run else f"run {run['run_id'][:8]}"
 
@@ -1041,9 +1336,8 @@ def job_tickets(runs: list[dict], repo: str) -> dict[str, str]:
     """Ticket text for each run's thread, from the registry's launching session and the tickets it owns, as
     `tmux_issues` ties them. One GitHub read, made only when a job is being reported. A failed read returns {}, so
     the caller reports nothing this poll and retries on the next."""
-    from dkitchen import ding
     try:
-        owned = ding.issue_map(repo or None, raise_errors=True)
+        owned = _issue_map(repo, raise_errors=True)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
         print(f"ding: job ticket lookup failed; reporting jobs on the next poll: {' '.join(str(exc).split())}",
               file=sys.stderr)
@@ -1160,6 +1454,44 @@ def stalled_wakes(config: Config, repo: str, checkout: Path, hours: float, repor
     return found, current
 
 
+def command_output(run: str, checkout: Path) -> str:
+    """The stripped stdout of a [watch] commands entry run from the checkout; RuntimeError says why it failed."""
+    try:
+        done = subprocess.run(shlex.split(run), cwd=checkout, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"timed out after {COMMAND_TIMEOUT}s") from None
+    except OSError as error:
+        raise RuntimeError(str(error)) from None
+    if done.returncode:
+        lines = done.stderr.strip().splitlines()
+        raise RuntimeError(f"exit {done.returncode}" + (f": {lines[-1]}" if lines else ""))
+    return done.stdout.strip()
+
+
+def command_wakes(commands: list, checkout: Path, last: dict[str, str], due: dict[str, float],
+                  failed: set[str]) -> tuple[list[tuple[str, str, str]], dict[str, str]]:
+    """Outputs of the commands now due that differ from the last run, and the last output of every command."""
+    found, pending = [], {command.run: last[command.run] for command in commands if command.run in last}
+    for command in commands:
+        if time.monotonic() < due.get(command.run, 0):
+            continue
+        due[command.run] = time.monotonic() + command.every_minutes * 60
+        try:
+            output = command_output(command.run, checkout)
+        except RuntimeError as error:
+            if command.run not in failed:
+                failed.add(command.run)
+                print(f"{now()} watch command {command.run!r} failed: {error}; "
+                      f"retrying every {command.every_minutes:g} minutes", file=sys.stderr)
+            continue
+        failed.discard(command.run)
+        if output and output != pending.get(command.run):
+            found.append((now(), output, command.run))
+        pending[command.run] = output
+    return found, pending
+
+
 def default_state(repo: str, role: str | None = None) -> Path:
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     suffix = ".for-" + quote(role, safe="") if role is not None else ""
@@ -1178,7 +1510,7 @@ def holder_check(config: Config, repo: str, watched: str | None):
     if role is None:
         return lambda: None
     if caller is None:
-        print(f"ding: no Claude Code or Codex session id here, so the holder of {role} is not checked",
+        print(f"ding: no Claude Code, Antigravity (agy), or Codex session id here, so the holder of {role} is not checked",
               file=sys.stderr)
         return lambda: None
     warned = False
@@ -1197,15 +1529,69 @@ def holder_check(config: Config, repo: str, watched: str | None):
     return moved
 
 
+def unread_roles(config: Config, repo: str, reported: set[str]) -> list[tuple[str, str, str]]:
+    """Other standing roles on Claude Code or agy whose inbox holds a message no watch or waiter has read in time.
+
+    A standing role reads its inbox through its watch; when the watch is gone, `ding send --role` still queues the
+    message and exits 3, and only this check tells anyone. Keyed by the oldest unread message, so each is told once.
+    """
+    if not config.watch.executor_listener_minutes:
+        return []
+    from dkitchen import roles
+    caller = inbox.current_session()
+    moment = time.time_ns()
+    found = []
+    for role, record in roles.holders(repo).items():
+        kind, session_id = record.get("kind"), record.get("id")
+        if kind not in inbox.PREFIXES or not isinstance(session_id, str) or (kind, session_id) == caller:
+            continue
+        try:
+            if inbox.listener(session_id) is not None:
+                continue
+            messages = inbox.pending(session_id)
+        except (OSError, ValueError):
+            continue
+        if not messages or messages[0].get("id") in reported:
+            continue
+        minutes = (moment - messages[0].get("time_ns", moment)) / 60e9
+        if minutes <= config.watch.executor_listener_minutes:
+            continue
+        line = (f"{role} ({inbox.target(session_id, kind)}) has {len(messages)} unread ding message(s), the oldest "
+                f"from {messages[0].get('sender') or 'an unnamed sender'} {minutes:.0f} minutes ago, and no watch "
+                "reads its inbox: ask the user to restart that role's watch, or to hand the role over with "
+                "/shift-change")
+        found.append((now(), line, messages[0]["id"]))
+    return found
+
+
+def own_inbox(stack: ExitStack) -> tuple[str, Callable[[], list[dict]]] | None:
+    """The calling Claude Code or agy session's inbox, held by the watch while it runs; None for Codex, outside a
+    session, or when a separate `ding inbox --wait` already reads it."""
+    caller = inbox.current_session()
+    if caller is None or caller[0] not in inbox.PREFIXES:
+        return None
+    kind, session_id = caller
+    check = stack.enter_context(inbox.listening(session_id, kind=kind))
+    if check is None:
+        print("ding: another `ding inbox --wait` reads this session's inbox, so this watch leaves messages to it",
+              file=sys.stderr)
+        return None
+    return session_id, check
+
+
 def watch(args, config: Config) -> int:
-    token = RECENT.set({})
-    try:
-        return watch_until_wake(args, config)
-    finally:
-        RECENT.reset(token)
+    with poll_scope(cache_ttl(getattr(args, "interval", 0))), ExitStack() as stack:
+        return watch_until_wake(args, config, stack=stack)
 
 
-def watch_until_wake(args, config: Config) -> int:
+def print_messages(own: tuple[str, Callable[[], list[dict]]], messages: list[dict]) -> None:
+    session_id, _ = own
+    print(f"{len(messages)} message(s) in this session's inbox (ding send):")
+    inbox.show(session_id, messages, sys.stdout)
+
+
+def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dict]]] | None = None, *,
+                     stack: ExitStack | None = None) -> int:
     try:
         discarded = os.path.samestat(os.fstat(sys.stdout.fileno()), os.stat(os.devnull))
     except (AttributeError, OSError, ValueError):
@@ -1231,6 +1617,8 @@ def watch_until_wake(args, config: Config) -> int:
     except BlockingIOError:
         print(f"ding: another watch is using {path}; stop it before starting a new one", file=sys.stderr)
         return 3
+    if own is None and stack is not None:
+        own = own_inbox(stack)
     started = now()
     state = (json.loads(path.read_text()) if path.exists()
              else {"since": args.since or started, "seen": [], "stale": []})
@@ -1241,33 +1629,103 @@ def watch_until_wake(args, config: Config) -> int:
     unrouted_reported = set(state.get("unrouted_reported", []))
     waiter_reported = set(state.get("waiter_reported", []))
     wait_reported, wait_checked = set(state.get("wait_reported", [])), set()
+    close_reported, close_checked = set(state.get("close_reported", [])), set()
     pr_reported, pr_observed = set(state.get("pr_reported", [])), state.get("pr_observed", {})
     stalled_reported = state.get("stalled_reported", {})
+    watched = role if role is not None else config.roles.orchestrator
+    commands = [command for command in config.watch.commands
+                if role_variants(command.role or config.roles.orchestrator, config) & role_variants(watched, config)]
+    command_observed, command_due, command_failed = state.get("command_output", {}), {}, set()
     job_stall_reported, job_overrun_reported = set(state.get("job_stall_reported", [])), set(state.get("job_overrun_reported", []))
     skip = set(args.skip_issue) | ({config.log.issue} if config.log.issue else set())
     # Label changes made while the orchestrator was handling the last batch are its own; skip them.
     labels_since = state.get("labels_since", max(since, started) if path.exists() else since)
     detail = (f"comments and PRs since {since}, labels since {labels_since}" if role is None
               else f"requests and handoffs to {role!r} since {since}")
-    print(f"Watching {repo}{f' and its code repo {config.code_repo()}' if config.split else ''}: {detail}",
+    also = " and this session's inbox" if own else ""
+    print(f"Watching {repo}{f' and its code repo {config.code_repo()}' if config.split else ''}: {detail}{also}",
           file=sys.stderr)
+
+    def nap(seconds: float) -> list[dict]:
+        """Sleep, but return early with any messages that reach this session's inbox meanwhile."""
+        if own is None:
+            time.sleep(seconds)
+            return []
+        remaining = seconds
+        while True:
+            if messages := own[1]():
+                return messages
+            if remaining <= 0:
+                return []
+            step = min(INBOX_POLL_SECONDS, remaining)
+            before = time.monotonic()
+            time.sleep(step)
+            remaining -= max(step, time.monotonic() - before)
+
+    def woken_by_inbox(messages: list[dict]) -> int:
+        if not path.exists():
+            # A first watch keeps its start, so the next one still reports what GitHub had meanwhile.
+            path.write_text(json.dumps(state, ensure_ascii=False))
+        print_messages(own, messages)
+        print("After handling them, start the watch again with the same command.")
+        return 0
+
+    def read_while(poll: Callable[[], SimpleNamespace]) -> tuple[SimpleNamespace | None, list[dict]]:
+        """Run one poll; with an inbox, return its messages as soon as any arrive, without waiting for the poll.
+
+        An orchestrator's poll can take minutes. A poll cut short leaves the state as it was, so the next watch
+        finds the same GitHub activity again; the abandoned daemon thread dies with the process.
+        """
+        if own is None:
+            return poll(), []
+        outcome: dict = {}
+
+        def run() -> None:
+            try:
+                outcome["result"] = context.run(poll)
+            except BaseException as error:  # re-raised in the watch's own thread
+                outcome["error"] = error
+        context = copy_context()
+        worker = threading.Thread(target=run, name="ding-watch-poll", daemon=True)
+        worker.start()
+        while True:
+            worker.join(INBOX_POLL_SECONDS)
+            if not worker.is_alive():
+                break
+            if messages := own[1]():
+                return None, messages
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["result"], []
+
+    if own and (messages := own[1]()):
+        return woken_by_inbox(messages)
+    role_inbox_reported = set(state.get("role_inbox_reported", []))
     errors = 0
-    next_stale = next_idle = 0.0 if role is None else float("inf")
+    last_rate_limit_log: tuple[str, int] | None = None
     threshold = (config.watch.idle_minutes or config.watch.design_answer_minutes or config.watch.unrouted_wait_minutes
                  or config.watch.executor_listener_minutes)
     idle_every = min(threshold * 20, 900) if role is None and threshold else float("inf")
+    last_stale_at = state.get("last_stale_at")
+    last_idle_at = state.get("last_idle_at")
+    next_stale = next_due(last_stale_at, args.stale_every) if role is None else float("inf")
+    next_idle = next_due(last_idle_at, idle_every) if role is None else float("inf")
+    command_pending = command_observed
     while True:
         if message := moved():
             print(f"{message}; this watch exits without advancing its state")
             return 3
         polled = now()
         RECENT.get().clear()
-        try:
+
+        def poll(polled_at=polled, observed=observed, pr_observed=pr_observed, stalled_reported=stalled_reported,
+                 command_observed=command_observed, next_stale=next_stale, next_idle=next_idle) -> SimpleNamespace:
             found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
             pr_found, pr_pending = pr_wakes(config, config.code_repo(), role, pr_reported, pr_observed,
                                             set() if config.split else skip)
             quiet, idle_found, design_found, pending, stale_ids = [], [], [], observed, set()
             wait_found = finished_waits(config, repo, since, wait_reported, wait_checked, skip) if role is None else []
+            close_found = closable_tickets(config, repo, since, close_reported, close_checked, skip) if role is None else []
             moment = time.time()
             job_stall_found, job_overrun_found = [], []
             if role is None:
@@ -1276,8 +1734,10 @@ def watch_until_wake(args, config: Config) -> int:
                 job_stall_found = stalled_jobs(config, repo, job_runs, job_stall_reported, moment)
                 job_overrun_found = overrun_jobs(config, repo, job_runs, job_overrun_reported, moment)
             unrouted_found, waiter_found, stalled_found, stalled_current = [], [], [], None
+            role_inbox_found = []
             checked_at = time.monotonic()
             checked_stale, checked_idle = checked_at >= next_stale, checked_at >= next_idle
+            checked_utc = now() if (checked_stale or checked_idle) else None
             if checked_stale:
                 quiet = stale(config, repo, checkout, args.stale_hours, reported, skip)
                 stale_ids = {id_ for _, _, id_ in quiet}
@@ -1292,14 +1752,54 @@ def watch_until_wake(args, config: Config) -> int:
                 quiet += unrouted_found
                 waiter_found = missing_waiters(config, repo, waiter_reported, skip)
                 quiet += waiter_found
-            quiet += pr_found + wait_found + job_stall_found + job_overrun_found
+                role_inbox_found = unread_roles(config, repo, role_inbox_reported) if role is None else []
+                quiet += role_inbox_found
+            actionable = pr_found + wait_found + close_found + job_stall_found + job_overrun_found
+            quiet += actionable
             if any(wakes for _, _, wakes in found) or quiet:
-                if found:
+                # A waking poll advances `since` to `polled_at`, so its listing must be read after that moment: a
+                # cached one may predate it and would drop comments made in between. Settle batches comments only
+                # when nothing found here can be acted on at once.
+                if found and not actionable:
                     time.sleep(args.settle)
-                    polled = now()
-                    RECENT.get().clear()
+                polled_at = now()
+                with poll_scope(0.0):
                     found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
+            command_found, command_pending = command_wakes(commands, checkout, command_observed, command_due,
+                                                           command_failed)
+            quiet += command_found
+            return SimpleNamespace(
+                polled=polled_at, found=found, quiet=quiet, pending=pending, pr_pending=pr_pending,
+                command_pending=command_pending, stale_ids=stale_ids, stalled_found=stalled_found,
+                stalled_current=stalled_current, idle_found=idle_found, design_found=design_found,
+                unrouted_found=unrouted_found, waiter_found=waiter_found, role_inbox_found=role_inbox_found,
+                wait_found=wait_found, close_found=close_found, pr_found=pr_found,
+                job_stall_found=job_stall_found, job_overrun_found=job_overrun_found,
+                checked_at=checked_at, checked_utc=checked_utc, checked_stale=checked_stale, checked_idle=checked_idle)
+
+        try:
+            result, messages = read_while(poll)
             errors = 0
+            last_rate_limit_log = None
+        except github.RateLimitError as limit:
+            wait = max(0.0, limit.reset_at - time.time()) + rate_limit_jitter()
+            key = (limit.resource, int(limit.reset_at))
+            if key != last_rate_limit_log:
+                last_rate_limit_log = key
+                inbox_note = " (inbox still active)" if own is not None else ""
+                print(f"{polled} {limit}; sleeping {wait:.0f}s before resuming{inbox_note}",
+                      file=sys.stderr)
+            remaining = wait
+            step = max(args.interval, 30.0) if args.interval > 0 else remaining
+            while remaining > 0:
+                chunk = min(remaining, step)
+                if messages := nap(chunk):
+                    return woken_by_inbox(messages)
+                remaining -= chunk
+                if remaining > 0 and (message := moved()):
+                    print(f"{message}; this watch exits without advancing its state")
+                    return 3
+            continue
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             errors += 1
             print(f"{polled} poll failed {errors}/{args.max_errors}: {error}", file=sys.stderr)
@@ -1307,12 +1807,25 @@ def watch_until_wake(args, config: Config) -> int:
                 print(f"{errors} polls failed in a row; the watch exits without advancing its state. "
                       "Rerun the same command once fixed.")
                 return 2
-            time.sleep(min(args.interval, idle_every))
+            if messages := nap(min(args.interval, idle_every)):
+                return woken_by_inbox(messages)
             continue
+        if messages:
+            return woken_by_inbox(messages)
+        polled, found, quiet, pending = result.polled, result.found, result.quiet, result.pending
+        pr_pending, command_pending, stale_ids = result.pr_pending, result.command_pending, result.stale_ids
+        stalled_found, stalled_current = result.stalled_found, result.stalled_current
+        idle_found, design_found, unrouted_found = result.idle_found, result.design_found, result.unrouted_found
+        waiter_found, role_inbox_found = result.waiter_found, result.role_inbox_found
+        wait_found, close_found, pr_found = result.wait_found, result.close_found, result.pr_found
+        job_stall_found, job_overrun_found = result.job_stall_found, result.job_overrun_found
+        checked_at, checked_stale, checked_idle = result.checked_at, result.checked_stale, result.checked_idle
         if checked_stale:
             next_stale = time.monotonic() + args.stale_every
+            last_stale_at = result.checked_utc
         if checked_idle:
             next_idle = checked_at + idle_every
+            last_idle_at = result.checked_utc
         wakes = any(wakes for _, _, wakes in found) or bool(quiet)
         if stalled_current is not None:
             # Items no longer stalled are forgotten, so one that stalls again is reported at once.
@@ -1320,12 +1833,17 @@ def watch_until_wake(args, config: Config) -> int:
             stalled_now.update({key: polled for _, _, key in stalled_found})  # any found item makes this poll wake
         else:
             stalled_now = stalled_reported
-        changed = pending != observed or pr_pending != pr_observed or stalled_now != stalled_reported
+        changed = (pending != observed or pr_pending != pr_observed or stalled_now != stalled_reported
+                   or command_pending != command_observed
+                   or last_stale_at != state.get("last_stale_at")
+                   or last_idle_at != state.get("last_idle_at"))
         stalled_reported = stalled_now
-        observed, pr_observed = pending, pr_pending
+        observed, pr_observed, command_observed = pending, pr_pending, command_pending
         if wakes:
             for _, line in sorted([(time_, line) for time_, line, _ in found] + [(time_, line) for time_, line, _ in quiet]):
                 print(line)
+            if own and (messages := own[1]()):
+                print_messages(own, messages)
             print(f"{len(found) + len(quiet)} items ({since} to {polled}). "
                   "After handling them, start the watch again with the same command.")
             state.pop("labels_since", None)
@@ -1337,7 +1855,9 @@ def watch_until_wake(args, config: Config) -> int:
                          design_reported=sorted(design_reported | {id_ for _, _, id_ in design_found}),
                          unrouted_reported=sorted(unrouted_reported | {id_ for _, _, id_ in unrouted_found}),
                          waiter_reported=sorted(waiter_reported | {id_ for _, _, id_ in waiter_found}),
+                         role_inbox_reported=sorted(role_inbox_reported | {id_ for _, _, id_ in role_inbox_found}),
                          wait_reported=sorted(wait_reported | {key for _, _, key in wait_found}),
+                         close_reported=sorted(close_reported | {key for _, _, key in close_found}),
                          pr_reported=sorted(pr_reported | {key for _, _, key in pr_found}),
                          job_stall_reported=sorted(job_stall_reported | {key for _, _, key in job_stall_found}),
                          job_overrun_reported=sorted(job_overrun_reported | {key for _, _, key in job_overrun_found}))
@@ -1347,10 +1867,17 @@ def watch_until_wake(args, config: Config) -> int:
             state["idle_observed"] = observed
             state["pr_observed"] = pr_observed
             state["stalled_reported"] = stalled_reported
+            state["command_output"] = command_observed
+            if last_stale_at is not None:
+                state["last_stale_at"] = last_stale_at
+            if last_idle_at is not None:
+                state["last_idle_at"] = last_idle_at
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(state, ensure_ascii=False))
             tmp.replace(path)
         if wakes:
             return 0
-        time.sleep(min(args.interval, max(0, next_stale - time.monotonic()),
-                       max(0, next_idle - time.monotonic())))
+        if messages := nap(min(args.interval, max(0, next_stale - time.monotonic()),
+                               max(0, next_idle - time.monotonic()),
+                               *(max(0, command_due[command.run] - time.monotonic()) for command in commands))):
+            return woken_by_inbox(messages)

@@ -23,6 +23,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
     in_progress = "in progress"
     waiting_on_design = "waiting on design"
     # paused = "paused"                 # optional; absent means no paused status word
+    # close_ok = "OK to close"          # optional; a designer comment holding it clears its ticket for closing
     blocked = "blocked"
     done = "done"
     none = "none"                        # a Waiting on value naming nobody
@@ -54,7 +55,13 @@ Every key is optional. The defaults match the English templates in kitchen/:
     # notify_types = ["actionable"]     # types that tell '#N' without --notify; default: the first type; [] for none
 
     [executor]
-    default = "codex"                    # `ding new` dispatches to this kind: "codex" or "claude"; --executor overrides
+    default = "codex"                    # `ding new` dispatches to this kind: "codex", "claude", or "agy"; --executor overrides
+    agy_model = ""                       # optional model ID for `agy` executors (e.g. "gemini-4-neon-high")
+    agy_project = ""                     # optional Antigravity Desktop projectId (default: $ANTIGRAVITY_PROJECT_ID)
+    agy_fallback = "tmux"                # outside Antigravity Desktop SSH: "tmux" (auto launch agy CLI) or "print"
+
+    [launch]                             # `ding launch`
+    require = []                         # flags it must be given: "progress", "expect_hours"; [] requires none
 
     [watch]
     idle_minutes = 45                    # 0 disables idle-executor wakes
@@ -65,6 +72,8 @@ Every key is optional. The defaults match the English templates in kitchen/:
     overrun_factor = 1.5                 # wake once a `ding launch --expect-hours H` job runs past factor x H; 0 disables
     handoff = ["hand to "]               # written right before a role name to hand it work, e.g. ["交"]
     design_line = "Design:"              # a ticket body line naming the designer that owns it, e.g. "设计："
+    depends_line = "Depends on:"         # a ticket body line naming the tickets that must close first, e.g. "依赖："
+    # commands = [{ run = "python scripts/idle_cards.py", every_minutes = 10, for = "Orchestrator" }]
 
     [merge]
     required_checks = []                # e.g. ["ci"]; only success permits merging
@@ -72,6 +81,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
     review_pass = "Reviewed {sha}: pass"                                 # first line of a passing review
     review_changes = "Reviewed {sha}: changes requested, see below"      # first line of a failing review
     refresh = ""                        # e.g. "scripts/refresh_checks.sh {pr} {tip}": run before merging; nonzero refuses
+    hold_label = "hold-merge"           # PR or linked ticket label that blocks `ding merge` (empty string disables)
     # by = "orchestrator"               # who merges PRs: "orchestrator" (`ding merge`) or "team" (`ding merge` refuses);
     #                                   # default: "team" in a shared code repo, else "orchestrator"
 
@@ -101,12 +111,18 @@ Every key is optional. The defaults match the English templates in kitchen/:
     # A code repo can carry these same keys in its own pyproject.toml [tool.dkitchen.check]; that table wins.
 
     [build]                              # notes the build skills keep for each other; `ding` skips this table
+
+    [storage]                            # `ding close` storage lifecycle settings
+    scratch_root = ""                    # optional absolute directory holding <owner>/<repo>/<N> scratch dirs for cleanup manifest (never auto-deleted)
+    ignore_dirty = []                    # optional extra untracked paths/globs treated as disposable in dirty worktrees
+    retention_file = ""                  # optional retention manifest path; warns and skips scratch on `until: "#N"` or path references
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from pathlib import Path
 import math
+import os
 import re
 import shlex
 import string
@@ -146,6 +162,7 @@ class Status:
     in_progress: str = "in progress"
     waiting_on_design: str = "waiting on design"
     paused: str | None = None
+    close_ok: str | None = None
     blocked: str = "blocked"
     done: str = "done"
     none: str = "none"
@@ -227,14 +244,29 @@ class Launch:
     preflight: tuple[str, ...] = ()
     preflight_timeout: float = 300
     keep_days: float = 14
+    require: tuple[str, ...] = ()
+
+
+LAUNCH_REQUIRE = ("progress", "expect_hours")
 
 
 @dataclass(frozen=True)
 class Executor:
     default: str = "codex"
+    agy_model: str = ""
+    agy_project: str = ""
+    agy_fallback: str = "tmux"
 
 
-EXECUTOR_KINDS = ("codex", "claude")
+EXECUTOR_KINDS = ("codex", "claude", "agy")
+AGY_FALLBACKS = ("tmux", "print")
+
+
+@dataclass(frozen=True)
+class WatchCommand:
+    run: str
+    every_minutes: float
+    role: str | None = None              # the role it wakes (`for`); None: the orchestrator
 
 
 @dataclass(frozen=True)
@@ -247,6 +279,8 @@ class Watch:
     overrun_factor: float = 1.5
     handoff: tuple[str, ...] = ("hand to ",)
     design_line: str = "Design:"
+    depends_line: str = "Depends on:"
+    commands: tuple[WatchCommand, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -256,6 +290,7 @@ class Merge:
     review_pass: str = "Reviewed {sha}: pass"
     review_changes: str = "Reviewed {sha}: changes requested, see below"
     refresh: str = ""
+    hold_label: str = "hold-merge"
     by: str | None = None
 
     def refresh_argv(self, pr: int, sha: str, tip: str) -> list[str]:
@@ -270,6 +305,45 @@ MERGE_BY = ("orchestrator", "team")
 @dataclass(frozen=True)
 class Outbound:
     user_decision: str = "user decision"
+
+
+@dataclass(frozen=True)
+class Storage:
+    scratch_root: str = ""
+    ignore_dirty: tuple[str, ...] = ()
+    retention_file: str = ""
+
+
+def validate_scratch_root(raw: str) -> Path:
+    """Validate a non-empty `[storage] scratch_root` and return its normalized absolute Path."""
+    if raw.startswith("~"):
+        raise ValueError(f"{FILE}: [storage] scratch_root must be an absolute path, not a `~` path: {raw!r}")
+    if "$HOME" in raw or "${HOME}" in raw:
+        raise ValueError(f"{FILE}: [storage] scratch_root must be an absolute path, not `$HOME`: {raw!r}")
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ValueError(f"{FILE}: [storage] scratch_root must be an absolute path: {raw!r}")
+    if ".." in path.parts:
+        raise ValueError(f"{FILE}: [storage] scratch_root must not contain `..`: {raw!r}")
+    norm = Path(os.path.normpath(raw))
+    if norm == Path(norm.anchor):
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot be the filesystem root '/'")
+    try:
+        home_raw = Path(os.path.normpath(str(Path.home())))
+        home_resolved = Path.home().resolve()
+    except RuntimeError:
+        home_raw = home_resolved = None
+    if home_raw is not None and norm in {home_raw, home_resolved}:
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot be the home directory: {raw!r}")
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = norm
+    if resolved == Path(resolved.anchor):
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot resolve to the filesystem root '/'")
+    if home_resolved is not None and resolved == home_resolved:
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot resolve to the home directory: {raw!r}")
+    return norm
 
 
 @dataclass(frozen=True)
@@ -302,6 +376,8 @@ class Check:
     imports: bool = True
     commands: tuple[tuple[str, ...], ...] = ()
     rules: str = ""
+    rule_bytes_total: int = 0
+    rule_bytes_file: int = 0
 
     def areas(self) -> dict[str, str]:
         """Each area path and its kind."""
@@ -337,6 +413,10 @@ def check_section(values: object, file: str = FILE, table: str = "[check]") -> C
             if not isinstance(value, str):
                 raise ValueError(f"{file}: {table} rules must be a string: the path or URL of the rules")
             settings[key] = value.strip()
+        elif key in {"rule_bytes_total", "rule_bytes_file"}:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{file}: {table} {key} must be a non-negative whole number of bytes (0 = off)")
+            settings[key] = value
         elif key in {"ruff", "imports"}:
             if not isinstance(value, bool):
                 raise ValueError(f"{file}: {table} {key} must be true or false")
@@ -397,6 +477,7 @@ class Config:
     merge: Merge = Merge()
     review: Review = Review()
     outbound: Outbound = Outbound()
+    storage: Storage = Storage()
     check: Check | None = None
 
     @property
@@ -460,6 +541,10 @@ def section(cls, values: object, name: str):
         elif key == "review_check":
             if not isinstance(value, str) or (value and not value.strip()):
                 raise ValueError(f"{FILE}: [merge] review_check must be a check name or an empty string")
+        elif key == "hold_label":
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [merge] hold_label must be a single-line label name or empty string")
+            value = value.strip()
         elif key == "refresh":
             try:
                 words = shlex.split(value) if isinstance(value, str) and "\n" not in value and "\r" not in value else []
@@ -471,9 +556,15 @@ def section(cls, values: object, name: str):
             if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
                 raise ValueError(f"{FILE}: [watch] handoff must be a nonempty list of nonempty words")
             value = tuple(value)
-        elif key == "design_line":
+        elif key == "close_ok":
             if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
-                raise ValueError(f"{FILE}: [watch] design_line must be one nonempty line")
+                raise ValueError(f"{FILE}: [status] close_ok must be one nonempty line")
+            value = value.strip()
+        elif key == "commands":
+            value = watch_commands(value)
+        elif key in {"design_line", "depends_line"}:
+            if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [watch] {key} must be one nonempty line")
         elif key in {"review_pass", "review_changes"}:
             if (not isinstance(value, str) or value.count("{sha}") != 1 or "\n" in value or "\r" in value
                     or not value.replace("{sha}", "").strip()):
@@ -488,6 +579,11 @@ def section(cls, values: object, name: str):
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value <= 0):
                 raise ValueError(f"{FILE}: [launch] preflight_timeout must be a positive finite number of seconds")
+        elif key == "require":
+            if not isinstance(value, list) or not all(isinstance(item, str) and item in LAUNCH_REQUIRE for item in value):
+                raise ValueError(f"{FILE}: [launch] require must be a list holding only "
+                                 + " and ".join(f'"{item}"' for item in LAUNCH_REQUIRE))
+            value = tuple(value)
         elif key == "keep_days":
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value < 0):
@@ -536,6 +632,29 @@ def section(cls, values: object, name: str):
         elif key == "default" and cls is Executor:
             if value not in EXECUTOR_KINDS:
                 raise ValueError(f"{FILE}: [executor] default must be one of: {', '.join(EXECUTOR_KINDS)}")
+        elif key == "agy_fallback" and cls is Executor:
+            if value not in AGY_FALLBACKS:
+                raise ValueError(f"{FILE}: [executor] agy_fallback must be one of: {', '.join(AGY_FALLBACKS)}")
+        elif key in {"agy_model", "agy_project"} and cls is Executor:
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [executor] {key} must be a single-line string")
+            value = value.strip()
+        elif key == "scratch_root" and cls is Storage:
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [storage] scratch_root must be a single-line string")
+            value = value.strip()
+            if value:
+                validate_scratch_root(value)
+        elif key == "retention_file" and cls is Storage:
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [storage] retention_file must be a single-line string")
+            value = value.strip()
+        elif key == "ignore_dirty" and cls is Storage:
+            if (not isinstance(value, list)
+                    or not all(isinstance(item, str) and item.strip() and "\n" not in item and "\r" not in item
+                               for item in value)):
+                raise ValueError(f"{FILE}: [storage] ignore_dirty must be a list of nonempty single-line patterns")
+            value = tuple(item.strip() for item in value)
         elif key == "issue":
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{FILE}: [{name}] issue must be a positive issue number")
@@ -552,6 +671,33 @@ def section(cls, values: object, name: str):
             raise ValueError(f"{FILE}: [rule] notify_types {', '.join(unknown)} must be among types: "
                              f"{', '.join(result.types)}")
     return result
+
+
+def watch_commands(value: object) -> tuple[WatchCommand, ...]:
+    """The [watch] commands list, each entry a table of run, every_minutes and optionally for."""
+    where = f"{FILE}: [watch] commands"
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list of tables")
+    commands = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where} must be a list of tables")
+        unknown = sorted(set(entry) - {"run", "every_minutes", "for"})
+        if unknown:
+            raise ValueError(f"{where}: unknown keys: {', '.join(unknown)}")
+        run, every, role = entry.get("run"), entry.get("every_minutes"), entry.get("for")
+        try:
+            words = shlex.split(run) if isinstance(run, str) and "\n" not in run and "\r" not in run else []
+        except ValueError:
+            words = []
+        if not words:
+            raise ValueError(f"{where}: run must be one command line")
+        if isinstance(every, bool) or not isinstance(every, (int, float)) or not math.isfinite(every) or every <= 0:
+            raise ValueError(f"{where}: every_minutes must be a positive finite number of minutes")
+        if role is not None and (not isinstance(role, str) or not role.strip()):
+            raise ValueError(f"{where}: for must be a nonempty role name")
+        commands.append(WatchCommand(run.strip(), every, role.strip() if role is not None else None))
+    return tuple(commands)
 
 
 def normalized_line(text: str) -> str:
@@ -605,7 +751,7 @@ def read(path: Path, root: Path) -> Config:
         raise ValueError(f"{path}: {exc}") from exc
     sections = {"roles": Roles, "status": Status, "labels": Labels, "log": Log, "sessions": Sessions, "relay": Relay,
                 "rule": Rule, "launch": Launch, "executor": Executor, "watch": Watch, "night": Night, "merge": Merge,
-                "review": Review, "outbound": Outbound}
+                "review": Review, "outbound": Outbound, "storage": Storage}
     if "stations" in data:
         if "roles" in data:
             raise ValueError(f"{FILE}: [stations] and [roles] are the same section; keep only [roles]")

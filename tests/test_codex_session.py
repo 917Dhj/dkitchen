@@ -167,6 +167,155 @@ def test_socket_discovery(tmp_path):
         second.bind(str(tmp_path / "second"))
         with pytest.raises(ValueError, match="Found 2"):
             ding.discover_socket(tmp_path)
+        # One live socket + one stale socket: picks the sole live socket cleanly.
+        second.listen(1)
+        assert ding.discover_socket(tmp_path) == str(tmp_path / "second")
+        # Two live sockets: never guesses by mtime; raises MultipleSocketsError with both sockets.
+        first.listen(1)
+        ding.os.utime(tmp_path / "first", (1000, 1000))
+        ding.os.utime(tmp_path / "second", (2000, 2000))
+        with pytest.raises(ding.MultipleSocketsError, match="Found 2 live") as exc:
+            ding.discover_socket(tmp_path)
+        assert exc.value.sockets == [str(tmp_path / "first"), str(tmp_path / "second")]
+        assert str(tmp_path / "first") in str(exc.value) and str(tmp_path / "second") in str(exc.value)
+
+
+def test_multi_socket_probes_all_daemons_for_name_uuid_role_and_run(tmp_path, monkeypatch, capsys):
+    s1, s2 = str(tmp_path / "a.sock"), str(tmp_path / "b.sock")
+    monkeypatch.setattr(ding, "discover_socket", lambda directory: (_ for _ in ()).throw(
+        ding.MultipleSocketsError(f"Found 2 live App Server sockets: {s1}, {s2}", [s1, s2])))
+
+    daemons = {
+        s1: {THREAD_ID: thread(THREAD_ID, "Alpha", "/repo-a", "idle")},
+        s2: {OTHER_ID: thread(OTHER_ID, "Beta", "/repo-b", "idle")},
+    }
+    probed = []
+
+    def fake_server(path, *, deadline=None):
+        probed.append(path)
+        def call(method, params):
+            if method == "thread/list":
+                return {"data": list(daemons[path].values())}
+            if method == "thread/read":
+                tid = params["threadId"]
+                if tid not in daemons[path]:
+                    raise ding.AppServerError("thread not found")
+                return {"thread": daemons[path][tid]}
+            raise AssertionError(f"unexpected method {method}")
+        return server_calls(call)
+
+    delivered = []
+    monkeypatch.setattr(ding, "app_server", fake_server)
+    monkeypatch.setattr(ding, "deliver_message", lambda tid, msg, path, cid, **modes: (
+        delivered.append((tid, msg, path)) or {"outcome": "started", "error": None}))
+
+    # Unique match by name on second daemon routes cleanly to s2.
+    assert ding.main(["send", "Beta", "--message", "hi beta"]) == 0
+    assert delivered[-1] == (OTHER_ID, "hi beta", s2)
+    assert s1 in probed and s2 in probed
+
+    # Unique match by UUID routes cleanly to s2.
+    delivered.clear()
+    assert ding.main(["send", OTHER_ID, "--message", "hi uuid"]) == 0
+    assert delivered[-1] == (OTHER_ID, "hi uuid", s2)
+
+    # Shared-DB case: same UUID loaded (active) on s2, notLoaded on s1 -> routes cleanly to s2.
+    daemons[s1][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "notLoaded")
+    daemons[s2][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "active")
+    assert ding.main(["send", OTHER_ID, "--message", "hi loaded"]) == 0
+    assert delivered[-1] == (OTHER_ID, "hi loaded", s2)
+    assert ding.main(["send", "Beta", "--message", "hi loaded name"]) == 0
+    assert delivered[-1] == (OTHER_ID, "hi loaded name", s2)
+
+    # Ambiguous UUID: loaded on one daemon, unexpected status (not notLoaded) on peer -> refuse.
+    daemons[s1][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "systemError")
+    daemons[s2][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "active")
+    delivered.clear()
+    capsys.readouterr()
+    assert ding.main(["send", OTHER_ID, "--message", "unexpected peer status"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert s1 in err and s2 in err
+
+    # Ambiguous UUID: both daemons have OTHER_ID loaded -> refuse and list both sockets.
+    daemons[s1][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "idle")
+    delivered.clear()
+    capsys.readouterr()
+    assert ding.main(["send", OTHER_ID, "--message", "ambiguous uuid"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert s1 in err and s2 in err and OTHER_ID in err
+
+    # Ambiguous UUID: both daemons have OTHER_ID notLoaded -> refuse and list both sockets.
+    daemons[s1][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "notLoaded")
+    daemons[s2][OTHER_ID] = thread(OTHER_ID, "Beta", "/repo-b", "notLoaded")
+    assert ding.main(["send", OTHER_ID, "--message", "both unloaded"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert s1 in err and s2 in err
+
+    # Ambiguous name across daemons (different UUIDs with same name) -> refuse and list both sockets & targets.
+    third_id = "00000000-0000-4000-8000-000000000003"
+    daemons[s1] = {THREAD_ID: thread(THREAD_ID, "Dup", "/repo-a", "idle")}
+    daemons[s2] = {third_id: thread(third_id, "Dup", "/repo-b", "notLoaded")}
+    assert ding.main(["send", "Dup", "--message", "ambiguous name"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert s1 in err and s2 in err and THREAD_ID in err and third_id in err
+
+    # Zero matches by name -> refuse and list every probed socket.
+    assert ding.main(["send", "NoSuchSession", "--message", "missing name"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert "Probed sockets:" in err and s1 in err and s2 in err
+
+    # Zero matches by UUID -> refuse and list every probed socket.
+    missing_id = "00000000-0000-4000-8000-000000000099"
+    assert ding.main(["send", missing_id, "--message", "missing uuid"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert "Probed sockets:" in err and s1 in err and s2 in err
+
+    # Explicit --socket bypasses probing and routes straight to the chosen socket.
+    assert ding.main(["send", missing_id, "--socket", s1, "--message", "explicit"]) == 0
+    assert delivered[-1] == (missing_id, "explicit", s1)
+
+    # Role held by Codex thread probes all live sockets and routes to the matching daemon.
+    from dkitchen import config, roles
+    monkeypatch.setattr(config, "load", lambda *a: config.Config(root=tmp_path, repo="example/project"))
+    monkeypatch.setattr(roles, "target", lambda role, cfg: third_id)
+    assert ding.main(["send", "--role", "Designer", "--message", "hi role"]) == 0
+    assert delivered[-1] == (third_id, "hi role", s2)
+
+    # `ding run` task-exit callback probes live sockets and delivers to the daemon hosting thread_id.
+    record = tmp_path / "run.jsonl"
+    monkeypatch.setattr(ding, "task_exit_code", lambda cmd, env=None: (0, None))
+    assert ding.main(["run", third_id, "--message", "done", "--record", str(record), "--", "true"]) == 0
+    assert delivered[-1] == (third_id, "done", s2)
+
+    # Probe failure on one live socket must fail closed (refuse to route) for both name and UUID lookups.
+    daemons[s1] = {THREAD_ID: thread(THREAD_ID, "Alpha", "/repo-a", "idle")}
+    daemons[s2] = {third_id: thread(third_id, "Beta", "/repo-b", "idle")}
+
+    def flaky_server(path, *, deadline=None):
+        if path == s1:
+            raise TimeoutError("daemon timed out")
+        return fake_server(path, deadline=deadline)
+
+    monkeypatch.setattr(ding, "app_server", flaky_server)
+    delivered.clear()
+    capsys.readouterr()
+    assert ding.main(["send", "Beta", "--message", "partial name"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert "refusing to route on partial results" in err
+    assert f"{s1} (probe failed: daemon timed out)" in err and s2 in err
+
+    assert ding.main(["send", third_id, "--message", "partial uuid"]) == 1
+    err = capsys.readouterr().err
+    assert delivered == []
+    assert "refusing to route on partial results" in err
+    assert f"{s1} (probe failed: daemon timed out)" in err and s2 in err
 
 
 def test_invalid_issue_before_connect(capsys, monkeypatch):
@@ -1244,18 +1393,31 @@ def test_invalid_explicit_issue_refuses_every_command(monkeypatch, tmp_path, act
 
 
 def test_issue_map_body_comments_and_optional_failure(monkeypatch):
+    from dkitchen import github
+
     monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    queried = []
 
     def records(resource):
-        if "issues/comments" in resource:
+        queried.append(resource)
+        return [{"number": 1, "comments": 0, "body": f"Codex session: {THREAD_ID}"},
+                {"number": 2, "comments": 1, "body": "Codex session: invalid"},
+                {"number": 3, "comments": 1, "body": f"Codex session: {THREAD_ID}", "pull_request": {}}]
+
+    def rest_get(path, **kwargs):
+        queried.append(path)
+        if path == "repos/example/project/issues/2/comments?per_page=100&page=1":
             return [{"issue_url": "https://api.github.com/repos/example/project/issues/2",
                      "body": f"Codex session: {OTHER_ID}"}]
-        return [{"number": 1, "body": f"Codex session: {THREAD_ID}"},
-                {"number": 2, "body": "Codex session: invalid"},
-                {"number": 3, "body": f"Codex session: {THREAD_ID}", "pull_request": {}}]
+        return []
 
     monkeypatch.setattr(ding, "gh_records", records)
+    monkeypatch.setattr(github, "rest_get", rest_get)
     assert ding.issue_map() == {THREAD_ID: {1}, OTHER_ID: {2}}
+    assert queried == [
+        "repos/example/project/issues?state=open&per_page=100",
+        "repos/example/project/issues/2/comments?per_page=100&page=1",
+    ]
     monkeypatch.setattr(ding, "github_repository", lambda: (_ for _ in ()).throw(FileNotFoundError("gh")))
     assert ding.issue_map() == {}
 
@@ -1268,16 +1430,20 @@ def test_issue_map_attributes_claimed_issues_only_to_latest_owner(monkeypatch):
         {"number": 3, "body": "Codex owner: invalid"},
         {"number": 4, "body": f"Codex owner: {THREAD_ID}", "pull_request": {}},
     ]
-    comments = [
-        {"issue_url": "https://api.github.com/repos/example/project/issues/1",
-         "body": f"Codex session: {OTHER_ID}"},
-        {"issue_url": "https://api.github.com/repos/example/project/issues/3",
-         "body": f"Codex owner: {THREAD_ID}\nCodex owner: {{{OTHER_ID}}}"},
-        {"issue_url": "https://api.github.com/repos/example/project/issues/3",
-         "body": f"Codex session: {THREAD_ID}"},
-    ]
+    comments_by_issue = {
+        "repos/example/project/issues/1/comments?per_page=100": [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/1",
+             "body": f"Codex session: {OTHER_ID}"},
+        ],
+        "repos/example/project/issues/3/comments?per_page=100": [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/3",
+             "body": f"Codex owner: {THREAD_ID}\nCodex owner: {{{OTHER_ID}}}"},
+            {"issue_url": "https://api.github.com/repos/example/project/issues/3",
+             "body": f"Codex session: {THREAD_ID}"},
+        ],
+    }
     monkeypatch.setattr(ding, "gh_records", lambda resource:
-                        comments if "issues/comments" in resource else issues)
+                        comments_by_issue.get(resource, []) if "/comments" in resource else issues)
     assert ding.issue_map() == {THREAD_ID: {1, 2}, OTHER_ID: {2, 3}}
 
 
@@ -1289,19 +1455,127 @@ def test_issue_map_omits_invalid_latest_owner_without_losing_other_issues(monkey
         {"number": 2, "body": f"Codex owner: {OTHER_ID}\nCodex session: {OTHER_ID}"},
         {"number": 3, "body": f"Codex session: {OTHER_ID}"},
     ]
-    comments = [{"issue_url": "https://api.github.com/repos/example/project/issues/2",
-                 "body": f"Codex owner: {owner}\nCodex session: {THREAD_ID}"}]
+    comments_by_issue = {
+        "repos/example/project/issues/2/comments?per_page=100": [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/2",
+             "body": f"Codex owner: {owner}\nCodex session: {THREAD_ID}"},
+        ],
+    }
     monkeypatch.setattr(ding, "gh_records", lambda resource:
-                        comments if "issues/comments" in resource else issues)
+                        comments_by_issue.get(resource, []) if "/comments" in resource else issues)
     assert ding.issue_map() == {THREAD_ID: {1}, OTHER_ID: {3}}
     warning = capsys.readouterr().err
     assert len(warning.splitlines()) == 1
     assert "issue #2" in warning and "invalid owner line" in warning
 
 
+def test_issue_map_per_page_early_stop_log_skip_and_cache_invalidation(monkeypatch, tmp_path):
+    from datetime import timezone
+    from dkitchen import config, github
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    monkeypatch.setattr(
+        config, "load",
+        lambda *args: config.Config(root=tmp_path, repo="example/project", log=config.Log(issue=99)),
+    )
+    old_updated = "2026-10-01T00:00:00Z"
+    issues = [
+        # Multi-page issue with owner on the last page (page 3, 1 comment): pages 1-2 must not be fetched.
+        {"number": 10, "comments": 201, "updated_at": old_updated, "body": ""},
+        # Multi-page issue with owner only on page 1 (100 comments on p1, 1 on p2): must fetch pages 2 then 1.
+        {"number": 20, "comments": 101, "updated_at": old_updated, "body": ""},
+        # Configured [log] issue: must be skipped completely.
+        {"number": 99, "comments": 1800, "updated_at": old_updated, "body": ""},
+    ]
+    page_calls: list[tuple[str, str | None]] = []
+    pages = {
+        "repos/example/project/issues/10/comments?per_page=100&page=3": (
+            '"etag-10-3"',
+            [{"issue_url": "https://api.github.com/repos/example/project/issues/10",
+              "body": f"Codex owner: {THREAD_ID}"}],
+        ),
+        "repos/example/project/issues/20/comments?per_page=100&page=2": (
+            '"etag-20-2"',
+            [{"issue_url": "https://api.github.com/repos/example/project/issues/20",
+              "body": "plain status update"}],
+        ),
+        "repos/example/project/issues/20/comments?per_page=100&page=1": (
+            '"etag-20-1"',
+            [{"issue_url": "https://api.github.com/repos/example/project/issues/20",
+              "body": f"Codex owner: {OTHER_ID}"}]
+            + [{"issue_url": "https://api.github.com/repos/example/project/issues/20",
+                "body": "filler"} for _ in range(99)],
+        ),
+    }
+
+    def fake_gh_json(arguments):
+        assert arguments == ["api", "--paginate", "--slurp", "repos/example/project/issues?state=open&per_page=100"]
+        return [issues]
+
+    def fake_rest_run(argv, **kwargs):
+        path = argv[-1]
+        if_none_match = next(
+            (argv[i + 1].split(": ", 1)[1] for i in range(len(argv) - 1)
+             if argv[i] == "-H" and argv[i + 1].startswith("If-None-Match: ")),
+            None,
+        )
+        page_calls.append((path, if_none_match))
+        assert path in pages, f"unexpected page fetch: {path}"
+        etag, body = pages[path]
+        raw = f"HTTP/2 200 OK\r\nETag: {etag}\r\n\r\n{json.dumps(body)}"
+        return subprocess.CompletedProcess(argv, 0, raw, "")
+
+    monkeypatch.setattr(ding, "gh_json", fake_gh_json)
+    monkeypatch.setattr(github.subprocess, "run", fake_rest_run)
+
+    assert ding.issue_map() == {THREAD_ID: {10}, OTHER_ID: {20}}
+    assert {path for path, _ in page_calls} == set(pages)
+    # Only comment-page rest:* cache entries exist; no per-issue issue-map:* summary cache layer.
+    cache_keys = [
+        json.loads(p.read_text(encoding="utf-8"))["key"]
+        for p in (tmp_path / "state/ding/github/cache").glob("*.json")
+    ]
+    assert len(cache_keys) == 3 and all(key.startswith("rest:") for key in cache_keys)
+
+    # Second run with unchanged updated_at & comments reuses the comment-page disk cache (0 HTTP calls).
+    page_calls.clear()
+    assert ding.issue_map() == {THREAD_ID: {10}, OTHER_ID: {20}}
+    assert page_calls == []
+
+    # Updating issue #10's comments count invalidates only #10's comment page and sends If-None-Match.
+    issues[0] = {**issues[0], "comments": 202, "updated_at": "2026-10-02T00:00:00Z"}
+    pages["repos/example/project/issues/10/comments?per_page=100&page=3"] = (
+        '"etag-10-3-v2"',
+        [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+             "body": f"Codex owner: {THREAD_ID}"},
+            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+             "body": f"Codex owner: {OTHER_ID}"},
+        ],
+    )
+    assert ding.issue_map() == {OTHER_ID: {10, 20}}
+    assert page_calls == [("repos/example/project/issues/10/comments?per_page=100&page=3", '"etag-10-3"')]
+
+    # In-place edit (same comment count, bumped updated_at) also revalidates via If-None-Match.
+    page_calls.clear()
+    issues[0] = {**issues[0], "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    pages["repos/example/project/issues/10/comments?per_page=100&page=3"] = (
+        '"etag-10-3-v3"',
+        [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+             "body": f"Codex owner: {THREAD_ID}"},
+            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+             "body": "edited comment"},
+        ],
+    )
+    assert ding.issue_map() == {THREAD_ID: {10}, OTHER_ID: {20}}
+    assert page_calls == [("repos/example/project/issues/10/comments?per_page=100&page=3", '"etag-10-3-v2"')]
+
+
 def test_board_issue_column_uses_owner_attribution(monkeypatch, capsys):
     monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
-    monkeypatch.setattr(ding, "gh_records", lambda resource: [] if "issues/comments" in resource else [
+    monkeypatch.setattr(ding, "gh_records", lambda resource: [] if "/comments" in resource else [
         {"number": 42, "body": f"Codex owner: {THREAD_ID}\nCodex session: {OTHER_ID}"},
     ])
 
@@ -1748,6 +2022,57 @@ def test_name_search_fallback_keeps_global_candidates(monkeypatch, target):
     assert THREAD_ID in str(exc.value)
     assert "searchTerm" not in calls[-1]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("address", [
+    "uds:/tmp/cc-socks/1234.sock",
+    "bridge:session-abc",
+    "did:key:z6Mkexample",
+])
+def test_resolve_target_rejects_sendmessage_address(monkeypatch, address):
+    monkeypatch.setattr(ding, "socket_path", lambda *a: pytest.fail("must reject before socket lookup"))
+    with pytest.raises(ValueError, match="SendMessage address"):
+        ding.resolve_target(address, None, None)
+
+
+def test_resolve_target_caps_candidate_dump(monkeypatch):
+    many = [thread(f"019d79cf-2377-74a1-8c84-00000000{i:04x}", f"Session-{i}") for i in range(35)]
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(lambda method, params: {"data": many}))
+    with pytest.raises(ValueError, match="Found 0") as exc:
+        ding.resolve_target("Nonexistent", None, "/test.sock")
+    msg = str(exc.value)
+    assert "Session-0" in msg and "Session-19" in msg and "Session-20" not in msg
+    assert "... and 15 more" in msg
+
+
+def test_send_positional_message(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    monkeypatch.setattr(ding, "resolve_target", lambda *a, **k: THREAD_ID)
+    monkeypatch.setattr(ding, "socket_path", lambda explicit: "/s")
+    received = []
+    monkeypatch.setattr(ding, "deliver_message", lambda tid, msg, path, cid, **modes: (
+        received.append((tid, msg, modes)) or {"outcome": "started", "error": None}))
+
+    assert ding.main(["send", "#42", "positional hello"]) == 0
+    assert received[-1][:2] == (THREAD_ID, "positional hello")
+
+    assert ding.main(["send", "#42", "--from", "Orchestrator", "intermixed hi"]) == 0
+    assert received[-1][:2] == (THREAD_ID, "[from Orchestrator]\nintermixed hi")
+
+    assert ding.main(["send", "--issue", "42", "issue positional"]) == 0
+    assert received[-1][:2] == (THREAD_ID, "issue positional")
+
+    for bad_argv in [
+        ["send", "#42", "both", "--message", "dup"],
+        ["send", "--issue", "42", "both", "--message", "dup"],
+        ["send", "--issue", "42", "one", "two"],
+        ["send", "#42"],
+        ["send"],
+    ]:
+        with pytest.raises(SystemExit) as exc:
+            ding.main(bad_argv)
+        assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError("gh"), ValueError("bad JSON\nmore detail"),
@@ -2919,6 +3244,7 @@ def test_audit_thresholds_orphans_and_infrastructure_ancestor_are_conservative(t
     ["node", "--title=worker", "--require", "init.js", "/lib/tsserver.js"],
     ["node", "--inspect=9229", "--enable-source-maps", "/lib/tsserver.js"],
     ["node", "/lib/tsserver.js"], ["code-server"], ["rust-analyzer"], ["codex-x86_64-linux"],
+    ["agy"], ["/root/.local/bin/agy"], ["/root/.antigravity-hub-server/bin/2.38.0-x64/language_server"],
 ])
 def test_audit_excludes_infrastructure_by_candidate_identity(argv, tmp_path):
     processes = {1: audit_process(1, ppid=0, cpu=0), 2: audit_process(2, argv=argv)}
@@ -3702,6 +4028,91 @@ def test_skip_preflight_requires_reason(tmp_path, preflight_launch, arguments):
     assert not ding.run_registry().exists()
 
 
+def require_config(tmp_path, *names):
+    (tmp_path / ".dkitchen.toml").write_text(f"[launch]\nrequire = {json.dumps(list(names))}\n")
+
+
+def launch_records_dir():
+    return ding.run_registry().parent / "launch-records"
+
+
+@pytest.mark.parametrize("arguments,wanted", [
+    ([], ["--progress", "--no-progress", "--expect-hours"]),
+    (["--expect-hours", "2"], ["--progress", "--no-progress"]),
+    (["--progress", "/abs/progress.json"], ["--expect-hours"]),
+])
+def test_launch_require_refuses_a_missing_flag_and_starts_nothing(tmp_path, preflight_launch, capsys, arguments, wanted):
+    require_config(tmp_path, "progress", "expect_hours")
+    assert ding.main(["launch", "job", *arguments, "--", "task"]) == 1
+    err = capsys.readouterr().err
+    assert "[launch] require" in err and "nothing was started" in err
+    assert all(flag in err for flag in wanted)
+    assert ("--expect-hours" in err) == ("--expect-hours" in wanted) and ("--progress" in err) == ("--progress" in wanted)
+    assert not preflight_launch
+    assert not ding.run_registry().exists()
+    assert not launch_records_dir().exists() or not list(launch_records_dir().glob("*"))
+
+
+def test_launch_require_accepts_every_required_flag(tmp_path, preflight_launch):
+    require_config(tmp_path, "progress", "expect_hours")
+    assert ding.main(["launch", "job", "--progress", str(tmp_path / "p.json"), "--expect-hours", "2", "--", "task"]) == 0
+    assert len(preflight_launch) == 1
+
+
+def test_launch_require_lists_only_what_it_names(tmp_path, preflight_launch):
+    require_config(tmp_path, "expect_hours")
+    assert ding.main(["launch", "job", "--", "task"]) == 1
+    assert ding.main(["launch", "job", "--expect-hours", "2", "--", "task"]) == 0
+    require_config(tmp_path, "progress")
+    assert ding.main(["launch", "other", "--", "task"]) == 1
+    assert ding.main(["launch", "other", "--progress", str(tmp_path / "p.json"), "--", "task"]) == 0
+
+
+def test_no_progress_exempts_progress_and_records_reason(tmp_path, preflight_launch):
+    require_config(tmp_path, "progress", "expect_hours")
+    record = tmp_path / "exit.jsonl"
+    assert ding.main(["launch", "job", "--record", str(record), "--no-progress", "one-shot copy",
+                      "--expect-hours", "1", "--", "task"]) == 0
+    assert len(preflight_launch) == 1
+    events = [json.loads(line) for line in record.read_text().splitlines()]
+    assert [event["event"] for event in events] == ["no_progress"]
+    assert events[0]["reason"] == "one-shot copy" and events[0]["name"] == "job" and events[0]["launch_id"]
+    assert "--progress" not in preflight_launch[0][-1] and "--no-progress" not in preflight_launch[0][-1]
+
+
+def test_no_progress_does_not_exempt_expect_hours(tmp_path, preflight_launch):
+    require_config(tmp_path, "progress", "expect_hours")
+    assert ding.main(["launch", "job", "--no-progress", "download", "--", "task"]) == 1
+    assert not preflight_launch
+    assert not ding.run_registry().exists()
+
+
+def test_no_progress_is_recorded_without_a_require_and_beside_a_preflight(tmp_path, preflight_launch):
+    record = tmp_path / "exit.jsonl"
+    assert ding.main(["launch", "job", "--record", str(record), "--no-progress", "download", "--", "task"]) == 0
+    assert [json.loads(line)["event"] for line in record.read_text().splitlines()] == ["no_progress"]
+    preflight_config(tmp_path, "pass")
+    record = tmp_path / "exit2.jsonl"
+    assert ding.main(["launch", "job2", "--record", str(record), "--no-progress", "download", "--", "task"]) == 0
+    assert [json.loads(line)["event"] for line in record.read_text().splitlines()] == ["no_progress", "preflight"]
+
+
+@pytest.mark.parametrize("arguments", [["--no-progress"], ["--no-progress", ""], ["--no-progress", "  "],
+                                      ["--no-progress", "download", "--progress", "/abs/p.json"]])
+def test_no_progress_requires_a_reason_and_excludes_progress(tmp_path, preflight_launch, arguments):
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["launch", "job", *arguments, "--", "task"])
+    assert exc.value.code == 2
+    assert not preflight_launch
+    assert not ding.run_registry().exists()
+
+
+def test_run_does_not_take_no_progress():
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["run", THREAD_ID, "--message", "m", "--record", "/tmp/x.jsonl", "--no-progress", "r", "--", "task"])
+    assert exc.value.code == 2
+
+
 def test_preflight_record_failure_prevents_tmux(tmp_path, monkeypatch, preflight_launch):
     preflight_config(tmp_path, "pass")
     def fail(*args):
@@ -3771,3 +4182,110 @@ def test_board_all_does_not_use_another_repositories_template_name(tmp_path, mon
         if method == "thread/list" else {"data": []}))
     assert ding.main(["board", "--all", "--socket", "/test.sock"]) == 0
     assert capsys.readouterr().out.splitlines()[1].split("\t")[3] == ""
+
+
+def test_resolve_target_single_and_multi_socket_cap_candidates(tmp_path, monkeypatch):
+    many = [thread(f"019d79cf-2377-74a1-8c84-00000000{i:04x}", f"Session-{i}") for i in range(35)]
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(lambda method, params: {"data": many}))
+    with pytest.raises(ValueError, match="Found 0") as exc:
+        ding.resolve_target("Nonexistent", None, "/test.sock")
+    msg = str(exc.value)
+    assert "Session-0" in msg and "Session-19" in msg and "Session-20" not in msg
+    assert "... and 15 more" in msg
+
+    s1, s2 = str(tmp_path / "a.sock"), str(tmp_path / "b.sock")
+    monkeypatch.setattr(ding, "discover_socket", lambda directory: (_ for _ in ()).throw(
+        ding.MultipleSocketsError(f"Found 2 live App Server sockets: {s1}, {s2}", [s1, s2])))
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(
+        lambda method, params: {"data": many[:15] if path == s1 else many[15:]}))
+    with pytest.raises(ValueError, match="Found 0") as multi_exc:
+        ding.resolve_target("Nonexistent", None, None)
+    multi_msg = str(multi_exc.value)
+    assert "Session-0" in multi_msg and "Session-19" in multi_msg and "Session-20" not in multi_msg
+    assert "... and 15 more" in multi_msg
+
+
+def test_send_queued_behind_active_neutral_steer_hint(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    monkeypatch.setattr(ding, "resolve_target", lambda *a, **k: THREAD_ID)
+    monkeypatch.setattr(ding, "socket_path", lambda explicit: "/s")
+    monkeypatch.setattr(ding, "deliver_message", lambda tid, msg, path, cid, **modes: (
+        {"outcome": "queued_behind_active", "error": None}))
+
+    assert ding.main(["send", "#42", "--message", "hello"]) == 0
+    err = capsys.readouterr().err
+    assert "--steer" in err
+    assert "--supersede" not in err and "--queue" not in err
+
+    assert ding.main(["send", "#42", "--steer", "--message", "steer hello"]) == 0
+    err = capsys.readouterr().err
+    assert "hint:" not in err and "--supersede" not in err
+
+    assert ding.main(["send", "#42", "--interrupt", "--message", "interrupt hello"]) == 0
+    err = capsys.readouterr().err
+    assert "hint:" not in err and "--supersede" not in err
+
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["send", "#42", "--queue", "--message", "removed flag"])
+    assert exc.value.code == 2
+
+
+def test_new_show_recent_is_opt_in(tmp_path, monkeypatch, capsys):
+    from dkitchen import config
+    monkeypatch.setattr(config, "load", lambda *a: config.Config(root=tmp_path, repo="example/project"))
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *a: [])
+    monkeypatch.setattr(ding, "dependency_note", lambda *a: None)
+    monkeypatch.setattr(ding, "create_sub_issue", lambda *a: 77)
+    recent_calls = []
+    recent = [
+        {"number": 2527, "title": "Sibling task", "updated_at": "2026-12-10T10:00:00Z"},
+        {"number": 5, "title": "Parent ticket", "updated_at": "2026-12-10T09:00:00Z"},
+    ]
+    monkeypatch.setattr(ding, "recent_open_issues", lambda repo, *, hours=24: (
+        recent_calls.append((repo, hours)) or recent))
+
+    # Default `ding new` must NOT call recent_open_issues (0s latency).
+    assert ding.main(["new", "--print", "--issue", "5", "--message", "start"]) == 0
+    assert recent_calls == []
+    assert "recent open issues" not in capsys.readouterr().err
+
+    assert ding.main(["new", "--print", "--parent", "5", "--title", "Child", "--message", "start"]) == 0
+    assert recent_calls == []
+    assert "recent open issues" not in capsys.readouterr().err
+
+    # Opt-in `--show-recent` prints 24h open issues on stderr, excluding the parent/issue itself.
+    assert ding.main(["new", "--print", "--parent", "5", "--title", "Child", "--show-recent",
+                      "--message", "start"]) == 0
+    assert recent_calls == [("example/project", 24)]
+    err = capsys.readouterr().err
+    assert "recent open issues in example/project (last 24h):" in err
+    assert "#2527 Sibling task" in err
+    assert "#5 Parent ticket" not in err
+
+
+def test_recent_open_issues_uses_github_rest_get(monkeypatch, capsys):
+    from dkitchen import github
+    now = ding.datetime.fromisoformat("2026-12-11T12:00:00+00:00").timestamp()
+    monkeypatch.setattr(ding.subprocess, "run", lambda *a, **k: pytest.fail("must go through github.rest_get"))
+    rest_calls = []
+    payload = [
+        {"number": 101, "title": "Fresh issue", "updated_at": "2026-12-11T10:00:00Z"},
+        {"number": 102, "title": "Fresh PR", "updated_at": "2026-12-11T11:00:00Z", "pull_request": {}},
+        {"number": 103, "title": "Stale issue", "updated_at": "2026-12-09T11:59:59Z"},
+    ]
+
+    def fake_rest_get(path, *, ttl=0.0, timeout=60.0, now=None):
+        rest_calls.append((path, ttl, timeout))
+        return payload
+
+    monkeypatch.setattr(github, "rest_get", fake_rest_get)
+    items = ding.recent_open_issues("example/project", hours=24, now=now)
+    assert [item["number"] for item in items] == [101]
+    assert rest_calls == [("repos/example/project/issues?state=open&per_page=50&sort=updated&direction=desc", 0.0, 15.0)]
+
+    # RateLimitError from github.rest_get warns on stderr and does not abort callers.
+    monkeypatch.setattr(github, "rest_get", lambda *a, **k: (_ for _ in ()).throw(
+        github.RateLimitError("core", now + 600)))
+    ding.print_recent_open_issues("example/project")
+    assert "could not list recent open issues in example/project" in capsys.readouterr().err

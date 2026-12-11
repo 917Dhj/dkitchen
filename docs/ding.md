@@ -2,12 +2,13 @@
 
 `ding` is the bell in the kitchen. It creates Codex sessions, lets one agent session message another, and wakes a session when the long job it started has finished.
 
-It talks to Codex sessions through the Codex App Server. A Claude Code session can message Codex sessions with it, and when it serves as an executor it receives messages and wake-ups through a file inbox it keeps listening on (see [Claude Code executors](#claude-code-executors-claim-and-inbox)).
+It talks to Codex sessions through the Codex App Server. Claude Code and Antigravity (`agy`) sessions can message Codex sessions and each other with `ding send` (including `--role NAME` for standing roles), and receive messages and wake-ups through a file inbox: a Claude Code executor listens on it with `ding inbox --wait`, a standing role with its `ding watch` (see [Claude Code executors](#claude-code-executors-claim-and-inbox) and [Role holders](#role-holders-role)).
 
 - [Before you start](#before-you-start)
 - [A quick tour](#a-quick-tour)
 - [Create a session: `new`](#create-a-session-new)
 - [Choosing a session](#choosing-a-session)
+- [Closing a ticket: `own` and `close`](#closing-a-ticket-own-and-close)
 - [Rename a session: `rename`](#rename-a-session-rename)
 - [See what everyone is doing: `board`](#see-what-everyone-is-doing-board)
 - [Read a session: `read`, `status`, and `info`](#read-a-session-read-status-and-info)
@@ -42,7 +43,7 @@ python3 -m venv ~/.venvs/dkitchen
 export PATH="$HOME/.venvs/dkitchen/bin:$PATH"
 ```
 
-`ding` finds the App Server by looking for a single socket under `/tmp/codex-daemon-<your uid>`. If there are several, pick one with `--socket PATH` (for `run` and `launch`, put it before the `--`). For sessions on another machine, SSH there and run `ding` on that machine.
+`ding` finds the App Server under `/tmp/codex-daemon-<your uid>`, ignoring dead/stale sockets that refuse connections. When multiple live daemons exist, commands targeting an existing session (`send`, `run`, `read`, `status`, `info`, `rename`) probe every live socket and route only when all live sockets probe cleanly and yield a unique target: either a single matching daemon, or the same session UUID loaded (`idle`/`active`) on exactly one daemon and `notLoaded` on peers sharing the Codex session store. If any live socket fails to probe, or if zero daemons, distinct UUIDs, or multiple loaded/unloaded daemons match, `ding` refuses and lists the probed sockets and matches; pass `--socket PATH` to pick one explicitly (and for `new` or `board`; for `run` and `launch`, put it before the `--`). For sessions on another machine, SSH there and run `ding` on that machine.
 
 ## A quick tour
 
@@ -67,7 +68,7 @@ ding new --cwd /work/worktree-57 --issue 57 --name 'Ablation' --message-file bri
 
 `--cwd`, `--name`, and one of `--message` or `--message-file` are required. The working directory must exist. `ding` resolves its path and uses that directory, including a subdirectory or a directory outside Git. The title and first message must contain non-whitespace text; their text is sent unchanged. `--message -` reads the first message from stdin, and `--message-file PATH` reads it from a UTF-8 file. `--socket PATH` selects an existing App Server socket.
 
-`--issue N` starts the session for ticket `#N` in the repository of `--cwd`. `--name` is still required and should be a short title; `ding` fills it into the `[sessions] name` template from [.dkitchen.toml](#dkitchentoml), by default `【#{issue}】{name}`, so `--issue 57 --name 'Ablation'` names the session `【#57】Ablation`. `ding` writes nothing to GitHub. Instead, the first message opens with one paragraph asking the new session to claim the ticket with [`ding claim`](#claude-code-executors-claim-and-inbox):
+`--issue N` starts the session for ticket `#N` in the repository of `--cwd`. `--name` is still required and should be a short title; `ding` fills it into the `[sessions] name` template from [.dkitchen.toml](#dkitchentoml), by default `【#{issue}】{name}`, so `--issue 57 --name 'Ablation'` names the session `【#57】Ablation`. `ding` writes nothing to GitHub for it. Instead, the first message opens with one paragraph asking the new session to claim the ticket with [`ding claim`](#claude-code-executors-claim-and-inbox):
 
 ```text
 You own ticket 917Dhj/my-repo#57. Before anything else, run `ding claim 917Dhj/my-repo#57` and do what it prints.
@@ -75,19 +76,25 @@ You own ticket 917Dhj/my-repo#57. Before anything else, run `ding claim 917Dhj/m
 
 Until the session has claimed it, `'#57'` does not resolve to the new session; pass its UUID instead.
 
-A ticket has one executor. `--issue N` reads the ticket's owner lines first and refuses while any of those sessions is still working: a Codex session that is not archived, or a Claude Code session whose inbox waiter is running, or that claimed the ticket, started a waiter, or read its inbox in the last 30 minutes. When the Codex App Server cannot be reached, `ding` warns and checks only the Claude Code owners. Give each run its own sub-ticket instead, or pass `--replace` when the ticket really changes hands (the new owner line then wins).
+**Dependencies.** A ticket body may hold one line that starts with `[watch] depends_line` (default `Depends on:`), naming the tickets that must finish first as `#N` or `OWNER/REPO#N`. `--issue N`, `--parent N` (which reads the parent's body), and [`ding claim`](#claude-code-executors-claim-and-inbox) look each one up with `gh` and refuse while any is open, listing them; a ticket with no such line, or no references on it, is never held. A lookup that fails refuses too. `--deps-open REASON` goes ahead anyway and leaves the reason on the ticket: `claim` puts it in its claim comment, `--parent` in the new sub-ticket's body, and `--issue` adds `--deps-open REASON` to the `ding claim` command in the first message, so the executor's claim passes and records it. The check runs before anything is opened.
 
-`--parent N` opens that sub-ticket for you: a new ticket titled `--title` (default: `--name`), whose body is the `[sessions] parent` line (default `Parent: #N`), attached to `#N` as a GitHub sub-issue. The new session then owns the sub-ticket exactly as with `--issue`. This is the one form of `new` that writes to GitHub. If the ticket opens but cannot be attached, no session starts, and the error names the new ticket.
+A ticket has one executor. `--issue N` reads the ticket's owner lines first and refuses while any of those sessions is still working: a Codex session that is not archived, or a Claude Code / Antigravity (`agy`) session whose inbox waiter is running, or that claimed the ticket, started a waiter, or read its inbox in the last 30 minutes (an `agy` session already marked `archived` in Antigravity Desktop counts as stopped). When the Codex App Server cannot be reached, `ding` warns and checks only the inbox owners. Give each run its own sub-ticket instead, or pass `--replace` when the ticket really changes hands (the new owner line then wins).
+
+`--parent N` opens that sub-ticket for you: a new ticket titled `--title` (default: `--name`), whose body is the `[sessions] parent` line (default `Parent: #N`), attached to `#N` as a GitHub sub-issue. The new session then owns the sub-ticket exactly as with `--issue`. This is the one form of `new` that writes to GitHub. If the ticket opens but cannot be attached, no session starts, and the error names the new ticket. Pass `--show-recent` (off by default) to print open issues created or updated in the last 24 hours on stderr before opening a session or sub-ticket.
 
 ```bash
 ding new --cwd /work/worktree-57 --parent 57 --title '27B v9 run' --name '27B v9' --message-file brief.md
 ```
 
-**Which executor.** `[executor] default` in [.dkitchen.toml](#dkitchentoml) names the kind `new` dispatches to, `codex` (the default) or `claude`; `--executor codex|claude` overrides it for one dispatch. `ding` cannot open a Claude Code session, so for `claude`, and for any dispatch with `--print`, `new` runs the owner check, prints the complete first message to stdout, and creates nothing. Open a Claude Code session with that message, or hand it to the user to open. `--cwd` and `--name` are then optional; with `--cwd`, the message also says which directory to work in.
+**Which executor.** `[executor] default` in [.dkitchen.toml](#dkitchentoml) names the kind `new` dispatches to: `codex` (the default), `claude`, or `agy`; `--executor codex|claude|agy` overrides it for one dispatch.
+
+- **`claude`** (and any dispatch with `--print`): `ding` cannot open a Claude Code session, so `new` runs the owner check, prints the complete first message to stdout, and creates nothing. `--cwd` and `--name` are then optional; with `--cwd`, the message also says which directory to work in.
+- **`agy`**: inside Antigravity Desktop SSH (when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set), `new` creates a live Desktop sidebar conversation via `ConversationService/CreateConversation`, sets its title, optional model (`--model` or `[executor] agy_model`), and project (`--project`, `[executor] agy_project`, or `$ANTIGRAVITY_PROJECT_ID`), and prints `agy:<id>`. Outside Antigravity (for example from a Claude Code orchestrator), `new` follows `[executor] agy_fallback`: by default `"tmux"`, which needs `--issue` or `--parent` and launches an unattended `agy --mode auto --dangerously-skip-permissions -i` session in a dedicated tmux session (trusting `--cwd` and any `--add-dir <kitchen>` for that session only via `--settings`, and passing `--project` when one is set). It names the tmux session on stderr and prints nothing on stdout: the session has no `ding` address until it runs `ding claim`, so send to the ticket (`'#57'`), whose `Agy owner:` line then names it. The prompt reaches `agy` through a private file the session deletes once read; set `agy_fallback = "print"` (or pass `--print`) to print the first message instead.
 
 ```bash
 ding new --issue 57 --message-file brief.md                     # [executor] default = "claude": prints the message
 ding new --issue 57 --executor claude --cwd /work/wt-57 --message-file brief.md
+ding new --issue 57 --executor agy --cwd /work/wt-57 --name 'Ablation' --message-file brief.md
 ```
 
 After the App Server accepts the first turn, `new` prints only the session UUID to stdout and exits with code 0. It does not wait for the reply. Use that UUID to continue or inspect the session:
@@ -108,6 +115,8 @@ Every command that talks to one session (`read`, `status`, `info`, `rename`, `se
 | --- | --- |
 | Session UUID | `019a2b3c-...` |
 | Claude Code session id | `local_…`, or `claude:<id>` for any id |
+| Antigravity (`agy`) session id | `agy:<conversation_id>` |
+| Standing role (`send`, `read`, `status`, `info`, `run`) | `--role Designer` |
 | Exact session name, as shown by `board` | `'Evaluation runner'` |
 | Issue in the current repo | `'#42'` or `--issue 42` |
 | Issue in any repo | `917Dhj/my-repo#42` |
@@ -121,43 +130,72 @@ Quote `'#42'`, or your shell will treat it as a comment. Links to `/pull/42` wor
 Codex owner: 019a2b3c-...      # "this ticket is mine"
 Codex session: 019a2b3c-...    # "this comment came from me"
 Claude owner: local_…          # the same, for a Claude Code executor
+Agy owner: 5f2a2ff6-...        # the same, for an Antigravity (agy) executor
 ```
 
 `ding claim` posts the owner line, so executors do not write it by hand. `ding` looks at the issue body and every comment:
 
-1. If any owner line exists, `Codex owner:` or `Claude owner:`, the **latest** one wins. When a ticket changes hands, the new executor posts its own owner line.
+1. If any owner line exists (`Codex owner:`, `Claude owner:`, or `Agy owner:`), the **latest** one wins. When a ticket changes hands, the new executor posts its own owner line.
 2. Otherwise, all `Codex session:` lines must name the same session.
 3. If they name different sessions, `ding` refuses and lists the candidates with their status and latest comment. Pick one by UUID or name.
 
 When a name matches several sessions, or none, `ding` shows the candidates instead of guessing.
 
-A bare UUID is a Codex session unless a Claude Code inbox waiter has run under that id or recorded it as its transcript id. `rename` works on Codex sessions only; `read`, `status` and `info` also read Claude Code sessions, as [below](#read-a-session-read-status-and-info).
+A bare UUID is a Codex session unless an inbox waiter (Claude Code or `agy`) has run under that id or recorded it as its transcript id. `rename` works on Codex sessions and (inside Antigravity Desktop SSH) on `agy:<id>` sessions via `ConversationService/UpdateConversation`; `read`, `status` and `info` also read Claude Code and `agy` sessions (with `agy` sessions enriched with Desktop title, `runState`, and `archived` when `ConversationService` is reachable), as [below](#read-a-session-read-status-and-info).
 
 ## Claude Code executors: `claim` and `inbox`
 
-`ding` cannot push a message into a Claude Code session, so the session pulls. It keeps `ding inbox --wait` running as a background task; when a message arrives, the waiter prints it and exits, and Claude Code wakes the session. The session starts the waiter again at once, then handles what it read; a message that arrives meanwhile wakes it again.
+`ding` cannot push a message into a Claude Code or Antigravity (`agy`) session, so the session pulls. It keeps `ding inbox --wait` running as a background task; when a message arrives, the waiter prints it and exits, and the host wakes the session. The session starts the waiter again at once, then handles what it read; a message that arrives meanwhile wakes it again. A standing role (Claude Code or `agy`) needs no separate waiter: its `ding watch` holds the same listener, so it keeps one background task ([below](#role-holders-role)).
 
 ```bash
-ding claim '#57'            # run by the executor itself, Codex or Claude Code
-ding inbox --wait           # Claude Code: a background task, on its own
+ding claim '#57'            # run by the executor itself: Codex, Claude Code, or agy
+ding inbox --wait           # Claude Code / agy executor: a background task, on its own
 ding inbox                  # print unread messages without waiting
 ding inbox --all            # every message, read or not
 ```
 
-**`claim`** reads the calling session's identity (`CODEX_THREAD_ID`; else `CLAUDE_CODE_HOST_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`) and posts on the ticket a status block saying work has started, the owner line, and the session line. It refuses while another working executor owns the ticket, unless `--replace`. Then it prints the next step: for a Claude Code session, starting the waiter.
+**`claim`** reads the calling session's identity (`CODEX_THREAD_ID`, `CLAUDE_CODE_HOST_SESSION_ID`/`CLAUDE_CODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`) and posts on the ticket a status block saying work has started, the owner line, and the session line. It refuses while another working executor owns the ticket, unless `--replace`, and while a ticket on its [dependency line](#create-a-session-new) is open, unless `--deps-open REASON`. When the session's directory is a git worktree other than the repository's main checkout, `claim` also registers it for the ticket, so [`ding close`](#closing-a-ticket-own-and-close) removes it. Then it prints the next step: for a Claude Code or `agy` session, starting the waiter.
+
+`claim` accepts a bare positive ticket number (`ding claim 57`, normalized to `'#57'`), `'#57'`, `OWNER/REPO#57`, or the issue URL.
 
 **Delivery.** `send`, `relay`, the notifications of `rule` and `review --ticket`, and the exit wake of `launch` reach a Claude Code session by appending to its inbox:
 
 | Outcome | Meaning | Exit |
 | --- | --- | --- |
 | `inbox_queued` | A waiter is running; the session reads the message when the waiter wakes it | 0 |
-| `no_listener` | No waiter is running; the message stays in the inbox for the next `ding inbox --wait`. Do not resend: `ding watch` reports the missing waiter | 3 |
+| `no_listener` | No waiter or watch is running; the message stays in the inbox for the next `ding inbox --wait` or `ding watch`, or for the next holder of a standing role. Do not resend: the orchestrator's `ding watch` reports the missing waiter | 3 |
 
-Any other failure exits 1. `relay` and `rule` treat both outcomes as delivered: the comment is left, the command exits 0, and after `no_listener` it says so on stderr. `--supersede` withdraws the sender's earlier unread messages. A Claude Code session reads its inbox between turns, so `--steer` queues there, and `--interrupt` is refused.
+Any other failure exits 1. Pass `--allow-no-listener` on `ding send` when a durable inbox write with no live waiter is acceptable: `ding` reports `inbox_queued` on stderr and exits 0 while still recording `outcome: "no_listener"` in `sent.jsonl`. `relay` and `rule` treat both outcomes as delivered: the comment is left, the command exits 0, and after `no_listener` it says so on stderr. `--supersede` withdraws the sender's earlier unread messages. A Claude Code session reads its inbox between turns, so `--steer` queues there, and `--interrupt` is refused.
 
 Run the waiter alone: no `&`, no redirection, nothing chained before it, the same as `ding watch`. Only one waiter runs per session; a second exits at once. The waiter marks messages read only after printing them, so a waiter killed in between prints them again rather than losing them.
 
 **Seeing Claude Code executors.** `claim` records the ticket and working directory, and each waiter its transcript id, start, a heartbeat every minute, and its stop. From these, `board` lists a Claude Code session ([below](#see-what-everyone-is-doing-board)) while its waiter runs and for 24 hours after its last activity, `read` prints the last reply in its transcript, and the orchestrator's `ding watch` reports an in-progress executor whose waiter has been gone for `[watch] executor_listener_minutes`. All of this reads files on the host where the session runs.
+
+## Closing a ticket: `own` and `close`
+
+Worktrees and run copies belong to one ticket, so ding keeps a local registry of them (`copies.jsonl`, [below](#files-ding-keeps)) and removes them when the ticket closes. `ding claim` registers the executor's worktree. A tool that makes another copy for a ticket, such as a run snapshot or a scratch folder, registers it:
+
+```bash
+ding own /work/scratch/57 --ticket 57      # an existing directory or worktree, not a symbolic link or a main checkout
+ding close 57 --comment 'Merged in #60.'   # the orchestrator, instead of `gh issue close`
+ding close 57 --dry-run                    # print the plan; change nothing
+```
+
+`close` refuses while a working session owns the ticket, with the same test as `new` and `claim`. Otherwise it closes the issue with `gh` (with `--comment` when given) and then handles each copy registered to that ticket:
+
+- a worktree is removed with `git worktree remove`, never with `--force`, so a worktree with uncommitted or untracked files stays;
+- a registered directory is deleted recursively;
+- a path already gone is dropped from the registry;
+- a path also registered to another ticket stays, for that ticket's close to remove;
+- a symbolic link, a main checkout, or a directory holding the current directory stays.
+
+It prints each copy as `removed`, `kept` with the reason, or `dropped`, and drops what it removed from the registry. It never deletes an unregistered path. If `gh` cannot close the ticket, nothing is removed.
+
+With `[storage]` configured in [`.dkitchen.toml`](#dkitchentoml), `close` also:
+
+- treats built-in disposable untracked noise (`.pytest_cache`, `__pycache__`, symlinks pointing to the main checkout's counterpart) and `[storage] ignore_dirty` patterns as disposable when checking whether a registered worktree is dirty (tracked modifications and other untracked files still keep the worktree);
+- scans `[storage] retention_file` first for `until:` rows referencing `#N` or lines referencing the ticket's scratch directory, prints matching lines on stderr, and skips any referenced scratch directory from the cleanup manifest;
+- inspects `<scratch_root>/<owner>/<repo>/<N>` (namespaced by kitchen repo `owner/repo` and ticket number so repositories sharing a `scratch_root` never collide) and **never deletes it** — instead, if it exists, is not protected/held/in use, and is not referenced by `retention_file`, `close` prints an approval manifest containing `ticket`, `path`, `bytes`, deterministic `manifest_sha256`, and the approval line (`批准清理 / 清单 SHA-256: <sha256> / 目录: <path>`). If `/proc` contains processes that cannot be inspected (e.g. missing ptrace permission), `close` reports `unreadable_procs: N` alongside the manifest rather than claiming no process uses the directory.
 
 ## Rename a session: `rename`
 
@@ -195,7 +233,7 @@ data-cleanup      /work/repo/.wt/issue57  idle    #57    Merged the loader fix. 
 | `HEAD` | The first paragraph of its latest final reply; for a Claude Code session, of the last reply in its transcript |
 | `RUN` | The state of its most recent wrapped job ([states below](#job-states)) |
 
-By default the board shows loaded sessions and sessions with registered jobs in the current Git repo and its worktrees (or the current directory outside Git), and Claude Code sessions there that keep a `ding` inbox: those whose waiter runs, and those active (claimed, waiting, or reading) in the last 24 hours. Claude Code sessions show even when the App Server cannot be reached. Options:
+By default the board shows loaded sessions and sessions with registered jobs in the current Git repo and its worktrees (or the current directory outside Git), and executor inbox sessions there: those whose waiter runs, and those active (claimed, waiting, or reading) in the last 24 hours. Standing role holders without a claimed ticket are omitted from `board` and shown by `ding role` instead. Inbox sessions show even when the App Server cannot be reached. Options:
 
 - `--all` shows every non-archived session in every directory. It is slower.
 - `--status` replaces `HEAD` with the status block from the session's latest issue comment. Otherwise it falls back to the final reply.
@@ -218,6 +256,8 @@ export DING_STATUS_FIELDS='状态,在等,关键数字,下一步'
 ding board --status --status-fields 'State,Blocked by,Next'
 ```
 
+With `[status] close_ok` set, the board marks an open ticket in the `ISSUE` column as `#42 (ready to close)` when its latest designer comment holds that phrase ([below](#ready-to-close)). It reads each shown ticket's comments once, so `--no-issue-lookup` skips it.
+
 `board` only reads. It never restores a session or retries a message.
 
 ### Jobs nobody will be woken for
@@ -237,7 +277,7 @@ What counts:
 - **Outside tmux**, a process must also average at least 10% of one CPU core over its lifetime.
 - Tune both with `--min-age SECONDS` and `--min-cpu PERCENT` (values over 100 are fine for multicore jobs).
 
-Editors, language servers, Codex, Claude, tmux itself, and SSH tunnels are ignored, as is the tmux session named `ssh_tunnel`.
+Editors, language servers, Codex, Claude, Antigravity (`agy`), tmux itself, and SSH tunnels are ignored, as is the tmux session named `ssh_tunnel`.
 
 This is a heuristic. Outside tmux it can miss GPU jobs that use little CPU, and it never looks at GPUs or other machines.
 
@@ -272,7 +312,9 @@ ding send '#42' --from orchestrator --message-file note.md
 printf '%s\n' 'Short note' | ding send '#42' --message -
 ```
 
-`--from NAME` adds a first line `[from NAME]`, so the receiver knows who is talking. Message files are read as UTF-8.
+The message can also be passed as a positional argument, intermixed with flags (`ding send '#42' 'Short note'`, or `ding send --role Designer 'Short note'` when `--role` or `--issue` names the target); it cannot be combined with `--message` or `--message-file`.
+
+`--from NAME` adds a first line `[from NAME]`, so the receiver knows who is talking. Without `--from`, a session that holds exactly one standing role (`ding role take`) sends as that role, to any target; a session that holds none or several sends unnamed, as before. Message files are read as UTF-8.
 
 What happens depends on what the receiver is doing:
 
@@ -287,7 +329,7 @@ Neither `started` nor `queued_behind_active` means the work is done. Look for th
 
 When a new decision replaces what the receiver is busy with, three options change how a busy receiver gets it:
 
-- `--steer` inserts the message into the receiver's current turn (App Server `turn/steer`), so it is read at the model's next step instead of after the turn ends. The result is `steered` (exit 0). Long shell commands are polled every few seconds, so the message usually lands within seconds even mid-command; the receiver may then abandon that command. If the turn ends just before the insertion, the message is queued as usual.
+- `--steer` inserts the message into the receiver's current turn (App Server `turn/steer`), so it is read at the model's next step instead of after the turn ends. The result is `steered` (exit 0). Long shell commands are polled every few seconds, so the message usually lands within seconds even mid-command; the receiver may then abandon that command. If the turn ends just before the insertion, the message is queued as usual. Without `--steer` or `--interrupt`, a `queued_behind_active` send prints a neutral `--steer` hint on stderr.
 - `--supersede` (needs `--from`) first deletes this sender's earlier messages to the same session that are still waiting in its queue, found through the `queued_submission_id`s in the send log. Each deletion is logged as a `superseded` event. Messages from other senders and the user's own queue are left alone.
 - `--interrupt` first stops the current turn, waits for the session to become idle, then starts the message as a new turn. Use it only when the current work is known to be obsolete.
 
@@ -322,6 +364,7 @@ Options:
 - `--message TEXT`, `--message-file PATH`, or `--message -` set your own wake-up text. `--from NAME` works as in `send`.
 - `--progress PATH` names the task's `progress.json` (schema `progress-v1`: `current` stage with `done`/`total`, `rate_per_hour`, `eta`, `updated`). `ding board` then adds a PROGRESS column, such as `answer 120/500 34/h ETA 10-20 05:10`, and marks a running task whose file has not been updated for 10 minutes `STALE 14m`. `ding` only reads the file; the task writes it. The orchestrator's `ding watch` also wakes on a task whose running file has not changed for `[watch] stale_minutes`.
 - `--expect-hours H` records how long you expect the task to take, in the run registry. The orchestrator's `ding watch` wakes once when the task has run longer than `[watch] overrun_factor` (default 1.5) times H, so a job far past its estimate is not left unnoticed. `run` takes the same option.
+- `--no-progress REASON` says the task has no progress file (a download, a one-shot copy). It exempts the `--progress` requirement of `[launch] require` (below) and records the reason in the launch record; it needs a nonempty reason and excludes `--progress`. `launch` only.
 - `--record PATH` writes the job's record somewhere you choose.
 - `--socket PATH` picks the App Server.
 
@@ -340,6 +383,17 @@ Things to know:
 - **If `launch` times out,** creation is unconfirmed. Check `tmux ls` and the record before trying again.
 - `launch` needs `CODEX_THREAD_ID`, which Codex sets in its shells. From anywhere else, use `run`.
 
+### Requiring `--progress` and `--expect-hours`
+
+The stall and overrun wakes of `ding watch` only cover a launch that passed `--progress` or `--expect-hours`. To make a kitchen pass them, list them in `.dkitchen.toml`:
+
+```toml
+[launch]
+require = ["progress", "expect_hours"]
+```
+
+`ding launch` then exits 1 with a message naming the missing flags and starts nothing (no tmux session, no registry row) when a listed flag is absent. A task with no progress file passes `--no-progress REASON` instead of `--progress`; `ding` appends a `no_progress` event with the `reason`, the launch name and the `launch_id` to the launch record, so a later review can count the exemptions. `--expect-hours` has no exemption. The default is an empty list, which requires nothing. `ding run` does not read this key: `launch` is the command a kitchen's executors use to start jobs, and it wraps `run` itself.
+
 ### Optional repository preflight
 
 Configure a command in the repository root's `.dkitchen.toml` to check a launch before its tmux session is created:
@@ -349,6 +403,7 @@ Configure a command in the repository root's `.dkitchen.toml` to check a launch 
 preflight = ["python", "/abs/path/check.py"]
 preflight_timeout = 300  # seconds; default 300
 keep_days = 14           # days a launch log is kept; 0 keeps every log; default 14
+require = []             # flags every launch must carry: "progress", "expect_hours"; default none
 ```
 
 `preflight` is an argv list, executed without a shell in the launch working directory. Its stdout and stderr pass through. It inherits the caller's environment plus:
@@ -422,18 +477,20 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | `ding review --ticket 42 pass\|changes --body-file verdict.md` | Verifier | Posts a verdict on a run stage of ticket #42 and tells its executor. See [Stage verdicts](#stage-verdicts). |
 | `ding review 57 a1b2c3d pass --ticket 42 --body-file review.md` | Reviewer, in a shared code repo | Posts the PR review as a verdict on ticket #42, whose `PR:` line names the PR, and leaves the PR alone. See [A kitchen in its own repo](#a-kitchen-in-its-own-repo). |
 | `ding pr 42 --title T --body-file pr.md --draft`<br>`ding pr 42 --ready 57` | Executor, or a role with `--from` | Opens a PR in the code repo from the current, pushed branch and records `PR: owner/code#N` on ticket #42; `--ready` marks the ticket's PR ready for review. See [A kitchen in its own repo](#a-kitchen-in-its-own-repo). |
+| `ding ticket draft.md --title T [--parent 42] [--show-recent]` | Any role | Opens a ticket in the kitchen repo from the draft, after `check-refs` finds nothing wrong in it (it takes `--ref`, `--root`, `--tolerance`, `--repo`, `--offline`, and opt-in `--show-recent` to print open issues from the last 24h on stderr); a wrong reference is printed and nothing is created. With `--parent 42` the body starts with the `[sessions] parent` line and the ticket is attached to #42 as a sub-issue. Prints the ticket's URL on stdout. |
 | `ding code-issue 42 --title T --body-file issue.md` | Any role | Opens an issue in the code repo and records `Code issue: owner/code#N` on ticket #42. |
+| `ding close 42 [--comment TEXT] [--dry-run]`<br>`ding own PATH --ticket 42` | Orchestrator closes; a tool or executor registers | `close` closes ticket #42 and removes the worktrees and directories registered to it; `own` registers a copy made for the ticket. See [Closing a ticket](#closing-a-ticket-own-and-close). |
 | `ding kitchen`<br>`ding kitchen link CODE_CHECKOUT` | Anyone; once per machine | Prints the kitchen this directory belongs to, its kitchen and code repos, and how it was found; `link`, run in a kitchen repo's checkout, records where the code repo is checked out on this machine. |
 | `ding merge 57 a1b2c3d` | Orchestrator | Merges PR #57 only if its HEAD is still the reviewed `a1b2c3d`, it is open and not a draft, its base is the default branch, and the required checks and the review status pass on that HEAD. Then it confirms the merge and prints the merge commit. |
 | `ding log --item TEXT [--pending TEXT]` | Orchestrator | Posts a signed, UTC-stamped entry to the orchestrator log ticket: one line per `--item`, then the matters waiting for the user. With `[log] issue` set, `--issue N` for any other ticket is refused (use `gh issue comment` for a note on a work ticket, or `ding relay --comment` when its executor should hear it too) unless `--force`. An entry with no items and nothing pending (no `--pending`, or only the configured "none" word) is not posted; `ding` says so on stderr and exits 0. |
 | `ding night open\|show\|close` | Orchestrator opens/closes; any role reads | Records night orders on `[log] issue`, shows the open orders and their link, or closes them. Orders expire at `--until`. Calls no model. |
 | `ding watch [--for NAME]` | A role, in the background | Waits for GitHub activity, prints it as one batch, and exits. `--for NAME` selects requests and explicit handoffs to that role. See [Watches](../kitchen/team/watch.md). |
-| `ding role take NAME`<br>`ding role [NAME]`<br>`ding role NAME --to` | The session taking a role; anyone who needs its holder | `take` records the calling session's id (Claude Code host session id or Codex thread id) as NAME's holder on this host, for this repository, and prints the previous holder. Without NAME it lists every held role; with NAME it prints only the holder's id, and exits 1 when nobody holds it. `--to` prints the address to message the holder at now, for `SendMessage`'s `to`. See [Role holders](#role-holders-role). |
+| `ding role take NAME`<br>`ding role [NAME]`<br>`ding role NAME --to` | The session taking a role; anyone who needs its holder | `take` records the calling session's id (Claude Code session id, Antigravity `agy` conversation id, or Codex thread id) as NAME's holder on this host, for this repository, and prints the previous holder. Without NAME it lists every held role with its waiter status (`waiting`, `no-waiter`, or `codex`); with NAME it prints only the holder's id, and exits 1 when nobody holds it. `--to` prints the `ding send` target (`claude:<id>`, `agy:<id>`, or Codex thread id). See [Role holders](#role-holders-role). |
 | `ding waits [--for NAME] [--minutes N] [--stalled-hours H] [--json]` | Any role | Lists overdue unanswered waits from the latest executor comment on each open ticket, oldest first, then under `stalled:` the lines that name no wait yet have not moved for H hours. Read-only; no model calls or watch state changes. |
-| `ding check [--base REF]` | Executor before hand-over; CI on every PR | Runs the repo checks set in `[check]`, or in the checkout's `pyproject.toml` `[tool.dkitchen.check]`: layout rules on the files added since `--base` (default `origin/main`), then Ruff, import-linter and the repo's own checks on the whole tree, and the guard-change trailer rule. See [Repo checks](#repo-checks). |
+| `ding check [--base REF]` | Executor before hand-over; CI on every PR | Runs the repo checks set in `[check]`, or in the checkout's `pyproject.toml` `[tool.dkitchen.check]`: layout rules on the files added since `--base` (default `origin/main`), then Ruff, import-linter and the repo's own checks on the whole tree, the guard-change trailer rule, and the byte caps on the rule files. See [Repo checks](#repo-checks). |
 | `ding map [FOLDER…]` | Any role | Lists each Python module under the library areas, or the given folders, with the first line of its docstring. |
 | `ding check-refs draft.md` | Verifier | Checks every `file:line` in a draft comment, in backticks or not (a name written right next to it must appear on that line), and every `sha256`, against `origin/main` or `--root DIR`. It also asks GitHub that each `#N` ticket, `PR#N`, issue or PR link, and comment link exists, that a `PR#N` or `/pull/` link is a PR, and that a comment link's comment belongs to the ticket in the link (`--repo` for bare `#N`, `--offline` to skip). It prints how many references of each kind it checked, and lists every wrong one and every one it could not check, also in its JSON line. Exits 1 when something is wrong. Give several drafts to check them one by one: each line then names its file, the JSON lines carry a `draft` key, and the exit status is nonzero (1 for a wrong reference, 2 for an unreadable file) if any draft fails. |
-| `ding rule 42 draft.md [--reply-to LINK_OR_ID] [--notify SESSION \| --no-notify] [--force]`<br>`ding rule 42 body.md --edit-body --base base.md` | Designer | Posts the designer's ruling on ticket #42. Nothing is sent unless the draft's line 1 starts with one of `[rule] signatures`, line 2 with the `[rule] type_label` and one of `[rule] types`, and `check-refs` finds nothing wrong (it takes `--ref`, `--root`, `--tolerance`, `--repo`, `--offline`). With `--reply-to`, it stops and lists the link and first line of every comment that came after the one answered; `--force` posts anyway. Without it, it shows the latest comment's time and first line as a hint. It posts with `gh issue comment` and prints only the comment URL on stdout. Then it sends `[rule] notify` plus the draft's complete stripped first nonempty line with `ding send`: to `--notify SESSION`, a Codex session or a Claude Code executor's inbox, or, when the comment's type is in `[rule] notify_types` (default: the first type), to `'#42'`, the ticket's executor, unless `--no-notify` is given. `--notify` and `--no-notify` exclude each other. If the notification fails, it exits 1, the error says so, and the comment stays. After `no_listener` it exits 0 and says on stderr that the message waits in the executor's inbox. A `SendMessage` address (`uds:`, `bridge:`, `did:`) is not a `ding` session, so `--notify` refuses it before posting; tell those with `SendMessage`, using the printed URL. `--edit-body` replaces the ticket body instead: it stops unless the current body equals the `--base` file (line endings and trailing newlines aside), edits with `gh issue edit`, then reads the body back and fails unless it matches the draft byte for byte, ignoring trailing newlines. The line 1 and 2 check applies to comments only, and a body edit tells someone only with `--notify`. |
+| `ding rule 42 draft.md [--reply-to LINK_OR_ID] [--notify SESSION \| --notify-role ROLE \| --no-notify] [--force]`<br>`ding rule 42 body.md --edit-body --base base.md` | Designer | Posts the designer's ruling on ticket #42. Nothing is sent unless the draft's line 1 starts with one of `[rule] signatures`, line 2 with the `[rule] type_label` and one of `[rule] types`, and `check-refs` finds nothing wrong (it takes `--ref`, `--root`, `--tolerance`, `--repo`, `--offline`). With `--reply-to`, it stops and lists the link and first line of every comment that came after the one answered; `--force` posts anyway. Without it, it shows the latest comment's time and first line as a hint. It posts with `gh issue comment` and prints only the comment URL on stdout. Then it sends `[rule] notify` plus the draft's complete stripped first nonempty line with `ding send`: to `--notify-role ROLE` (resolved via `ding role` before posting), to `--notify SESSION` (a Codex session or a Claude Code / `agy` inbox), or, when the comment's type is in `[rule] notify_types` (default: the first type), to `'#42'`, the ticket's executor, unless `--no-notify` is given. `--notify`, `--notify-role`, and `--no-notify` exclude each other. If the notification fails, it exits 1, the error says so, and the comment stays. After `no_listener` it exits 0 and says on stderr that the message waits in the session's inbox. A `SendMessage` address (`uds:`, `bridge:`, `did:`) is not a `ding` session, so `--notify` refuses it before posting. `--edit-body` replaces the ticket body instead: it stops unless the current body equals the `--base` file (line endings and trailing newlines aside), edits with `gh issue edit`, then reads the body back and fails unless it matches the draft byte for byte, ignoring trailing newlines. The line 1 and 2 check applies to comments only, and a body edit tells someone only with `--notify` or `--notify-role`. |
 
 Every merge checks the repository's current default branch against the PR base. A stacked PR targeting another branch is refused with both branch names; there is no bypass.
 
@@ -495,6 +552,8 @@ PR watches read open PR facts and HEAD check rollups in one paginated GraphQL re
 
 Watch calls `ding board --no-issue-lookup`: only session names matching the configured `[sessions] name` template are attributed to tickets. Other session names remain unattributed, and watch never requests the whole-repository ownership scan. Plain `ding board` retains GitHub owner/candidate attribution for unmatched names. Nonzero board exits, failed GitHub calls, and timeouts, including a re-collect after `--settle`, use the same bounded retry loop. Only `--max-errors` consecutive failed polls stop it with exit 2; its reporting cursor is not advanced. A failed re-collect prints no partial batch and retries from the same cursor.
 
+**Shared GitHub cache, periodic cadence, and rate limits.** Watches on the same host share GitHub REST and PR GraphQL poll responses under `~/.local/state/ding/github/cache/`, so the default `--interval` of 30 seconds costs no quota while nothing changes. `--settle` waits to batch more comments only when comments are the poll's sole wakes; a poll that also finds a PR, finished wait, closable ticket, or stalled or overrun job re-reads the listing once and wakes at once. A fresh entry within `min(0.8 * interval, 60)` seconds is reused without spawning `gh`. Stale entries and post-`--settle` re-collects revalidate with `If-None-Match` ETags so unchanged endpoints return HTTP 304 without spending core quota. The orchestrator watch also persists `last_idle_at` and `last_stale_at` in its state file so restarts skip idle and stale scans whose cadence has not elapsed. When GitHub reports a rate limit, the watch records the reset time under `~/.local/state/ding/github/`, prints one line on stderr, and sleeps until the reset plus 2 to 15 seconds of jitter without counting toward `--max-errors` or advancing its state. The session inbox and role handovers stay active during the sleep. Direct GitHub lookups in `ding send '#N'` and `ding new --issue N` exit 1 and print `GitHub core API rate limited until HH:MMZ` on stderr when rate limited.
+
 A designer or another role can run its own watch:
 
 ```bash
@@ -504,7 +563,7 @@ ding watch --for '总设计（训练）'
 
 Using the orchestrator's name or any of its aliases selects the complete orchestrator watch, including comment collection, stale/idle checks and all backstops, with the same default state file as bare `ding watch`. Other targets use the role watch described below.
 
-Use the role's name or a `review:<NAME>` label target. This mode wakes for executor comments whose waiting-on field names the role, including on awaiting-user tickets, or whose Next field contains a `[watch] handoff` word followed by NAME (by default `hand to NAME`). An executor marked `[status] waiting_on_design` whose waiting field names no role at all (no designer, verifier, orchestrator, executor, user, or alias) wakes the ticket's design owner: the designer named on the first line of the ticket body that starts with `[watch] design_line` (default `Design:`, read up to a `;`, matched through the aliases and width-normalized), or `[roles] designer` when that line is missing or names no designer. A waiting field that names another role wakes only that role. The ticket body is read only for this fallback, once per poll.
+Use the role's name or a `review:<NAME>` label target. This mode wakes for executor comments whose waiting-on field names the role, including on awaiting-user tickets, or whose Next field contains a `[watch] handoff` word followed by NAME (by default `hand to NAME`). An executor marked `[status] waiting_on_design` whose waiting field names no role at all (no designer, verifier, orchestrator, executor, user, or alias) wakes the ticket's design owner: the designer named on the first line of the ticket body that starts with `[watch] design_line` (default `Design:`, read up to a `;`, matched through the aliases and width-normalized), or `[roles] designer` when that line is missing or names no designer. A waiting field that names another role wakes only that role. A ticket whose latest designer comment holds `[status] close_ok` ([below](#ready-to-close)) is skipped by this fallback. The ticket body, and then its comments, are read only for this fallback, once per poll.
 
 Verifier, orchestrator, and user comments wake the role only when they contain `@NAME`, a handoff word followed by NAME, or a line starting with `NAME` followed by the configured separator. Designer comments, including the role's own rulings, never trigger a role watch. A configured `[status] paused` executor never triggers `--for`; the orchestrator treats that status like in progress.
 
@@ -527,13 +586,17 @@ design_answer_minutes = 30
 
 Each alias value must be a nonempty list of nonempty names. Thus `训练设计` also matches `训练设计师`, while a general `总设计` watch does not match a training-designer request.
 
-The orchestrator's watch checks each ticket's latest executor comment for unanswered designer or verifier requests on the idle-check cadence, using the same query as `ding waits`. After `[watch] design_answer_minutes` (default 30), it reports that comment if its waiting field names a designer or verifier, or its state is waiting on design and its waiting field names no role, which counts as a request to the ticket's design owner, as in the role watch. Verifier requests clear when a verifier comment follows; existing designer reminders still clear on a reply from any designer role. The line names the unanswered roles and links to the executor comment. Configured paused requests are excluded. Reported comment IDs remain in `design_reported`, including verifier requests, so restarting does not repeat them. Set the threshold to 0 to disable the backstop; it remains enabled when only idle wakes are disabled. Existing open requests can be reported even when older than `--since`.
+The orchestrator's watch checks each ticket's latest executor comment for unanswered designer or verifier requests on the idle-check cadence, using the same query as `ding waits`. After `[watch] design_answer_minutes` (default 30), it reports that comment if its waiting field names a designer or verifier, or its state is waiting on design and its waiting field names no role, which counts as a request to the ticket's design owner, as in the role watch, unless the ticket's latest designer comment holds `[status] close_ok`. Verifier requests clear when a verifier comment follows; existing designer reminders still clear on a reply from any designer role. The line names the unanswered roles and links to the executor comment. Configured paused requests are excluded. Reported comment IDs remain in `design_reported`, including verifier requests, so restarting does not repeat them. Set the threshold to 0 to disable the backstop; it remains enabled when only idle wakes are disabled. Existing open requests can be reported even when older than `--since`.
 
 The orchestrator's watch also wakes when a ticket that another ticket waits on finishes. It reads the *Waiting on* field of the latest executor status on each open ticket, skipping `none` and any ticket whose status is `[status] paused`, for `#N` references; `PR #N`, a pull URL, and `owner/repo#N` are not tickets, and in a kitchen of its own `#N` always names a kitchen ticket. When #N gets an executor `done` status or is closed, it prints `#M is waiting on #N, which just finished <link>` once for each pair, and the pair stays in `wait_reported`, so a restart does not repeat it and a reopened #N that finishes again wakes no one. A ticket closed as not planned or as a duplicate is reported as `which was closed as not planned` (or `as a duplicate`). A waiter whose latest status is `[status] done` is skipped; `blocked` still fires. A wait posted after #N already finished is not reported by this check. The orchestrator decides whether to relay the result; nothing is sent to #M's executor. The finish is read from the comment and event listings the poll already fetches, so a poll in which nothing finished costs no extra GitHub calls; a finished ticket costs one list of open tickets and one comment read per open ticket, once for each finished ticket (and again after a restart while the finish is still inside the watch window). `--for NAME` watches do not run it.
 
 The orchestrator also reports an unknown-role wait once per executor comment after `[watch] unrouted_wait_minutes` (default 30; 0 disables it), on the idle-check cadence. The latest executor status must be in progress, its waiting field nonempty and not `none`, and no configured role or alias may match. Any newer comment restarts the silence interval; a live `ding run` or tmux job suppresses the reminder, using the same job test as stale checks. Reported IDs persist in `unrouted_reported`.
 
 It also reports a Claude Code executor that has kept no `ding inbox --wait` running for `[watch] executor_listener_minutes` (default 30; 0 disables it), on the same cadence, once per executor comment: without a waiter, messages wait unread and task-exit wakes reach no one. Only sessions that ran `ding claim` on this host are checked, through the ticket the claim recorded; the ticket must be open and not awaiting the user, its latest owner line must name the session, and its latest executor comment must be in progress. The silence counts from the waiter's stop or last heartbeat, or from the claim when no waiter has run. Reported IDs persist in `waiter_reported`.
+
+On the same cadence and threshold, it reports another standing role on Claude Code or `agy` whose inbox has held an unread message for longer than `[watch] executor_listener_minutes` while no watch or waiter reads it, naming the role, its holder, the number of unread messages, and the oldest one's sender. It tells the orchestrator, which asks the user to restart that role's watch or hand the role over; it is reported once per oldest unread message, kept in `role_inbox_reported`. The orchestrator's own inbox is not checked: its watch is what reads it.
+
+<a id="ready-to-close"></a>The orchestrator's watch also wakes when the designer clears an open ticket for closing. Set `[status] close_ok` to the phrase the designer writes when it accepts a result and the orchestrator may close the ticket; it is unset by default, which turns all of this off. A ticket is cleared when its latest comment signed with one of `[rule] signatures` contains the phrase (width-normalized); a later designer comment without it withdraws the clearance, and a comment by anyone else never counts. The watch prints `#N is ready to close: the designer wrote 'PHRASE'` with a link to that comment, once for each such comment, kept in the state file as `close_reported`, so an edit or a restart does not repeat it and a ticket cleared again after a reopening wakes again. It reads the comment listing the poll already fetches, so a poll with no such comment costs no GitHub call; the ticket itself is read once, to see that it is open and not a PR, for each comment not yet reported. Nothing is sent to anyone; the orchestrator decides. `--for NAME` watches do not run it. `ding board` shows the same mark ([above](#see-what-everyone-is-doing-board)).
 
 It reports two things about a running `ding launch` job started in this kitchen's checkout or its code checkout (or a worktree of either), read from the run registry and the job's progress file with no GitHub calls until one is reported. A **stall**: a job launched with `--progress` whose file still says `running` but has not changed for `[watch] stale_minutes` (default 30; 0 disables it; never less than the board's 10-minute STALE mark). It is reported once for each stall: the key is the run and the file's last update time, so a job that moves and then stalls again is reported again. An **overrun**: a job launched with `--expect-hours H` that has run longer than `[watch] overrun_factor` × H (default 1.5; 0 disables it), once for each run. Both lines name the job by its progress file (or its run id without one), the ticket, and the job's last progress line. The ticket is the one whose latest owner line names the launching session, as for the idle check's launched jobs; with none, the line says `no ticket found`. An ended job is never reported, and a job that died hard (progress still `running`, no process) is left to the task-exit wake. The overrun clock starts at each launch, so a relaunched run starts a new one. A progress file with no usable update time is aged by its modification time. If the ticket lookup fails, the job is not reported that poll and is retried on the next. Reported keys persist in `job_stall_reported` and `job_overrun_reported`.
 
@@ -543,18 +606,25 @@ The default state file is `OWNER-REPO.for-NAME.json` under the watch state direc
 
 Terminal comment hints keep the first 100 characters and add `…` when shortened. Watch summaries keep the first 160 characters and PR titles the first 80, also adding `…` when shortened. Notification text, including `{first_line}`, carries the complete stripped first nonempty line.
 
+**Waking on a command.** Some wake conditions belong to one kitchen, such as an idle GPU card while a ticket waits. `[watch] commands` lists commands the kitchen writes for them. A watch runs each command whose `for` names the watched role (`ding watch` is the orchestrator; `--for NAME` matches names and aliases the same way) from the kitchen's checkout, once at start and then every `every_minutes`, with a 120-second timeout and no stdin. A command that prints anything on stdout ends the watch: the batch is that text, with no prefix, so make the script say what it found and what to do. The command's last output is kept in the state file as `command_output`, so the same output does not wake twice in a row, across restarts too; empty output clears it, and the same text after that wakes again. A command that exits nonzero, cannot start, or times out is reported once on stderr (`watch command ... failed: ...`) and retried on its interval; it never ends the watch, and the report repeats only after a run that succeeded. Output printed by a failing command is ignored.
+
 Run `ding watch --help` for the timing options.
 
 ### Role holders: `role`
 
-Session names are not identities: a fork copies the name, and a handover leaves two sessions under it. `ding role take NAME`, run inside the session that takes the role, records that session's id instead. NAME is a standing role, held by one session: the orchestrator, a designer line, or the verifier, by its `[roles]` name or an alias from `[roles.aliases]`. It is stored under its configured name, so `ding role ALIAS` finds the same holder. The executor and the user are refused: executors are one per ticket and found by their claim lines, and the user is not a session. Outside a Claude Code or Codex session it refuses; nobody types an id by hand.
+Session names are not identities: a fork copies the name, and a handover leaves two sessions under it. `ding role take NAME`, run inside the session that takes the role, records that session's id instead (Claude Code session id, Antigravity `agy` conversation id, or Codex thread id). NAME is a standing role, held by one session: the orchestrator, a designer line, or the verifier, by its `[roles]` name or an alias from `[roles.aliases]`. It is stored under its configured name, so `ding role ALIAS` finds the same holder. The executor and the user are refused: executors are one per ticket and found by their claim lines, and the user is not a session. Outside a Claude Code, Antigravity (`agy`), or Codex session it refuses; nobody types an id by hand.
 
-To message a role, send to what `ding role NAME --to` prints, and look it up again for each send. To reply, copy the incoming message's `from`. The id that `ding role NAME` prints stays the holder's identity, for scripts and logs, but the desktop app delivers a `local_…` id only between sessions on the same SSH connection.
+To message a standing role, run `ding send --role NAME --message …`. It looks the holder up on each send and routes through the holder's file inbox for Claude Code and `agy` sessions, or the App Server for Codex; `--from` defaults as in [`send`](#send-a-message-send). `ding read`, `ding status`, `ding info`, and `ding run` also accept `--role NAME`, and `ding rule` accepts `--notify-role NAME`.
 
-- **Claude Code holder.** `--to` reads `~/.claude/sessions/*.json` (under `$CLAUDE_CONFIG_DIR` when set). It keeps the records whose `hostSessionId` (or `sessionId`) is the holder's id, whose process runs, and whose `procStart` equals that process's start time in `/proc/<pid>/stat`, so files left by restarts and reused pids drop out. With exactly one left, it prints `uds:<messagingSocketPath>` once the socket exists. Every session on the host can send to that address. With none, it exits 1 with `NAME is held by ID, but no live Claude Code process has it on this host`. With more than one, it exits 1 and lists them.
-- **Codex holder.** `--to` prints the thread id, which `ding send` takes.
+- **`ding role`** lists every held role with five tab-separated columns: `role`, `kind`, `id`, `status` (`waiting` while a watch or waiter reads a Claude Code / `agy` holder's inbox, else `no-waiter`; `codex` for Codex), and `taken_at`.
+- **`ding role NAME`** prints the holder's bare session id, for scripts and logs.
+- **`ding role NAME --to`** prints the `ding send` target for the holder: `claude:<id>`, `agy:<id>`, or a Codex thread id.
 
-A socket address is good only while its process runs, so never store one in a note or a rule.
+A standing role on Claude Code or `agy` receives these messages through its watch: `ding watch`, run in such a session, holds that session's inbox listener for as long as it runs, checks the inbox every second, while a GitHub poll runs as well as between polls, and when a message arrives prints it, marks it read, and exits 0 without advancing its state, so the GitHub items it had not yet reported come in the next batch; a poll a message cuts short is simply dropped. Messages already waiting when it starts end it at once, and messages that arrive with a GitHub batch are printed after it. While no watch runs, messages wait unread and `ding send` exits 3. When a separate `ding inbox --wait` already holds the listener, the watch leaves the inbox to it and says so on stderr.
+
+`ding role take` hands over what the previous holder's inbox still holds unread: it prints those messages and marks them read, unless the previous holder still holds another role here.
+
+`ding read --role` on an `agy` holder reads Antigravity's internal transcript (`brain/<id>/.system_generated/logs/transcript.jsonl` under its app data directory). That file is not a published interface; when its place or format changes, `read` says it found no reply, and nothing else depends on it.
 
 Records are appended under a lock to `~/.local/state/ding/roles/OWNER-REPO.jsonl` as `{role, kind, id, taken_at, previous}`; the latest record per role wins and earlier ones stay as history. The ids are only valid on this host, and each repository keeps its own file.
 
@@ -572,7 +642,7 @@ For each open ticket, `ding waits` considers only the latest executor comment. I
 
 The threshold defaults to `[watch] design_answer_minutes`; `--minutes` accepts a nonnegative finite number. For `waits`, 0 lists any positive-duration wait, including when the periodic backstop is disabled. `--for NAME` keeps only waits on that role or its aliases. A design-state comment with no role named in its waiting field belongs only to the existing watch fallback, not this list.
 
-Text output is one line per unanswered role, with ticket, role, minutes, summary, and comment URL, oldest first. Empty text output is blank; both empty and nonempty lists exit 0. `--json` emits an array (empty: `[]`) whose objects contain `ticket`, `role`, `minutes`, `summary`, `url`, `comment_id`, and `created_at`. Each object also carries `station`, equal to `role`; it is deprecated and will be removed in 0.7.0. GitHub/query errors exit nonzero rather than returning an empty list.
+Text output is one line per unanswered role, with ticket, role, minutes, summary, and comment URL, oldest first. Empty text output is blank; both empty and nonempty lists exit 0. `--json` emits an array (empty: `[]`) whose objects contain `ticket`, `role`, `minutes`, `summary`, `url`, `comment_id`, and `created_at`. Each object also carries `station`, equal to `role`; it is deprecated and will be removed in 0.7.0. GitHub/query errors exit nonzero rather than returning an empty list. When an unexpired GitHub rate-limit snapshot exists, `ding waits` prints the remaining core API calls and UTC reset time on stderr without changing stdout. It appends the GraphQL budget when an unexpired GraphQL snapshot exists.
 
 **Waits on finished PRs.** The waiting field can name PRs of this repository as `PR #N`, `PRN` (any width of `#`, spaces allowed), or a `/pull/N` link. If every PR it names is merged or closed and belongs to the ticket, the rows for the roles that review and merge it are dropped: the orchestrator, the verifier, and each PR's `review:<NAME>` reviewer. Rows for other roles the same status names, such as the user, stay. A PR belongs to ticket N when its body cites `#N` or the ticket's link, or its head branch contains `issueN`. A finished PR of another ticket is a dependency that is now ready, so the rows stay and the summary ends with `(PR #M merged)` or `(PR #M closed)`. A `PR #N` that GitHub does not know as a PR keeps its rows. The orchestrator's unanswered-request backstop uses the same rule. Waits on an open PR, and waits that name no PR, are listed as before.
 
@@ -627,6 +697,8 @@ ruff = true                         # ruff check and ruff format --check on the 
 imports = true                      # lint-imports with the contracts in pyproject.toml
 commands = [["python", "scripts/check_gpu_ids.py"]]   # the repo's own checks
 rules = "CONTRIBUTING.md#layout"     # printed after `rules in` on a failure; default docs/agents/code.md
+rule_bytes_total = 80000            # cap on the UTF-8 bytes of all rule files together; 0 (default) = off
+rule_bytes_file = 10000             # cap on the UTF-8 bytes of any one rule file; 0 (default) = off
 ```
 
 **Settings in `pyproject.toml`.** A code repo can keep the same table, with the same keys, as `[tool.dkitchen.check]` in its own `pyproject.toml`. `ding check` and `ding map` read it from the checkout being checked, whether or not the machine is linked to a kitchen and with or without any `.dkitchen.toml`, so CI and people who do not use dkitchen need only `pip install dkitchen`. When the kitchen's `[check]` is also set, the `pyproject.toml` table wins and `ding` warns once that `[check]` is ignored. `rules` names the path or URL a failing run points at; set it to the team's own docs, since the kitchen's `docs/agents/code.md` is not in the code repo.
@@ -637,7 +709,7 @@ Paths are relative and inside the repo; a path belongs to one kind only; a file 
 
 | Rule | Fails when an added file … |
 | --- | --- |
-| `root-file` | sits at the top level and is neither one of the usual names (`README*`, `LICENSE*`, `COPYING*`, `NOTICE*`, `CHANGELOG*`, `CONTRIBUTING*`, `CODE_OF_CONDUCT*`, `SECURITY*`, `CITATION*`, `AGENTS.md`, `CLAUDE.md`, `GLOSSARY.md`, `GLOSSARY-MAP.md`, `pyproject.toml`, `setup.py`, `setup.cfg`, `MANIFEST.in`, `requirements*.txt`, `*.lock`, `Makefile`, `Dockerfile`, `environment.yml`, `tox.ini`, `noxfile.py`, `conftest.py`) nor in `root_files` |
+| `root-file` | sits at the top level and is neither one of the usual names (`README*`, `LICENSE*`, `COPYING*`, `NOTICE*`, `CHANGELOG*`, `CONTRIBUTING*`, `CODE_OF_CONDUCT*`, `SECURITY*`, `CITATION*`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `GLOSSARY.md`, `GLOSSARY-MAP.md`, `pyproject.toml`, `setup.py`, `setup.cfg`, `MANIFEST.in`, `requirements*.txt`, `*.lock`, `Makefile`, `Dockerfile`, `environment.yml`, `tox.ini`, `noxfile.py`, `conftest.py`) nor in `root_files` |
 | `top-level-dir` | sits in a top-level folder no area names |
 | `no-area` | sits in a folder an area names part of, outside every area path |
 | `ticket-in-path` | has `issue12`, `ticket-12` or the like in its path (any area but vendor) |
@@ -652,9 +724,13 @@ Vendor areas are never checked.
 
 **Whole-tree tools** run from the repo root: `ruff check` and `ruff format --check` with the vendor and outputs areas excluded, and `lint-imports`, each with the settings in `pyproject.toml`. Each can be switched off in `[check]`, for example until a cleanup ticket lands. A tool that is not installed is a failure, not a skip. Each `commands` entry runs from the repo root with `--base <commit>` appended; a nonzero exit fails the check and its output is shown.
 
-**Guard changes.** When this change touches `[check]` or `[merge]` in `.dkitchen.toml`, `[tool.ruff]`, `[tool.importlinter]` or `[tool.dkitchen.check]` in `pyproject.toml`, a file under `.github/workflows/`, or a file a `commands` entry runs, some commit since `--base` must carry a trailer `Guard-change: #<ticket> <reason>`. Installing the checks, when no check settings were in force on `--base`, is not a guard change; moving settings already in force, such as a kitchen's `[check]`, into `[tool.dkitchen.check]` is one. The trailers found are printed for the reviewer.
+**Guard changes.** When this change touches `[check]` or `[merge]` in `.dkitchen.toml`, `[tool.ruff]`, `[tool.importlinter]` or `[tool.dkitchen.check]` in `pyproject.toml`, a file under `.github/workflows/`, or a file a `commands` entry runs, some commit since `--base` must carry a trailer `Guard-change: #<ticket> <reason>`. Installing the checks, when no check settings were in force on `--base`, is not a guard change; moving settings already in force, such as a kitchen's `[check]`, into `[tool.dkitchen.check]` is one. Raising a rule cap is one too. The trailers found are printed for the reviewer.
 
-`ding check` exits 0 when everything passes, 1 on any problem, and 2 when it cannot run, such as an unknown `--base` or a missing `[check]`. `--json` prints the findings, the guard changes, and the trailers.
+**Guard exits (`guard-exit`).** A change that adds a mechanism also states when it can go: some valid trailer carries an `exit:` clause with text, such as `Guard-change: #12 block version copies; exit: when the generator is vendored`. A change adds a mechanism when it has a `commands` entry that `--base` did not, a check script or workflow file that is new (not merely modified), or `ruff` or `imports` switched from false to true. A change that only modifies, loosens or removes checks needs no exit.
+
+**Rule size (`rule-size`).** The rule files are every file an agent reads as instructions: `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `docs/agents/**/*.md`, `.agents/skills/**/SKILL.md` and `.claude/skills/**/SKILL.md`, read from the kitchen's checkout (the kitchen repo, in a kitchen kept apart from the code repo). `rule_bytes_file` fails any one of them over the cap, and `rule_bytes_total` fails the sum over the cap. The unit is UTF-8 bytes, so text in a non-Latin script counts several bytes a character. Only `docs/agents/improve-kitchen-history.md`, which is read only during improve passes, is left out; there is no exclusion list, because one lets text move instead of being deleted. A rule added retires text of equal size.
+
+`ding check` exits 0 when everything passes, 1 on any problem, and 2 when it cannot run, such as an unknown `--base` or a missing `[check]`. `--json` prints the findings, the guard changes, the additions among them (`added_guards`), the trailers, and `rule_bytes`: each rule file's bytes and the total.
 
 ### .dkitchen.toml
 
@@ -681,6 +757,7 @@ fields = ["Status", "Waiting on", "Key numbers", "Next"]   # first: the state; s
 in_progress = "in progress"
 waiting_on_design = "waiting on design"
 # paused = "paused"                 # optional; no paused word is assumed when absent
+# close_ok = "OK to close"          # optional; a designer comment holding it clears its ticket for closing
 blocked = "blocked"
 done = "done"
 none = "none"                        # a "Waiting on" value that names nobody
@@ -729,7 +806,13 @@ verdict_changes = "Verdict: changes requested"   # line 2 of a failing one; wake
 notify = "#{ticket} {verdict}, see the ticket {url}"   # message to the executor; `{first_line}` is also available
 
 [executor]
-default = "codex"                    # what `ding new` dispatches to: "codex" or "claude"; --executor overrides
+default = "codex"                    # what `ding new` dispatches to: "codex", "claude", or "agy"; --executor overrides
+agy_model = ""                       # optional model ID for `agy` executors (e.g. "gemini-4-neon-high")
+agy_project = ""                     # optional Antigravity Desktop projectId (default: $ANTIGRAVITY_PROJECT_ID)
+agy_fallback = "tmux"                # outside Antigravity Desktop SSH: "tmux" (auto launch agy CLI) or "print"
+
+[launch]                             # `ding launch`
+require = []                         # flags it must be given: "progress", "expect_hours"; [] requires none
 
 [watch]
 idle_minutes = 45                    # 0 disables idle-executor wakes
@@ -740,17 +823,24 @@ stale_minutes = 30                   # 0 disables wakes for a `ding launch --pro
 overrun_factor = 1.5                 # wake once a `ding launch --expect-hours H` job runs past factor x H; 0 disables
 handoff = ["hand to "]               # written right before a role name to hand it work, e.g. ["交"]
 design_line = "Design:"              # a ticket body line naming the designer that owns it, e.g. "设计："
+depends_line = "Depends on:"         # a ticket body line naming the tickets that must close first, e.g. "依赖："; `ding new` and `ding claim` refuse while one is open
+# commands = [{ run = "python scripts/idle_cards.py --minutes 20", every_minutes = 10, for = "Orchestrator" }]   # kitchen-specific wakes; see Watches
 
 [check]                              # repo checks for `ding check` and `ding map`; see Repo checks. Absent by default; a code repo's pyproject.toml [tool.dkitchen.check] wins over it.
 
 [build]                              # notes the build skills keep for each other; `ding` skips this table
+
+[storage]                            # `ding close` storage lifecycle settings
+scratch_root = ""                    # optional absolute path (not `/`, `~`, `$HOME`, or relative); resolves <scratch_root>/<owner>/<repo>/<N> for manifest-only approval (never auto-deleted)
+ignore_dirty = []                    # optional extra untracked paths/globs treated as disposable in dirty worktrees
+retention_file = ""                  # optional retention manifest path; checked first to warn on `until: "#N"` or scratch path references and skip referenced scratch
 ```
 
 Earlier versions named `[roles]` `[stations]`. A file with only `[stations]` still loads, as `[roles]`, and each `ding` command prints `.dkitchen.toml: [stations] is now [roles]; rename the section` on stderr; 0.7.0 drops the old name. A file with both sections is refused.
 
 `[sessions] name` may use `{issue}`, `{name}` (the `--name` text), and `{repo}` (`OWNER/REPO`), with an optional format spec such as `{issue:04d}`. Any other field is an error when the file is read. The `--name` text is filled in as is, so braces in it are kept. `ding new` without `--issue` and `ding rename` use `--name` unchanged.
 
-`[watch] idle_minutes`, `design_answer_minutes`, `unrouted_wait_minutes`, `executor_listener_minutes`, and `stale_minutes` must be nonnegative finite numbers of minutes, and `overrun_factor` 0 (off) or a finite number of at least 1; `design_line` must be one nonempty line, matched width-normalized; unknown `[watch]` keys are errors.
+`[watch] idle_minutes`, `design_answer_minutes`, `unrouted_wait_minutes`, `executor_listener_minutes`, and `stale_minutes` must be nonnegative finite numbers of minutes, and `overrun_factor` 0 (off) or a finite number of at least 1; `design_line` and `depends_line` must each be one nonempty line, matched width-normalized; unknown `[watch]` keys are errors. `commands` is a list of tables; each needs `run` (one command line, split like a shell would but run without one) and `every_minutes` (a positive finite number), and may name the role it wakes in `for` (default the orchestrator); no other keys.
 
 `[rule] signatures` lists the full first-line prefixes accepted as designer signatures by both `ding rule` and `ding watch`. It must be a nonempty list of nonempty strings. `ding rule` matches prefixes verbatim, including spaces; `ding watch` also recognizes width-normalized forms and configured aliases. When omitted, it defaults to `[roles] designer` plus `[roles] separator`.
 
@@ -764,6 +854,8 @@ signatures = ["总设计：", "总设计（训练）："]
 ```
 
 `ding watch` recognizes either prefix as the designer; verifier and orchestrator matching is unchanged. With no list configured, it requires the full default signature, so a line beginning with only the designer's name no longer counts as a designer comment.
+
+`[status] close_ok` must be one nonempty line; absent, the ready-to-close mark, wake and fallback skip are all off.
 
 `ding board --status` also uses `[status] fields`, after `--status-fields` and `DING_STATUS_FIELDS`. A misspelled key is an error, so a typo cannot silently fall back to a default.
 
@@ -819,8 +911,11 @@ Everything lives under `${XDG_STATE_HOME:-~/.local/state}/ding/`, readable only 
 | `launch-records/<id>.jsonl` | Default record for each `launch`: optional `preflight`, then `task_exit` and `notification` events |
 | `launch-records/<id>.message.txt` | The wake-up message for that launch |
 | `launch-records/<name>-<id>.log` | Everything the launch's pane showed; deleted after `[launch] keep_days` |
-| `watch/OWNER-REPO.json` | Where `ding watch` left off |
+| `watch/OWNER-REPO.json` | Where `ding watch` left off, including `last_idle_at` and `last_stale_at` |
+| `github/cache/<hash>.json` | Shared GitHub REST (with ETags) and GraphQL poll cache |
+| `github/rate-limit-<resource>.json` | Latest GitHub rate-limit snapshot per resource, such as `core` or `graphql` |
 | `run-locks/<run id>.lock` | Held while a wrapper is alive; this is how `board` tells `running` from `lost` |
+| `copies.jsonl` | The worktrees and directories each ticket owns: `ticket`, `path`, `kind` (`worktree` or `dir`), `recorded_by`; `close` removes them |
 | `inbox/<session>.jsonl` | A Claude Code session's inbox: `message`, `read`, and `withdrawn` events |
 | `inbox/<session>.lock`, `inbox/<session>.waiter.json` | Held by the live `ding inbox --wait`; and what `claim` and the waiters recorded: ticket, claim time, pid, transcript id, working directory, start, heartbeat, stop |
 

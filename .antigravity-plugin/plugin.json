@@ -1,0 +1,19 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "dkitchen",
+  "displayName": "dkitchen",
+  "version": "0.6.5",
+  "description": "DIY your own multi-agent workflow with Claude Code, Antigravity (agy), and Codex: /setup-dkitchen and the build skills walk you through the roles, house rules, and repo scripts for your repo.",
+  "logo": "docs/assets/dkitchen.png",
+  "author": {
+    "name": "917Dhj",
+    "url": "https://github.com/917Dhj"
+  },
+  "homepage": "https://github.com/917Dhj/dkitchen",
+  "repository": "https://github.com/917Dhj/dkitchen",
+  "suggestedPrompts": [
+    "Run /setup-dkitchen to set up a multi-agent kitchen in this repo",
+    "Run /shift-change to hand over or take over a standing role",
+    "Run /goodnight to collect night orders before going offline"
+  ]
+}
