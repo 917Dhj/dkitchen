@@ -36,6 +36,8 @@ STATUS_FIELDS = "Status,Waiting on,Key numbers,Next"
 SHELL_PROGRAMS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
 NO_LISTENER_EXIT = 3  # `ding send`: queued in a Claude Code inbox that no `ding inbox --wait` reads yet
 MAX_TARGET_CANDIDATES = 20
+SENDMESSAGE_ADDRESS = re.compile(r"^(?:uds|bridge|did):")
+ISSUE_MAP_WORKERS = 4  # bounded concurrent page fetches for open-issue comment scans
 
 
 class AppServerError(ValueError):
@@ -388,7 +390,12 @@ def gh_json(arguments: list[str]):
 
 
 def gh_records(resource: str) -> list[dict]:
-    pages = gh_json(["api", "--paginate", "--slurp", resource])
+    from dkitchen import github
+
+    pages = github.retry_transient(
+        lambda _timeout: gh_json(["api", "--paginate", "--slurp", resource]),
+        max_attempts=2,
+    )
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
         raise ValueError("Malformed gh pagination result.")
     records = [record for page in pages for record in page]
@@ -641,19 +648,128 @@ def issue_session(number: int, path: str | None = None, repo: str | None = None)
         "Candidates:\n" + "\n".join(rows) + "\nSpecify a session UUID or exact session name instead.")
 
 
+def _configured_log_issue(repo: str) -> int | None:
+    try:
+        from dkitchen import config
+
+        loaded = config.load()
+        if loaded.log.issue and loaded.repository().lower() == repo.lower():
+            return loaded.log.issue
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _has_owner_line(comments: list[dict], number: int) -> bool:
+    for comment in comments:
+        if comment.get("issue_url") and int(comment["issue_url"].rsplit("/", 1)[-1]) != number:
+            continue
+        if owner_references(comment.get("body")):
+            return True
+    return False
+
+
+def _fetch_issue_comments_parallel(repo: str, records: list[dict]) -> dict[int, list[dict]]:
+    from dkitchen import github
+
+    def fetch_page(task: tuple[int, int | None]) -> tuple[int, int | None, list[dict]]:
+        number, page = task
+        if page is None:
+            return number, None, gh_records(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        data = github.rest_get(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}", ttl=0.0)
+        if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+            raise ValueError("Malformed gh comments page.")
+        return number, page, data
+
+    def fetch_batch(tasks: list[tuple[int, int | None]], dest: dict[tuple[int, int], list[dict]]) -> None:
+        if not tasks:
+            return
+        if len(tasks) == 1:
+            number, page, data = fetch_page(tasks[0])
+            dest[(number, page or 1)] = data
+            return
+        with ThreadPoolExecutor(max_workers=min(ISSUE_MAP_WORKERS, len(tasks))) as pool:
+            for number, page, data in pool.map(fetch_page, tasks):
+                dest[(number, page or 1)] = data
+
+    # Phase 1: check/fetch the last page of each issue first. If the last page already carries an
+    # owner line, earlier pages cannot override the latest owner and need not be fetched.
+    page_counts: dict[int, int] = {}
+    fetched: dict[tuple[int, int], list[dict]] = {}
+    first_wave: list[tuple[int, int | None]] = []
+    for issue in records:
+        number = issue["number"]
+        total = issue.get("comments")
+        if total == 0:
+            page_counts[number] = 0
+            continue
+        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+            last_page = (total + 99) // 100
+            page_counts[number] = last_page
+            cached = github.cached_issue_comments_page(repo, issue, last_page)
+            if cached is not None:
+                fetched[(number, last_page)] = cached
+            else:
+                first_wave.append((number, last_page))
+        else:
+            page_counts[number] = -1
+            first_wave.append((number, None))
+    fetch_batch(first_wave, fetched)
+
+    # Phase 2: for multi-page issues without an owner line on the last page, fetch pages 1..last-1.
+    second_wave: list[tuple[int, int | None]] = []
+    owner_only_last: set[int] = set()
+    for issue in records:
+        number = issue["number"]
+        last_page = page_counts[number]
+        if last_page <= 1:
+            continue
+        if _has_owner_line(fetched.get((number, last_page), []), number):
+            owner_only_last.add(number)
+            continue
+        for page in range(1, last_page):
+            cached = github.cached_issue_comments_page(repo, issue, page)
+            if cached is not None:
+                fetched[(number, page)] = cached
+            else:
+                second_wave.append((number, page))
+    fetch_batch(second_wave, fetched)
+
+    by_issue: dict[int, list[dict]] = {}
+    for issue in records:
+        number = issue["number"]
+        last_page = page_counts[number]
+        if last_page == 0:
+            by_issue[number] = []
+        elif last_page < 0:
+            by_issue[number] = fetched.get((number, 1), [])
+        elif number in owner_only_last:
+            by_issue[number] = fetched.get((number, last_page), [])
+        else:
+            comments: list[dict] = []
+            for page in range(1, last_page + 1):
+                comments.extend(fetched.get((number, page), []))
+            by_issue[number] = comments
+    return by_issue
+
+
 def issue_map(repo: str | None = None, *, raise_errors: bool = False) -> dict[str, set[int]]:
     try:
         repo = repo or github_repository()
-        issues = gh_records(f"repos/{repo}/issues?state=all&per_page=100")
-        comments = gh_records(f"repos/{repo}/issues/comments?per_page=100")
-        records = {issue["number"]: (issue, []) for issue in issues if "pull_request" not in issue}
-        for comment in comments:
-            number = int(comment["issue_url"].rsplit("/", 1)[-1])
-            if number in records:
-                records[number][1].append(comment)
+        issues = gh_records(f"repos/{repo}/issues?state=open&per_page=100")
+        log_issue = _configured_log_issue(repo)
+        records = [issue for issue in issues
+                   if "pull_request" not in issue and issue.get("number") != log_issue]
+        comments_by_issue = _fetch_issue_comments_parallel(repo, records) if records else {}
         mapping = {}
-        for number, (issue, comments) in records.items():
-            owner, candidates, _ = issue_references(issue, comments)
+        for issue in records:
+            number = issue["number"]
+            raw_comments = comments_by_issue.get(number, [])
+            comments = [comment for comment in raw_comments
+                        if not comment.get("issue_url")
+                        or int(comment["issue_url"].rsplit("/", 1)[-1]) == number]
+            owner, candidate_map, _ = issue_references(issue, comments)
+            candidates = list(candidate_map)
             if owner is not None:
                 try:
                     candidates = [valid_owner(owner)]
@@ -707,6 +823,9 @@ def resolve_target(target: str | None, issue: int | None, path: str | None, *, r
         from dkitchen import config, roles
         return roles.target(role, config.load())
     target = normalize_target(target, issue)
+    if target and SENDMESSAGE_ADDRESS.match(target):
+        raise ValueError(f"{target!r} is a SendMessage address, not a ding target; "
+                         "use --role NAME, claude:<id>, agy:<id>, or '#N'.")
     if target and (inbox.is_target(target) or target.startswith("local_")):
         return inbox.target(target)
     try:
@@ -2440,10 +2559,13 @@ def claim_task(args) -> int:
                          "a Claude Code session (CLAUDE_CODE_SESSION_ID), or an Antigravity session "
                          "(ANTIGRAVITY_CONVERSATION_ID)")
     kind, session_id = caller
-    target = normalize_target(args.ticket, None)
+    raw_ticket = args.ticket.strip() if isinstance(args.ticket, str) else args.ticket
+    if isinstance(raw_ticket, str) and re.fullmatch(r"[1-9][0-9]*", raw_ticket):
+        raw_ticket = f"#{raw_ticket}"
+    target = normalize_target(raw_ticket, None)
     match = re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target or "")
     if not match:
-        raise ValueError("claim takes a ticket: '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
+        raise ValueError("claim takes a ticket: 'NUMBER', '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     repo, number = match[1], int(match[2])
     me = session_id if kind == "codex" else inbox.target(session_id, kind)
     if not args.replace:
@@ -2532,6 +2654,7 @@ def main(argv=None) -> int:
                        help="Minimum age in seconds for the local unwrapped process audit (default: 600)")
     board.add_argument("--min-cpu", type=nonnegative_number, default=10,
                        help="Minimum lifetime CPU percent per core outside tmux panes (default: 10)")
+    send_parser = None
     for action, summary in (("read", "Print a session's latest final reply"),
                             ("status", "Print a session's App Server status as JSON"),
                             ("info", "Print a session's ID, name, working directory, and status as JSON"),
@@ -2545,6 +2668,16 @@ def main(argv=None) -> int:
             sub.add_argument("--no-progress", metavar="REASON",
                              help="The task has no progress file; exempts [launch] require's progress and records why")
             sub.add_argument("name", help="Name of the dedicated ding-NAME tmux session and its first window")
+        elif action == "send":
+            send_parser = sub
+            sub.add_argument("target_or_message", nargs="?", metavar="TARGET",
+                             help="Target (UUID, claude:<id>, agy:<id>, name, '#NUMBER', OWNER/REPO#NUMBER, or URL), or message when --issue/--role is given")
+            sub.add_argument("positional_message", nargs="?", metavar="MESSAGE",
+                             help="Optional message text (alternative to --message / --message-file)")
+            target = sub.add_mutually_exclusive_group()
+            target.add_argument("--issue", type=int, help="Issue's latest owner line, or its unique Codex session")
+            target.add_argument("--role", metavar="NAME",
+                                help="Standing role held by a session (`ding role take NAME`), aliases included")
         else:
             target = sub.add_mutually_exclusive_group(required=True)
             target.add_argument("thread_id", nargs="?", help="Session UUID, claude:<id>, agy:<id>, exact name, '#NUMBER', OWNER/REPO#NUMBER, or GitHub issue/pull URL")
@@ -2558,7 +2691,7 @@ def main(argv=None) -> int:
         if action == "rename":
             sub.add_argument("--name", required=True, help="New session name, preserved exactly as supplied")
         if action in {"send", "run", "launch"}:
-            message = sub.add_mutually_exclusive_group(required=action != "launch")
+            message = sub.add_mutually_exclusive_group(required=action == "run")
             message.add_argument("--message", help="Message text, or '-' to read stdin")
             message.add_argument("--message-file", help="UTF-8 message file")
             sub.add_argument("--from", dest="sender", help="Prefix the message with '[from NAME]' on its own line")
@@ -2583,7 +2716,7 @@ def main(argv=None) -> int:
                               description="Run by the executor itself. Posts `Codex owner:`, `Claude owner:`, or "
                                           "`Agy owner:` with a status block, refusing while another working executor "
                                           "owns the ticket.")
-    sub.add_argument("ticket", help="'#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
+    sub.add_argument("ticket", help="'NUMBER', '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     sub.add_argument("--replace", action="store_true", help="Take over a ticket another working session owns")
     sub.add_argument("--deps-open", metavar="REASON",
                      help="Claim although a ticket on the ticket's dependency line is still open, and put REASON "
@@ -2651,16 +2784,22 @@ def main(argv=None) -> int:
                      help="PR number, reviewed HEAD (full SHA or prefix), and pass or changes; with --ticket, only the verdict")
     sub.add_argument("--ticket", type=int, help="Ticket whose run stage was verified, instead of a PR; with PR SHA, the ticket whose code issues the text may cite")
     sub.add_argument("--body-file", required=True, type=Path, help="UTF-8 review text")
+    sub.add_argument("--repo", help="Target PR repository OWNER/REPO (overrides configured code repo)")
     sub = commands.add_parser("merge", help="Merge a reviewed PR at the reviewed HEAD",
                               description="Merge only at the reviewed HEAD into the default branch. With [merge] review_check set, "
                                           "require that review status on the HEAD. In .dkitchen.toml, [merge] required_checks = [\"ci\"] "
                                           "requires success on that exact HEAD. Default: [] (no check gate). "
                                           "Missing, pending, failed, neutral or skipped checks refuse immediately; "
-                                          "there is no bypass flag. With [merge] refresh = \"CMD {pr} --base {tip}\", CMD then "
+                                          "there is no bypass flag. Refuses PRs or linked tickets carrying [merge] hold_label "
+                                          "(default 'hold-merge') or unacknowledged post-review actionable rulings (--ack-ruling). "
+                                          "With [merge] refresh = \"CMD {pr} --base {tip}\", CMD then "
                                           "runs in the repo root and must validate against {tip}: a nonzero exit refuses, and it runs again (at most 3 times) while the "
                                           "default branch moves.")
     sub.add_argument("pr", type=int, help="PR number")
     sub.add_argument("sha", help="The HEAD that was reviewed (full or prefix)")
+    sub.add_argument("--repo", help="Target PR repository OWNER/REPO (overrides configured code repo)")
+    sub.add_argument("--ack-ruling", action="store_true",
+                     help="Proceed despite post-review actionable rulings on linked ticket(s)")
     sub = commands.add_parser("log", help="Post an entry to the orchestrator log ticket",
                               description="Post a signed, UTC-stamped entry to the orchestrator log ticket. With [log] issue "
                                           "set, --issue N for any other ticket is refused (use `gh issue comment` for a note on "
@@ -2872,7 +3011,32 @@ def main(argv=None) -> int:
         separator = argv.index("--")
         command = argv[separator + 1:]
         argv = argv[:separator]
-    args = parser.parse_args(argv)
+    if argv and argv[0] == "send" and send_parser is not None:
+        args = send_parser.parse_intermixed_args(argv[1:])
+        args.action = "send"
+    else:
+        args = parser.parse_args(argv)
+    if args.action == "send":
+        positionals = [value for value in (args.target_or_message, args.positional_message) if value is not None]
+        has_flag_target = args.issue is not None or args.role is not None
+        if has_flag_target:
+            if len(positionals) > 1:
+                send_parser.error("too many positional arguments for send")
+            args.thread_id = None
+            if len(positionals) == 1:
+                if args.message is not None or args.message_file is not None:
+                    send_parser.error("positional message cannot be combined with --message or --message-file")
+                args.message = positionals[0]
+        else:
+            if not positionals:
+                send_parser.error("send requires a target (TARGET, --issue, or --role)")
+            args.thread_id = positionals[0]
+            if len(positionals) == 2:
+                if args.message is not None or args.message_file is not None:
+                    send_parser.error("positional message cannot be combined with --message or --message-file")
+                args.message = positionals[1]
+        if args.message is None and args.message_file is None:
+            send_parser.error("send requires a message (positional MESSAGE, --message, or --message-file)")
     if args.action == "rename" and not args.name.strip():
         parser.error("--name must contain non-whitespace text")
     if getattr(args, "issue", None) is not None and args.issue <= 0:

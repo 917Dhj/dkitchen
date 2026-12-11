@@ -156,6 +156,8 @@ ding inbox --all            # every message, read or not
 
 **`claim`** reads the calling session's identity (`CODEX_THREAD_ID`, `CLAUDE_CODE_HOST_SESSION_ID`/`CLAUDE_CODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`) and posts on the ticket a status block saying work has started, the owner line, and the session line. It refuses while another working executor owns the ticket, unless `--replace`, and while a ticket on its [dependency line](#create-a-session-new) is open, unless `--deps-open REASON`. When the session's directory is a git worktree other than the repository's main checkout, `claim` also registers it for the ticket, so [`ding close`](#closing-a-ticket-own-and-close) removes it. Then it prints the next step: for a Claude Code or `agy` session, starting the waiter.
 
+`claim` accepts a bare positive ticket number (`ding claim 57`, normalized to `'#57'`), `'#57'`, `OWNER/REPO#57`, or the issue URL.
+
 **Delivery.** `send`, `relay`, the notifications of `rule` and `review --ticket`, and the exit wake of `launch` reach a Claude Code session by appending to its inbox:
 
 | Outcome | Meaning | Exit |
@@ -187,7 +189,13 @@ ding close 57 --dry-run                    # print the plan; change nothing
 - a path also registered to another ticket stays, for that ticket's close to remove;
 - a symbolic link, a main checkout, or a directory holding the current directory stays.
 
-It prints each copy as `removed`, `kept` with the reason, or `dropped`, and drops what it removed from the registry. It never touches a path that is not registered to the ticket. If `gh` cannot close the ticket, nothing is removed.
+It prints each copy as `removed`, `kept` with the reason, or `dropped`, and drops what it removed from the registry. It never deletes an unregistered path. If `gh` cannot close the ticket, nothing is removed.
+
+With `[storage]` configured in [`.dkitchen.toml`](#dkitchentoml), `close` also:
+
+- treats built-in disposable untracked noise (`.pytest_cache`, `__pycache__`, symlinks pointing to the main checkout's counterpart) and `[storage] ignore_dirty` patterns as disposable when checking whether a registered worktree is dirty (tracked modifications and other untracked files still keep the worktree);
+- scans `[storage] retention_file` first for `until:` rows referencing `#N` or lines referencing the ticket's scratch directory, prints matching lines on stderr, and skips any referenced scratch directory from the cleanup manifest;
+- inspects `<scratch_root>/<owner>/<repo>/<N>` (namespaced by kitchen repo `owner/repo` and ticket number so repositories sharing a `scratch_root` never collide) and **never deletes it** — instead, if it exists, is not protected/held/in use, and is not referenced by `retention_file`, `close` prints an approval manifest containing `ticket`, `path`, `bytes`, deterministic `manifest_sha256`, and the approval line (`批准清理 / 清单 SHA-256: <sha256> / 目录: <path>`). If `/proc` contains processes that cannot be inspected (e.g. missing ptrace permission), `close` reports `unreadable_procs: N` alongside the manifest rather than claiming no process uses the directory.
 
 ## Rename a session: `rename`
 
@@ -303,6 +311,8 @@ ding send '#42' --from orchestrator --message 'Stage 2 is approved within the ti
 ding send '#42' --from orchestrator --message-file note.md
 printf '%s\n' 'Short note' | ding send '#42' --message -
 ```
+
+The message can also be passed as a positional argument, intermixed with flags (`ding send '#42' 'Short note'`, or `ding send --role Designer 'Short note'` when `--role` or `--issue` names the target); it cannot be combined with `--message` or `--message-file`.
 
 `--from NAME` adds a first line `[from NAME]`, so the receiver knows who is talking. Without `--from`, a session that holds exactly one standing role (`ding role take`) sends as that role, to any target; a session that holds none or several sends unnamed, as before. Message files are read as UTF-8.
 
@@ -819,6 +829,11 @@ depends_line = "Depends on:"         # a ticket body line naming the tickets tha
 [check]                              # repo checks for `ding check` and `ding map`; see Repo checks. Absent by default; a code repo's pyproject.toml [tool.dkitchen.check] wins over it.
 
 [build]                              # notes the build skills keep for each other; `ding` skips this table
+
+[storage]                            # `ding close` storage lifecycle settings
+scratch_root = ""                    # optional absolute path (not `/`, `~`, `$HOME`, or relative); resolves <scratch_root>/<owner>/<repo>/<N> for manifest-only approval (never auto-deleted)
+ignore_dirty = []                    # optional extra untracked paths/globs treated as disposable in dirty worktrees
+retention_file = ""                  # optional retention manifest path; checked first to warn on `until: "#N"` or scratch path references and skip referenced scratch
 ```
 
 Earlier versions named `[roles]` `[stations]`. A file with only `[stations]` still loads, as `[roles]`, and each `ding` command prints `.dkitchen.toml: [stations] is now [roles]; rename the section` on stderr; 0.7.0 drops the old name. A file with both sections is refused.
