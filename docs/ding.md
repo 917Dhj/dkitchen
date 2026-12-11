@@ -187,7 +187,13 @@ ding close 57 --dry-run                    # print the plan; change nothing
 - a path also registered to another ticket stays, for that ticket's close to remove;
 - a symbolic link, a main checkout, or a directory holding the current directory stays.
 
-It prints each copy as `removed`, `kept` with the reason, or `dropped`, and drops what it removed from the registry. It never touches a path that is not registered to the ticket. If `gh` cannot close the ticket, nothing is removed.
+It prints each copy as `removed`, `kept` with the reason, or `dropped`, and drops what it removed from the registry. It never deletes an unregistered path. If `gh` cannot close the ticket, nothing is removed.
+
+With `[storage]` configured in [`.dkitchen.toml`](#dkitchentoml), `close` also:
+
+- treats built-in disposable untracked noise (`.pytest_cache`, `__pycache__`, symlinks pointing to the main checkout's counterpart) and `[storage] ignore_dirty` patterns as disposable when checking whether a registered worktree is dirty (tracked modifications and other untracked files still keep the worktree);
+- scans `[storage] retention_file` first for `until:` rows referencing `#N` or lines referencing the ticket's scratch directory, prints matching lines on stderr, and skips any referenced scratch directory from the cleanup manifest;
+- inspects `<scratch_root>/<owner>/<repo>/<N>` (namespaced by kitchen repo `owner/repo` and ticket number so repositories sharing a `scratch_root` never collide) and **never deletes it** — instead, if it exists, is not protected/held/in use, and is not referenced by `retention_file`, `close` prints an approval manifest containing `ticket`, `path`, `bytes`, deterministic `manifest_sha256`, and the approval line (`批准清理 / 清单 SHA-256: <sha256> / 目录: <path>`). If `/proc` contains processes that cannot be inspected (e.g. missing ptrace permission), `close` reports `unreadable_procs: N` alongside the manifest rather than claiming no process uses the directory.
 
 ## Rename a session: `rename`
 
@@ -819,6 +825,11 @@ depends_line = "Depends on:"         # a ticket body line naming the tickets tha
 [check]                              # repo checks for `ding check` and `ding map`; see Repo checks. Absent by default; a code repo's pyproject.toml [tool.dkitchen.check] wins over it.
 
 [build]                              # notes the build skills keep for each other; `ding` skips this table
+
+[storage]                            # `ding close` storage lifecycle settings
+scratch_root = ""                    # optional absolute path (not `/`, `~`, `$HOME`, or relative); resolves <scratch_root>/<owner>/<repo>/<N> for manifest-only approval (never auto-deleted)
+ignore_dirty = []                    # optional extra untracked paths/globs treated as disposable in dirty worktrees
+retention_file = ""                  # optional retention manifest path; checked first to warn on `until: "#N"` or scratch path references and skip referenced scratch
 ```
 
 Earlier versions named `[roles]` `[stations]`. A file with only `[stations]` still loads, as `[roles]`, and each `ding` command prints `.dkitchen.toml: [stations] is now [roles]; rename the section` on stderr; 0.7.0 drops the old name. A file with both sections is refused.

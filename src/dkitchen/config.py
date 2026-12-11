@@ -112,15 +112,16 @@ Every key is optional. The defaults match the English templates in kitchen/:
     [build]                              # notes the build skills keep for each other; `ding` skips this table
 
     [storage]                            # `ding close` storage lifecycle settings
-    scratch_root = ""                    # optional directory holding per-ticket scratch/<N> folders to clean on close
+    scratch_root = ""                    # optional absolute directory holding <owner>/<repo>/<N> scratch dirs for cleanup manifest (never auto-deleted)
     ignore_dirty = []                    # optional extra untracked paths/globs treated as disposable in dirty worktrees
-    retention_file = ""                  # optional retention manifest path; warns on `until: "#N"` rows at close
+    retention_file = ""                  # optional retention manifest path; warns and skips scratch on `until: "#N"` or path references
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from pathlib import Path
 import math
+import os
 import re
 import shlex
 import string
@@ -309,6 +310,38 @@ class Storage:
     scratch_root: str = ""
     ignore_dirty: tuple[str, ...] = ()
     retention_file: str = ""
+
+
+def validate_scratch_root(raw: str) -> Path:
+    """Validate a non-empty `[storage] scratch_root` and return its normalized absolute Path."""
+    if raw.startswith("~"):
+        raise ValueError(f"{FILE}: [storage] scratch_root must be an absolute path, not a `~` path: {raw!r}")
+    if "$HOME" in raw or "${HOME}" in raw:
+        raise ValueError(f"{FILE}: [storage] scratch_root must be an absolute path, not `$HOME`: {raw!r}")
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ValueError(f"{FILE}: [storage] scratch_root must be an absolute path: {raw!r}")
+    if ".." in path.parts:
+        raise ValueError(f"{FILE}: [storage] scratch_root must not contain `..`: {raw!r}")
+    norm = Path(os.path.normpath(raw))
+    if norm == Path(norm.anchor):
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot be the filesystem root '/'")
+    try:
+        home_raw = Path(os.path.normpath(str(Path.home())))
+        home_resolved = Path.home().resolve()
+    except RuntimeError:
+        home_raw = home_resolved = None
+    if home_raw is not None and norm in {home_raw, home_resolved}:
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot be the home directory: {raw!r}")
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = norm
+    if resolved == Path(resolved.anchor):
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot resolve to the filesystem root '/'")
+    if home_resolved is not None and resolved == home_resolved:
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot resolve to the home directory: {raw!r}")
+    return norm
 
 
 @dataclass(frozen=True)
@@ -600,9 +633,15 @@ def section(cls, values: object, name: str):
             if not isinstance(value, str) or "\n" in value or "\r" in value:
                 raise ValueError(f"{FILE}: [executor] {key} must be a single-line string")
             value = value.strip()
-        elif key in {"scratch_root", "retention_file"} and cls is Storage:
+        elif key == "scratch_root" and cls is Storage:
             if not isinstance(value, str) or "\n" in value or "\r" in value:
-                raise ValueError(f"{FILE}: [storage] {key} must be a single-line string")
+                raise ValueError(f"{FILE}: [storage] scratch_root must be a single-line string")
+            value = value.strip()
+            if value:
+                validate_scratch_root(value)
+        elif key == "retention_file" and cls is Storage:
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [storage] retention_file must be a single-line string")
             value = value.strip()
         elif key == "ignore_dirty" and cls is Storage:
             if (not isinstance(value, list)

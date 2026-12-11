@@ -5435,7 +5435,7 @@ def test_a_failed_gh_close_removes_nothing(copies_kitchen, monkeypatch, capsys):
     assert "boom" in capsys.readouterr().err and scratch.exists()
 
 
-def test_storage_config_parsing_and_validation(tmp_path):
+def test_storage_config_parsing_and_validation(tmp_path, monkeypatch):
     loaded = settings(tmp_path, 'repo = "o/r"\n[storage]\nscratch_root = "/tmp/scratch"\n'
                                 'ignore_dirty = ["SAGE", "*.tmp"]\nretention_file = "configs/retention.yaml"\n')
     assert loaded.storage.scratch_root == "/tmp/scratch"
@@ -5445,6 +5445,15 @@ def test_storage_config_parsing_and_validation(tmp_path):
         settings(tmp_path, '[storage]\nignore_dirty = "SAGE"\n')
     with pytest.raises(ValueError, match="scratch_root"):
         settings(tmp_path, '[storage]\nscratch_root = 123\n')
+    fake_home = tmp_path / "home-dir"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    symlink_to_root = tmp_path / "root-link"
+    symlink_to_root.symlink_to("/")
+    for bad in ("/", "///", "~", "~/scratch", "$HOME", "$HOME/scratch", "${HOME}/scratch",
+                "relative/scratch", "/tmp/../scratch", str(fake_home), str(symlink_to_root)):
+        with pytest.raises(ValueError, match="scratch_root"):
+            settings(tmp_path, f'[storage]\nscratch_root = "{bad}"\n')
 
 
 def test_close_removes_worktree_with_only_disposable_caches_and_symlinks(copies_kitchen, capsys):
@@ -5465,45 +5474,246 @@ def test_close_removes_worktree_with_only_disposable_caches_and_symlinks(copies_
     assert registered() == []
 
 
-def test_close_cleans_configured_scratch_root_and_respects_dry_run_and_live_pids(copies_kitchen, monkeypatch, capsys):
+def test_close_emits_manifest_only_for_namespaced_scratch_without_deleting(copies_kitchen, monkeypatch, capsys):
     from dkitchen import copies
     scratch_root = copies_kitchen.tmp / "scratch-root"
-    ticket_scratch = scratch_root / "42"
+    ticket_scratch = scratch_root / "example" / "project" / "42"
     (ticket_scratch / "sub").mkdir(parents=True)
-    (ticket_scratch / "sub" / "data.bin").write_text("payload")
+    (ticket_scratch / "sub" / "data.bin").write_text("payload", encoding="utf-8")
+    (ticket_scratch / "extra.txt").write_text("12345", encoding="utf-8")
     (copies_kitchen.main / ".dkitchen.toml").write_text(
         f'repo = "example/project"\n[storage]\nscratch_root = "{scratch_root}"\n', encoding="utf-8")
+
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+    expected_sha = copies.scratch_manifest_sha256("example/project#42", str(ticket_scratch.resolve()), 12)
+
     assert ding.main(["close", "42", "--dry-run"]) == 0
-    assert f"would remove scratch {ticket_scratch}" in capsys.readouterr().out
+    dry_out = capsys.readouterr().out
+    assert "scratch cleanup manifest (not deleted; user approval required):" in dry_out
+    assert "ticket: example/project#42" in dry_out
+    assert f"path: {ticket_scratch.resolve()}" in dry_out
+    assert "bytes: 12" in dry_out
+    assert f"manifest_sha256: {expected_sha}" in dry_out
+    assert f"批准清理 / 清单 SHA-256: {expected_sha} / 目录: {ticket_scratch.resolve()}" in dry_out
     assert ticket_scratch.exists()
 
-    monkeypatch.setattr(copies, "live_pids_using", lambda path: [99999])
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([99999], 2))
     assert ding.main(["close", "42"]) == 0
-    assert "in use by live process(es): 99999" in capsys.readouterr().out
+    busy_out = capsys.readouterr().out
+    assert "in use by live process(es): 99999; unreadable_procs: 2" in busy_out
+    assert "manifest_sha256:" not in busy_out
     assert ticket_scratch.exists()
 
-    monkeypatch.setattr(copies, "live_pids_using", lambda path: [])
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
     assert ding.main(["close", "42"]) == 0
-    assert f"removed scratch {ticket_scratch}" in capsys.readouterr().out
-    assert not ticket_scratch.exists()
+    real_out = capsys.readouterr().out
+    assert f"manifest_sha256: {expected_sha}" in real_out
+    assert "removed scratch" not in real_out
+    assert ticket_scratch.exists()
+    assert (ticket_scratch / "sub" / "data.bin").read_text(encoding="utf-8") == "payload"
 
 
-def test_close_warns_on_retention_file_until_rows_for_closed_ticket(copies_kitchen, capsys):
+def test_close_scratch_repo_ticket_namespacing_prevents_cross_repo_collision(copies_kitchen, monkeypatch, capsys):
+    from dkitchen import copies
+    scratch_root = copies_kitchen.tmp / "shared-scratch"
+    repo_a = scratch_root / "example" / "repo-a" / "42"
+    repo_b = scratch_root / "example" / "repo-b" / "42"
+    flat_legacy = scratch_root / "42"
+    for directory, content in ((repo_a, "aaa"), (repo_b, "bbbbbbbbbb"), (flat_legacy, "legacy")):
+        directory.mkdir(parents=True)
+        (directory / "data.txt").write_text(content, encoding="utf-8")
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/repo-a"\n[storage]\nscratch_root = "{scratch_root}"\n', encoding="utf-8")
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    assert f"path: {repo_a.resolve()}" in out
+    assert "ticket: example/repo-a#42" in out
+    assert "bytes: 3" in out
+    assert str(repo_b.resolve()) not in out
+    assert f"path: {flat_legacy.resolve()}" not in out
+    assert repo_a.exists() and repo_b.exists() and flat_legacy.exists()
+
+
+def test_close_runtime_rejects_invalid_scratch_root_and_skips(copies_kitchen, capsys):
+    from dkitchen import config, copies
+    for bad in ("/", "~", "$HOME/scratch", "relative/path"):
+        cfg = config.Config(
+            root=copies_kitchen.main,
+            repo="example/project",
+            storage=config.Storage(scratch_root=bad),
+        )
+        result = copies._report_scratch_manifest(cfg, "example/project", 42, set(), copies.RetentionCheck())
+        captured = capsys.readouterr()
+        assert result is None
+        assert "skipping scratch manifest" in captured.err
+        assert "manifest_sha256" not in captured.out
+
+
+def test_close_warns_on_retention_file_before_manifest_and_skips_referenced_scratch(copies_kitchen, monkeypatch, capsys):
+    from dkitchen import copies
+    scratch_root = copies_kitchen.tmp / "scratch-root"
+    ticket_scratch = scratch_root / "example" / "project" / "42"
+    ticket_scratch.mkdir(parents=True)
+    (ticket_scratch / "data.bin").write_text("keep-me", encoding="utf-8")
     retention = copies_kitchen.main / "configs" / "retention.yaml"
     retention.parent.mkdir(parents=True)
     retention.write_text(
         "entries:\n"
         "  - path: outputs/run-a\n"
         "    until: '#42 finishes'\n"
+        '  - {"host": "dev", "path": "outputs/run-c", "tier": "甲", "until": "#42 关票"}\n'
         "  - path: outputs/run-b\n"
         "    until: '#420 finishes'\n",
         encoding="utf-8",
     )
     (copies_kitchen.main / ".dkitchen.toml").write_text(
-        'repo = "example/project"\n[storage]\nretention_file = "configs/retention.yaml"\n', encoding="utf-8")
+        f'repo = "example/project"\n[storage]\nscratch_root = "{scratch_root}"\n'
+        'retention_file = "configs/retention.yaml"\n',
+        encoding="utf-8",
+    )
+    order: list[str] = []
+    real_check = copies._check_retention
+    real_report = copies._report_scratch_manifest
+
+    def tracked_check(*args, **kwargs):
+        order.append("retention")
+        return real_check(*args, **kwargs)
+
+    def tracked_report(*args, **kwargs):
+        order.append("scratch")
+        return real_report(*args, **kwargs)
+
+    monkeypatch.setattr(copies, "_check_retention", tracked_check)
+    monkeypatch.setattr(copies, "_report_scratch_manifest", tracked_report)
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+
     assert ding.main(["close", "42", "--dry-run"]) == 0
-    err = capsys.readouterr().err
-    assert "referencing #42:" in err and "until: '#42 finishes'" in err and "#420" not in err
+    captured = capsys.readouterr()
+    assert order == ["retention", "scratch"]
+    assert "referencing #42:" in captured.err
+    assert "until: '#42 finishes'" in captured.err
+    assert '"until": "#42 关票"' in captured.err
+    assert "#420" not in captured.err
+    assert f"skipped scratch {ticket_scratch.resolve()}: referenced by retention file" in captured.out
+    assert "manifest_sha256" not in captured.out
+    assert "批准清理" not in captured.out
+    assert ticket_scratch.exists()
+
+    # Path-only reference (without `until: #42`) also warns and skips scratch.
+    retention.write_text(
+        f"# Source: {ticket_scratch.resolve()}/approved-lists/final.tsv\n"
+        f"# Unrelated: {scratch_root.resolve()}/example/project/420/other.tsv\n",
+        encoding="utf-8",
+    )
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "referencing scratch for #42:" in captured.err
+    assert "approved-lists/final.tsv" in captured.err
+    assert "420/other.tsv" not in captured.err
+    assert f"skipped scratch {ticket_scratch.resolve()}: referenced by retention file" in captured.out
+    assert "manifest_sha256" not in captured.out
+    assert ticket_scratch.exists()
+
+    # Non-matching #420 path reference must not falsely block #42.
+    retention.write_text(f"# Unrelated: {scratch_root.resolve()}/example/project/420/other.tsv\n", encoding="utf-8")
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "manifest_sha256:" in captured.out
+    assert ticket_scratch.exists()
+
+    # Unreadable retention file fails closed: warns and skips scratch manifest.
+    real_read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("denied"))
+                        if self == retention else real_read_text(self, *a, **k))
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "could not read retention file" in captured.err
+    assert f"skipped scratch {ticket_scratch.resolve()}: retention file" in captured.out
+    assert "manifest_sha256" not in captured.out
+    assert ticket_scratch.exists()
+
+
+def test_live_pids_using_reports_unreadable_proc_count_instead_of_zero(copies_kitchen, monkeypatch, capsys):
+    import shutil
+    from dkitchen import copies
+    target = copies_kitchen.tmp / "scratch-root" / "example" / "project" / "42"
+    other = copies_kitchen.tmp / "elsewhere"
+    target.mkdir(parents=True)
+    other.mkdir()
+    (target / "file.bin").write_text("abc", encoding="utf-8")
+
+    fake_proc = copies_kitchen.tmp / "fake-proc"
+    # 1001: cwd inside target
+    (fake_proc / "1001" / "fd").mkdir(parents=True)
+    (fake_proc / "1001" / "cwd").symlink_to(target)
+    # 1002: open fd inside target
+    (fake_proc / "1002" / "fd").mkdir(parents=True)
+    (fake_proc / "1002" / "cwd").symlink_to(other)
+    (fake_proc / "1002" / "fd" / "3").symlink_to(target / "file.bin")
+    # 1003: readable, unrelated
+    (fake_proc / "1003" / "fd").mkdir(parents=True)
+    (fake_proc / "1003" / "cwd").symlink_to(other)
+    (fake_proc / "1003" / "fd" / "0").symlink_to(other)
+    # 1004: both cwd and fd raise PermissionError (counted once)
+    (fake_proc / "1004" / "fd").mkdir(parents=True)
+    (fake_proc / "1004" / "cwd").symlink_to(other)
+    # 1005: cwd readable elsewhere, fd iterdir raises PermissionError (counted once)
+    (fake_proc / "1005" / "fd").mkdir(parents=True)
+    (fake_proc / "1005" / "cwd").symlink_to(other)
+    # 1006: exited mid-scan (FileNotFoundError) — not unreadable
+    (fake_proc / "1006").mkdir(parents=True)
+
+    real_readlink = os.readlink
+    real_iterdir = Path.iterdir
+
+    def fake_readlink(path):
+        s = str(path)
+        if "/1004/cwd" in s:
+            raise PermissionError("ptrace denied")
+        return real_readlink(path)
+
+    def fake_iterdir(self):
+        s = str(self)
+        if s.endswith("/1004/fd") or s.endswith("/1005/fd"):
+            raise PermissionError("ptrace denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+
+    scan = copies.live_pids_using(target, proc_root=fake_proc)
+    assert scan == copies.ProcScan([1001, 1002], 2)
+    assert scan.live_pids == [1001, 1002]
+    assert scan.unreadable_count == 2
+
+    # When only unreadable processes remain, unreadable_count > 0 is reported and surfaced alongside manifest.
+    for pid in ("1001", "1002"):
+        shutil.rmtree(fake_proc / pid)
+    scan_only_unreadable = copies.live_pids_using(target, proc_root=fake_proc)
+    assert scan_only_unreadable == copies.ProcScan([], 2)
+
+    real_live_pids = copies.live_pids_using
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/project"\n[storage]\nscratch_root = "{copies_kitchen.tmp / "scratch-root"}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: scan_only_unreadable)
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "unreadable_procs: 2" in captured.out
+    assert "unreadable_procs: 2" in captured.err
+    assert "0 processes" not in captured.out
+    assert "manifest_sha256:" in captured.out
+    assert target.exists()
+
+    # Unreadable proc_root itself also returns unreadable_count > 0 rather than 0.
+    monkeypatch.setattr(Path, "iterdir", lambda self: (_ for _ in ()).throw(PermissionError("no /proc"))
+                        if self == fake_proc else real_iterdir(self))
+    monkeypatch.setattr(copies, "live_pids_using", real_live_pids)
+    assert copies.live_pids_using(target, proc_root=fake_proc).unreadable_count == 1
 
 
 def _http_response(status: str, headers: dict[str, str], body: str = "") -> str:
