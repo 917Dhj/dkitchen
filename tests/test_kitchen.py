@@ -556,6 +556,594 @@ def test_merge_command_reaches_the_gate(tmp_path, monkeypatch):
     assert calls[1][:3] == ("gh", "pr", "merge")
 
 
+def test_merge_refuses_hold_merge_label_on_pr_or_linked_ticket(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/r"')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    pr_held = json.loads(view()[1]) | {"labels": [{"name": "hold-merge"}]}
+    calls = []
+    monkeypatch.setattr(orchestrate, "call", fake_call([(0, json.dumps(pr_held))], calls))
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "hold label 'hold-merge'" in capsys.readouterr().err
+
+    pr_linked = json.loads(view(body="Closes #42")[1]) | {"labels": []}
+    calls = []
+    gh_router(monkeypatch, [
+        (("api", "repos/o/r", "issues/42"), json.dumps({"labels": [{"name": "hold-merge"}]})),
+        (("api", "repos/o/r"), json.dumps({"default_branch": "main"})),
+        (("pr", "view", "7"), json.dumps(pr_linked)),
+    ], calls)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "linked ticket #42 carries hold label 'hold-merge'" in capsys.readouterr().err
+
+
+def test_merge_refuses_post_review_actionable_ruling_unless_ack_ruling_and_ignores_record(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, CHINESE + '\n[merge]\nreview_check = "review"\n'
+                                '[rule]\nsignatures = ["总工程师："]\ntype_label = "类型"\n'
+                                'types = ["可执行", "建议，待用户决定", "记录"]\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    reviewed_at = "2026-12-07T21:31:31Z"
+    pr_open = json.loads(view(head="abc123", body="Fixes #42")[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", head="abc123", body="Fixes #42")[1]) | {"labels": []}
+    status_payload = json.dumps([{"sha": "abc123", "statuses": [
+        {"context": "review", "state": "success", "target_url": "https://r", "updated_at": reviewed_at}]}])
+
+    def run_merge(comments, extra_argv=()):
+        calls = []
+        pr_views = [json.dumps(pr_open), json.dumps(pr_merged)]
+
+        def fake_gh(cfg, *args):
+            calls.append(args)
+            joined = " ".join(args)
+            if args[:3] == ("gh", "pr", "view"):
+                return SimpleNamespace(returncode=0, stdout=pr_views.pop(0), stderr="")
+            if args == ("gh", "api", "repos/o/r"):
+                return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+            if "check-runs" in joined:
+                return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+            if "commits/abc123/status" in joined:
+                return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+            if "issues/42/comments" in joined:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([comments]), stderr="")
+            if "issues/42" in joined:
+                return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+            if args[:3] == ("gh", "pr", "merge"):
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            pytest.fail(f"unexpected call: {args}")
+
+        monkeypatch.setattr(orchestrate, "call", fake_gh)
+        monkeypatch.setattr(rule, "call", fake_gh)
+        return ding.main(["merge", "7", "abc", *extra_argv]), calls
+
+    actionable_post = {"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/c1",
+                       "body": "总工程师：合入前要改\n类型：可执行\n请补测试"}
+    record_post = {"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/c2",
+                   "body": "总工程师：备注\n类型：记录\n仅供参考"}
+    actionable_pre = {"created_at": "2026-12-07T21:00:00Z", "html_url": "https://r/c0",
+                      "body": "总工程师：早先裁定\n类型：可执行\n已处理"}
+
+    code, calls = run_merge([actionable_post])
+    assert code == 1 and "post-review actionable ruling" in capsys.readouterr().err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    code, calls = run_merge([actionable_post], ("--ack-ruling",))
+    assert code == 0 and any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    code, calls = run_merge([record_post, actionable_pre])
+    assert code == 0 and any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+
+def test_review_and_merge_support_cross_repo_override(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/kitchen"\n[merge]\nreview_check = "review"\n'
+                                'required_checks = ["hca-check"]\nrefresh = "false {pr}"\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    body = tmp_path / "review.md"
+    body.write_text("Looks good.", encoding="utf-8")
+    calls = []
+    sha = "abcdef0123456789"
+    monkeypatch.setattr(orchestrate, "call", fake_call([
+        (0, json.dumps({"headRefOid": sha})),
+        (0, '{"html_url":"https://github.com/o/other/pull/20#issuecomment-1"}'),
+        (0, "{}"),
+    ], calls))
+    assert ding.main(["review", "20", sha[:8], "pass", "--repo", "o/other", "--ticket", "42",
+                      "--body-file", str(body)]) == 0
+    assert calls[0][:6] == ("gh", "pr", "view", "20", "--repo", "o/other")
+    assert calls[1][2] == "repos/o/other/issues/20/comments"
+    assert calls[2][2] == f"repos/o/other/statuses/{sha}"
+
+    pr_open = json.loads(view(head=sha)[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", head=sha)[1]) | {"labels": []}
+    pr_views = [json.dumps(pr_open), json.dumps(pr_merged)]
+    merge_calls = []
+
+    def fake_merge_call(cfg, *args):
+        merge_calls.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=pr_views.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if f"commits/{sha}/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": sha, "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_merge_call)
+    assert ding.main(["merge", "20", sha[:8], "--repo", "o/other"]) == 0
+    err = capsys.readouterr().err
+    assert "skipping [merge] refresh for cross-repo o/other" in err
+    assert any(c[:6] == ("gh", "pr", "merge", "20", "--repo", "o/other") for c in merge_calls)
+
+    assert ding.main(["merge", "20", sha[:8], "--repo", "invalid-repo"]) == 1
+    assert "--repo must look like owner/name" in capsys.readouterr().err
+
+
+def test_linked_tickets_only_matches_explicit_directives_and_ticket_lines():
+    body = (
+        "Summary: see #999, related to #888, follow-up to o/r#777, prefixes #666, references #555.\n"
+        "Ticket #444 explains background; also https://github.com/o/r/issues/333 and Refs PR #222.\n"
+        "Ticket: see #111 for context.\n"
+        "Inline `Closes #101` should be ignored.\n"
+        "```\n"
+        "Fixes #102\n"
+        "票：#103\n"
+        "```\n"
+        "Closes #10. Also mentions #998.\n"
+        "Fixes o/other#20, #21 and https://github.com/a/b/issues/30\n"
+        "Resolves: #40\n"
+        "Refs #50\n"
+        "票：#60\n"
+        "母票：o/kitchen#70\n"
+        "- Ticket: #80, o/other#20\n"
+    )
+    assert orchestrate.linked_tickets(body, "o/target") == [
+        ("o/target", 10),
+        ("o/other", 20),
+        ("o/target", 21),
+        ("a/b", 30),
+        ("o/target", 40),
+        ("o/target", 50),
+        ("o/target", 60),
+        ("o/kitchen", 70),
+        ("o/target", 80),
+    ]
+
+
+def test_merge_ignores_prose_ticket_mentions_and_blocks_explicit_links_including_cross_repo(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/kitchen"')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+
+    # Prose mention of #999 must NOT trigger issue lookup or block merge.
+    pr_prose = json.loads(view(body="See #999 for background; related to o/kitchen#998.")[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", body=pr_prose["body"])[1]) | {"labels": []}
+    pr_views = [json.dumps(pr_prose), json.dumps(pr_merged)]
+    prose_calls = []
+
+    def fake_prose(cfg, *args):
+        prose_calls.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=pr_views.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/kitchen"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call (prose #999 should not be fetched): {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_prose)
+    assert ding.main(["merge", "7", "abc"]) == 0
+    assert any(c[:3] == ("gh", "pr", "merge") for c in prose_calls)
+    capsys.readouterr()
+
+    # Explicit directives and structured ticket lines DO block when the ticket has hold-merge.
+    for body_text in ("Closes #999", "Refs #999", "票：#999", "Ticket: #999", "母票：#999"):
+        pr_linked = json.loads(view(body=body_text)[1]) | {"labels": []}
+        calls = []
+        gh_router(monkeypatch, [
+            (("api", "repos/o/kitchen/issues/999"), json.dumps({"labels": [{"name": "hold-merge"}]})),
+            (("api", "repos/o/kitchen"), json.dumps({"default_branch": "main"})),
+            (("pr", "view", "7"), json.dumps(pr_linked)),
+        ], calls)
+        assert ding.main(["merge", "7", "abc"]) == 1, f"expected block for {body_text!r}"
+        assert "linked ticket #999 carries hold label 'hold-merge'" in capsys.readouterr().err
+        assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    # Cross-repo --repo binds bare #132 to o/other (not o/kitchen), respects explicit o/kitchen#42, and ignores prose #999.
+    pr_cross = json.loads(view(body="Fixes #132.\nRefs o/kitchen#42.\nSee #999 for background.")[1]) | {"labels": []}
+    cross_calls = []
+
+    def fake_cross_hold_other(cfg, *args):
+        cross_calls.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_cross), stderr="")
+        if args == ("gh", "api", "repos/o/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args == ("gh", "api", "repos/o/other/issues/132"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_cross_hold_other)
+    assert ding.main(["merge", "20", "abc", "--repo", "o/other"]) == 1
+    assert "linked ticket o/other#132 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert ("gh", "api", "repos/o/other/issues/132") in cross_calls
+    assert not any("repos/o/kitchen/issues/132" in " ".join(c) for c in cross_calls)
+
+    # When o/other#132 is clean, explicit o/kitchen#42 is still checked in o/kitchen and prose #999 is ignored.
+    cross_calls2 = []
+
+    def fake_cross_hold_kitchen(cfg, *args):
+        cross_calls2.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_cross), stderr="")
+        if args == ("gh", "api", "repos/o/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args == ("gh", "api", "repos/o/other/issues/132"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args == ("gh", "api", "repos/o/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_cross_hold_kitchen)
+    assert ding.main(["merge", "20", "abc", "--repo", "o/other"]) == 1
+    assert "linked ticket o/kitchen#42 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert not any("issues/999" in " ".join(c) for c in cross_calls2)
+
+
+def test_merge_refuses_cleanly_when_linked_ticket_lookup_fails(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/r"\n[merge]\nreview_check = "review"\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    reviewed_at = "2026-12-07T21:31:31Z"
+    pr_open = json.loads(view(head="abc123", body="Closes #42")[1]) | {"labels": []}
+    status_payload = json.dumps([{"sha": "abc123", "statuses": [
+        {"context": "review", "state": "success", "target_url": "https://r", "updated_at": reviewed_at}]}])
+
+    # 1. Issue lookup fails (HTTP 500) -> _check_hold_and_rulings returns refusal without raising, ding merge exits 1.
+    calls = []
+
+    def fake_issue_err(cfg, *args):
+        calls.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if "issues/42" in joined:
+            return SimpleNamespace(returncode=1, stdout="", stderr="gh: Internal Server Error (HTTP 500)")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_issue_err)
+    direct = orchestrate._check_hold_and_rulings(loaded, "o/r", pr_open, reviewed_at)
+    assert direct is not None and "cannot read linked ticket #42" in direct and "HTTP 500" in direct
+
+    assert ding.main(["merge", "7", "abc"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot read linked ticket #42" in err and "HTTP 500" in err and "merge refused" in err
+    assert "cannot read PR #7" not in err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    # 2. Malformed JSON on issue lookup -> refuses cleanly without traceback.
+    monkeypatch.setattr(orchestrate, "call", lambda cfg, *args: (
+        SimpleNamespace(returncode=0, stdout="not-json", stderr="") if "issues/42" in " ".join(args)
+        else fake_issue_err(cfg, *args)
+    ))
+    assert ding.main(["merge", "7", "abc"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot read linked ticket #42" in err and "merge refused" in err
+
+    # 3. Issue lookup succeeds, comments lookup fails -> refuses cleanly without traceback.
+    calls2 = []
+
+    def fake_comments_err(cfg, *args):
+        calls2.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if "issues/42/comments" in joined:
+            return SimpleNamespace(returncode=1, stdout="", stderr="gh: API rate limit exceeded (HTTP 403)")
+        if "issues/42" in joined:
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_comments_err)
+    monkeypatch.setattr(rule, "call", fake_comments_err)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot read comments on linked ticket #42" in err and "HTTP 403" in err and "merge refused" in err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls2)
+
+
+def test_merge_notices_when_post_review_ruling_check_is_skipped(tmp_path, monkeypatch, capsys):
+    pr_open = json.loads(view(head="abc123", body="Closes #42")[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", head="abc123", body="Closes #42")[1]) | {"labels": []}
+    loaded_no_rc = settings(tmp_path, 'repo = "o/r"\n')
+    loaded_rc = settings(tmp_path, 'repo = "o/r"\n[merge]\nreview_check = "review"\n')
+
+    # Case 1: [merge] review_check is not configured -> prints explicit skip notice on stderr.
+    monkeypatch.setattr(config, "load", lambda: loaded_no_rc)
+    views = [json.dumps(pr_open), json.dumps(pr_merged)]
+
+    def fake_no_rc(cfg, *args):
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=views.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args == ("gh", "api", "repos/o/r/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_no_rc)
+    assert ding.main(["merge", "7", "abc"]) == 0
+    err = capsys.readouterr().err
+    assert "post-review ruling check skipped" in err and "review_check" in err
+
+    # Case 2: [merge] review_check is configured, but status has no updated_at/created_at -> prints explicit skip notice.
+    monkeypatch.setattr(config, "load", lambda: loaded_rc)
+    views2 = [json.dumps(pr_open), json.dumps(pr_merged)]
+
+    def fake_no_ts(cfg, *args):
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=views2.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        if args == ("gh", "api", "repos/o/r/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_no_ts)
+    assert ding.main(["merge", "7", "abc"]) == 0
+    err = capsys.readouterr().err
+    assert "post-review ruling check skipped" in err and "updated_at" in err
+
+    # Case 3: With --ack-ruling, skip notice is suppressed since the caller explicitly acknowledged rulings.
+    views3 = [json.dumps(pr_open), json.dumps(pr_merged)]
+    monkeypatch.setattr(orchestrate, "call", lambda cfg, *args: (
+        SimpleNamespace(returncode=0, stdout=views3.pop(0), stderr="") if args[:3] == ("gh", "pr", "view")
+        else fake_no_ts(cfg, *args)
+    ))
+    assert ding.main(["merge", "7", "abc", "--ack-ruling"]) == 0
+    assert "post-review ruling check skipped" not in capsys.readouterr().err
+
+
+def test_repo_override_case_insensitive_same_repo_keeps_gates(tmp_path, monkeypatch, capsys):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    own_dir = tmp_path / "own"
+    own_dir.mkdir()
+    shared_cfg = settings(shared_dir, 'repo = "owner/kitchen"\ncode = "owner/code"\nshared = true\n'
+                                      '[merge]\nreview_check = "review"\n')
+    own_cfg = settings(own_dir, 'repo = "owner/repo"\n[merge]\nreview_check = "review"\n'
+                                'required_checks = ["ci"]\nrefresh = "false {pr}"\n')
+
+    # 1. Shared code repo: --repo with different casing matching config.code_repo() still refuses team merge and
+    #    still requires --ticket on ding review.
+    monkeypatch.setattr(config, "load", lambda: shared_cfg)
+    monkeypatch.setattr(orchestrate, "call", lambda *args: pytest.fail(f"unexpected gh call: {args}"))
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Code"]) == 1
+    assert "the team merges PRs in owner/code" in capsys.readouterr().err
+
+    body_file = tmp_path / "review.md"
+    body_file.write_text("Looks good.", encoding="utf-8")
+    assert ding.main(["review", "7", "abc", "pass", "--repo", "Owner/Code", "--body-file", str(body_file)]) == 1
+    assert "add --ticket N" in capsys.readouterr().err
+
+    # 2. Non-shared repo: --repo with different casing matching config.code_repo() still enforces required_checks
+    #    on merge and still refuses --ticket on review.
+    monkeypatch.setattr(config, "load", lambda: own_cfg)
+    assert ding.main(["review", "7", "abc", "pass", "--repo", "Owner/Repo", "--ticket", "42",
+                      "--body-file", str(body_file)]) == 1
+    assert "drop --ticket" in capsys.readouterr().err
+
+    pr_open = json.loads(view(head="abc123")[1]) | {"labels": []}
+    calls = []
+
+    def fake_missing_ci(cfg, *args):
+        calls.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/repo"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_missing_ci)
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Repo"]) == 1
+    err = capsys.readouterr().err
+    assert "check ci has not finished on abc123 (missing)" in err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    # When ci and review both pass on mixed-case --repo Owner/Repo, [merge] refresh still runs (not skipped).
+    def fake_ci_pass_then_refresh(cfg, *args):
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/repo"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"check_runs": [check_run()]}]), stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        if args == ("gh", "api", "repos/owner/repo/git/ref/heads/main"):
+            return SimpleNamespace(returncode=0, stdout='{"object":{"sha":"t1"}}', stderr="")
+        if args == ("false", "7"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="refresh ran")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_ci_pass_then_refresh)
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Repo"]) == 1
+    err = capsys.readouterr().err
+    assert "refresh exited 1" in err and "skipping [merge] refresh" not in err
+
+
+def test_linked_tickets_binds_ticket_lines_to_kitchen_repo_in_split_kitchen():
+    body = (
+        "票：#42\n"
+        "母票：#43, owner/other#7\n"
+        "- Ticket: #44\n"
+        "Issue: #45\n"
+        "Ticket: #46; Closes #95\n"
+        "Closes #99\n"
+        "Fixes #42\n"
+        "Refs Owner/Kitchen#42, #98\n"
+    )
+    assert orchestrate.linked_tickets(body, "owner/code", kitchen_repo="owner/kitchen") == [
+        ("owner/kitchen", 42),
+        ("owner/kitchen", 43),
+        ("owner/other", 7),
+        ("owner/kitchen", 44),
+        ("owner/kitchen", 45),
+        ("owner/kitchen", 46),
+        ("owner/code", 95),
+        ("owner/code", 99),
+        ("owner/code", 42),
+        ("owner/code", 98),
+    ]
+
+
+def test_merge_split_kitchen_binds_ticket_lines_to_kitchen_repo_and_directives_to_code_repo(
+    tmp_path, monkeypatch, capsys,
+):
+    loaded = settings(tmp_path, 'repo = "owner/kitchen"\ncode = "owner/code"\n'
+                                '[merge]\nreview_check = "review"\n'
+                                '[rule]\nsignatures = ["Designer: "]\ntype_label = "Type"\n'
+                                'types = ["actionable", "record"]\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    reviewed_at = "2026-12-07T21:31:31Z"
+    status_payload = json.dumps([{"sha": "abc123", "statuses": [
+        {"context": "review", "state": "success", "target_url": "https://r", "updated_at": reviewed_at}]}])
+    pr_body = "票：#42\nCloses #99"
+    pr_open = json.loads(view(head="abc123", body=pr_body)[1]) | {"labels": []}
+
+    # 1. Hold label on owner/kitchen#42 blocks merge; owner/code#42 is never queried.
+    calls1 = []
+
+    def fake_kitchen_hold(cfg, *args):
+        calls1.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/code"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_kitchen_hold)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "linked ticket owner/kitchen#42 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert ("gh", "api", "repos/owner/kitchen/issues/42") in calls1
+    assert not any("repos/owner/code/issues/42" in " ".join(c) for c in calls1)
+
+    # 2. With mixed-case same-repo --repo Owner/Code: owner/kitchen#42 is clean, Closes #99 resolves to owner/code#99.
+    calls2 = []
+
+    def fake_code_hold(cfg, *args):
+        calls2.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/code"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args == ("gh", "api", "repos/owner/code/issues/99"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_code_hold)
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Code"]) == 1
+    assert "linked ticket #99 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert ("gh", "api", "repos/owner/kitchen/issues/42") in calls2
+    assert ("gh", "api", "repos/owner/code/issues/99") in calls2
+
+    # 3. Post-review actionable ruling on owner/kitchen#42 is read from kitchen repo and blocks merge.
+    ruling = {"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/c1",
+              "body": "Designer: hold up\nType: actionable\nAdd a test."}
+
+    def fake_kitchen_ruling(cfg, *args):
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/code"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args == ("gh", "api", "repos/owner/code/issues/99"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if "repos/owner/kitchen/issues/42/comments" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([[ruling]]), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_kitchen_ruling)
+    monkeypatch.setattr(rule, "call", fake_kitchen_ruling)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "linked ticket owner/kitchen#42 has 1 post-review actionable ruling" in capsys.readouterr().err
+
+    # 4. Genuinely cross-repo --repo owner/other binds bare Issue: #132 to owner/other (not owner/kitchen).
+    pr_other = json.loads(view(head="abc123", body="Issue: #132\nTicket: owner/kitchen#42")[1]) | {"labels": []}
+    calls4 = []
+
+    def fake_cross_other(cfg, *args):
+        calls4.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_other), stderr="")
+        if args == ("gh", "api", "repos/owner/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/other/issues/132"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_cross_other)
+    assert ding.main(["merge", "20", "abc", "--repo", "owner/other"]) == 1
+    assert "linked ticket owner/other#132 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert not any("repos/owner/kitchen/issues/132" in " ".join(c) for c in calls4)
+
+
 def test_log_needs_a_ticket(tmp_path, capsys):
     args = SimpleNamespace(item=["a"], pending=[], issue=None)
     assert orchestrate.log(args, settings(tmp_path)) == 1
@@ -3266,6 +3854,42 @@ def test_a_wait_on_another_tickets_merged_pr_keeps_its_rows_and_says_so(verifier
     assert row["role"] == "总编排" and row["summary"].endswith("(PR #31 merged)")
 
 
+def test_compound_wait_drops_merged_own_pr_clause_and_keeps_live_clauses(verifier_wait, monkeypatch, capsys):
+    verifier_wait.last["body"] = executor("状态: 阻塞\n在等: 核查审 PR #31；总编排合 PR #32\n关键数字: 0\n下一步: 等")
+    pr_states(monkeypatch, {31: MERGED, 32: {"state": "open", "labels": []}})
+    assert ding.main(["waits", "--json"]) == 0
+    assert [item["role"] for item in json.loads(capsys.readouterr().out)] == ["总编排"]
+
+    verifier_wait.last["body"] = executor("状态: 阻塞\n在等: 核查审 PR #31；总设计确认方案\n关键数字: 0\n下一步: 等")
+    assert ding.main(["waits", "--json"]) == 0
+    assert [item["role"] for item in json.loads(capsys.readouterr().out)] == ["总设计"]
+
+
+def test_waits_flags_unclosed_done_tickets_after_24h_under_stalled(stalled_line, capsys):
+    ticket = stalled_line
+    ticket.pulls = []
+    # 30 hours old: newer than 48h in-progress stalled threshold, older than 24h done threshold.
+    recent_done = "2026-10-27T06:00:00Z"
+    ticket.issues[0]["updated_at"] = recent_done
+    ticket.issues[0]["labels"] = [{"name": "status:done"}]
+    ticket.last.update(created_at=recent_done, updated_at=recent_done,
+                       body=executor("状态: 完成\n在等: 无\n关键数字: 1\n下一步: 关票"))
+    assert ding.main(["waits"]) == 0
+    out = capsys.readouterr().out
+    assert "stalled:" in out and "#26 stalled, not updated for 30 hours: done (unclosed):" in out
+    assert ding.main(["waits", "--json"]) == 0
+    [item] = json.loads(capsys.readouterr().out)
+    assert item["kind"] == "stalled" and item["ticket"] == 26 and item["summary"].startswith("done (unclosed):")
+    # Under 24h is not yet flagged as zombie done.
+    ticket.issues[0]["updated_at"] = "2026-10-28T00:00:00Z"
+    assert ding.main(["waits"]) == 0
+    assert "stalled:" not in capsys.readouterr().out
+    # --stalled-hours 0 disables it too.
+    ticket.issues[0]["updated_at"] = recent_done
+    assert ding.main(["waits", "--stalled-hours", "0"]) == 0
+    assert "stalled:" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("prs, kept", [({31: MERGED}, False), ({31: OTHER}, True)])
 def test_a_finished_pr_also_quiets_the_watch_backstop(verifier_wait, monkeypatch, prs, kept):
     verifier_wait.last["body"] = executor("状态: 进行中\n在等: 核查审 PR #31\n关键数字: 1\n下一步: 等")
@@ -5435,6 +6059,287 @@ def test_a_failed_gh_close_removes_nothing(copies_kitchen, monkeypatch, capsys):
     assert "boom" in capsys.readouterr().err and scratch.exists()
 
 
+def test_storage_config_parsing_and_validation(tmp_path, monkeypatch):
+    loaded = settings(tmp_path, 'repo = "o/r"\n[storage]\nscratch_root = "/tmp/scratch"\n'
+                                'ignore_dirty = ["SAGE", "*.tmp"]\nretention_file = "configs/retention.yaml"\n')
+    assert loaded.storage.scratch_root == "/tmp/scratch"
+    assert loaded.storage.ignore_dirty == ("SAGE", "*.tmp")
+    assert loaded.storage.retention_file == "configs/retention.yaml"
+    with pytest.raises(ValueError, match="ignore_dirty"):
+        settings(tmp_path, '[storage]\nignore_dirty = "SAGE"\n')
+    with pytest.raises(ValueError, match="scratch_root"):
+        settings(tmp_path, '[storage]\nscratch_root = 123\n')
+    fake_home = tmp_path / "home-dir"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    symlink_to_root = tmp_path / "root-link"
+    symlink_to_root.symlink_to("/")
+    for bad in ("/", "///", "~", "~/scratch", "$HOME", "$HOME/scratch", "${HOME}/scratch",
+                "relative/scratch", "/tmp/../scratch", str(fake_home), str(symlink_to_root)):
+        with pytest.raises(ValueError, match="scratch_root"):
+            settings(tmp_path, f'[storage]\nscratch_root = "{bad}"\n')
+
+
+def test_close_removes_worktree_with_only_disposable_caches_and_symlinks(copies_kitchen, capsys):
+    tree = copies_kitchen.worktree("wt-42")
+    (copies_kitchen.main / "SAGE").mkdir()
+    (tree / "SAGE").symlink_to(copies_kitchen.main / "SAGE")
+    (tree / ".pytest_cache" / "v").mkdir(parents=True)
+    (tree / ".pytest_cache" / "v" / "cache").write_text("x")
+    (tree / "__pycache__").mkdir()
+    (tree / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
+    (tree / "custom.tmp").write_text("temp")
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        'repo = "example/project"\n[storage]\nignore_dirty = ["*.tmp"]\n', encoding="utf-8")
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["close", "42"]) == 0
+    assert not tree.exists()
+    assert f"removed worktree {tree}" in capsys.readouterr().out
+    assert registered() == []
+
+
+def test_close_emits_manifest_only_for_namespaced_scratch_without_deleting(copies_kitchen, monkeypatch, capsys):
+    from dkitchen import copies
+    scratch_root = copies_kitchen.tmp / "scratch-root"
+    ticket_scratch = scratch_root / "example" / "project" / "42"
+    (ticket_scratch / "sub").mkdir(parents=True)
+    (ticket_scratch / "sub" / "data.bin").write_text("payload", encoding="utf-8")
+    (ticket_scratch / "extra.txt").write_text("12345", encoding="utf-8")
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/project"\n[storage]\nscratch_root = "{scratch_root}"\n', encoding="utf-8")
+
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+    expected_sha = copies.scratch_manifest_sha256("example/project#42", str(ticket_scratch.resolve()), 12)
+
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    dry_out = capsys.readouterr().out
+    assert "scratch cleanup manifest (not deleted; user approval required):" in dry_out
+    assert "ticket: example/project#42" in dry_out
+    assert f"path: {ticket_scratch.resolve()}" in dry_out
+    assert "bytes: 12" in dry_out
+    assert f"manifest_sha256: {expected_sha}" in dry_out
+    assert f"批准清理 / 清单 SHA-256: {expected_sha} / 目录: {ticket_scratch.resolve()}" in dry_out
+    assert ticket_scratch.exists()
+
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([99999], 2))
+    assert ding.main(["close", "42"]) == 0
+    busy_out = capsys.readouterr().out
+    assert "in use by live process(es): 99999; unreadable_procs: 2" in busy_out
+    assert "manifest_sha256:" not in busy_out
+    assert ticket_scratch.exists()
+
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+    assert ding.main(["close", "42"]) == 0
+    real_out = capsys.readouterr().out
+    assert f"manifest_sha256: {expected_sha}" in real_out
+    assert "removed scratch" not in real_out
+    assert ticket_scratch.exists()
+    assert (ticket_scratch / "sub" / "data.bin").read_text(encoding="utf-8") == "payload"
+
+
+def test_close_scratch_repo_ticket_namespacing_prevents_cross_repo_collision(copies_kitchen, monkeypatch, capsys):
+    from dkitchen import copies
+    scratch_root = copies_kitchen.tmp / "shared-scratch"
+    repo_a = scratch_root / "example" / "repo-a" / "42"
+    repo_b = scratch_root / "example" / "repo-b" / "42"
+    flat_legacy = scratch_root / "42"
+    for directory, content in ((repo_a, "aaa"), (repo_b, "bbbbbbbbbb"), (flat_legacy, "legacy")):
+        directory.mkdir(parents=True)
+        (directory / "data.txt").write_text(content, encoding="utf-8")
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/repo-a"\n[storage]\nscratch_root = "{scratch_root}"\n', encoding="utf-8")
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    assert f"path: {repo_a.resolve()}" in out
+    assert "ticket: example/repo-a#42" in out
+    assert "bytes: 3" in out
+    assert str(repo_b.resolve()) not in out
+    assert f"path: {flat_legacy.resolve()}" not in out
+    assert repo_a.exists() and repo_b.exists() and flat_legacy.exists()
+
+
+def test_close_runtime_rejects_invalid_scratch_root_and_skips(copies_kitchen, capsys):
+    from dkitchen import config, copies
+    for bad in ("/", "~", "$HOME/scratch", "relative/path"):
+        cfg = config.Config(
+            root=copies_kitchen.main,
+            repo="example/project",
+            storage=config.Storage(scratch_root=bad),
+        )
+        result = copies._report_scratch_manifest(cfg, "example/project", 42, set(), copies.RetentionCheck())
+        captured = capsys.readouterr()
+        assert result is None
+        assert "skipping scratch manifest" in captured.err
+        assert "manifest_sha256" not in captured.out
+
+
+def test_close_warns_on_retention_file_before_manifest_and_skips_referenced_scratch(copies_kitchen, monkeypatch, capsys):
+    from dkitchen import copies
+    scratch_root = copies_kitchen.tmp / "scratch-root"
+    ticket_scratch = scratch_root / "example" / "project" / "42"
+    ticket_scratch.mkdir(parents=True)
+    (ticket_scratch / "data.bin").write_text("keep-me", encoding="utf-8")
+    retention = copies_kitchen.main / "configs" / "retention.yaml"
+    retention.parent.mkdir(parents=True)
+    retention.write_text(
+        "entries:\n"
+        "  - path: outputs/run-a\n"
+        "    until: '#42 finishes'\n"
+        '  - {"host": "dev", "path": "outputs/run-c", "tier": "甲", "until": "#42 关票"}\n'
+        "  - path: outputs/run-b\n"
+        "    until: '#420 finishes'\n",
+        encoding="utf-8",
+    )
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/project"\n[storage]\nscratch_root = "{scratch_root}"\n'
+        'retention_file = "configs/retention.yaml"\n',
+        encoding="utf-8",
+    )
+    order: list[str] = []
+    real_check = copies._check_retention
+    real_report = copies._report_scratch_manifest
+
+    def tracked_check(*args, **kwargs):
+        order.append("retention")
+        return real_check(*args, **kwargs)
+
+    def tracked_report(*args, **kwargs):
+        order.append("scratch")
+        return real_report(*args, **kwargs)
+
+    monkeypatch.setattr(copies, "_check_retention", tracked_check)
+    monkeypatch.setattr(copies, "_report_scratch_manifest", tracked_report)
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert order == ["retention", "scratch"]
+    assert "referencing #42:" in captured.err
+    assert "until: '#42 finishes'" in captured.err
+    assert '"until": "#42 关票"' in captured.err
+    assert "#420" not in captured.err
+    assert f"skipped scratch {ticket_scratch.resolve()}: referenced by retention file" in captured.out
+    assert "manifest_sha256" not in captured.out
+    assert "批准清理" not in captured.out
+    assert ticket_scratch.exists()
+
+    # Path-only reference (without `until: #42`) also warns and skips scratch.
+    retention.write_text(
+        f"# Source: {ticket_scratch.resolve()}/approved-lists/final.tsv\n"
+        f"# Unrelated: {scratch_root.resolve()}/example/project/420/other.tsv\n",
+        encoding="utf-8",
+    )
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "referencing scratch for #42:" in captured.err
+    assert "approved-lists/final.tsv" in captured.err
+    assert "420/other.tsv" not in captured.err
+    assert f"skipped scratch {ticket_scratch.resolve()}: referenced by retention file" in captured.out
+    assert "manifest_sha256" not in captured.out
+    assert ticket_scratch.exists()
+
+    # Non-matching #420 path reference must not falsely block #42.
+    retention.write_text(f"# Unrelated: {scratch_root.resolve()}/example/project/420/other.tsv\n", encoding="utf-8")
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "manifest_sha256:" in captured.out
+    assert ticket_scratch.exists()
+
+    # Unreadable retention file fails closed: warns and skips scratch manifest.
+    real_read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("denied"))
+                        if self == retention else real_read_text(self, *a, **k))
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "could not read retention file" in captured.err
+    assert f"skipped scratch {ticket_scratch.resolve()}: retention file" in captured.out
+    assert "manifest_sha256" not in captured.out
+    assert ticket_scratch.exists()
+
+
+def test_live_pids_using_reports_unreadable_proc_count_instead_of_zero(copies_kitchen, monkeypatch, capsys):
+    import shutil
+    from dkitchen import copies
+    target = copies_kitchen.tmp / "scratch-root" / "example" / "project" / "42"
+    other = copies_kitchen.tmp / "elsewhere"
+    target.mkdir(parents=True)
+    other.mkdir()
+    (target / "file.bin").write_text("abc", encoding="utf-8")
+
+    fake_proc = copies_kitchen.tmp / "fake-proc"
+    # 1001: cwd inside target
+    (fake_proc / "1001" / "fd").mkdir(parents=True)
+    (fake_proc / "1001" / "cwd").symlink_to(target)
+    # 1002: open fd inside target
+    (fake_proc / "1002" / "fd").mkdir(parents=True)
+    (fake_proc / "1002" / "cwd").symlink_to(other)
+    (fake_proc / "1002" / "fd" / "3").symlink_to(target / "file.bin")
+    # 1003: readable, unrelated
+    (fake_proc / "1003" / "fd").mkdir(parents=True)
+    (fake_proc / "1003" / "cwd").symlink_to(other)
+    (fake_proc / "1003" / "fd" / "0").symlink_to(other)
+    # 1004: both cwd and fd raise PermissionError (counted once)
+    (fake_proc / "1004" / "fd").mkdir(parents=True)
+    (fake_proc / "1004" / "cwd").symlink_to(other)
+    # 1005: cwd readable elsewhere, fd iterdir raises PermissionError (counted once)
+    (fake_proc / "1005" / "fd").mkdir(parents=True)
+    (fake_proc / "1005" / "cwd").symlink_to(other)
+    # 1006: exited mid-scan (FileNotFoundError) — not unreadable
+    (fake_proc / "1006").mkdir(parents=True)
+
+    real_readlink = os.readlink
+    real_iterdir = Path.iterdir
+
+    def fake_readlink(path):
+        s = str(path)
+        if "/1004/cwd" in s:
+            raise PermissionError("ptrace denied")
+        return real_readlink(path)
+
+    def fake_iterdir(self):
+        s = str(self)
+        if s.endswith("/1004/fd") or s.endswith("/1005/fd"):
+            raise PermissionError("ptrace denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+
+    scan = copies.live_pids_using(target, proc_root=fake_proc)
+    assert scan == copies.ProcScan([1001, 1002], 2)
+    assert scan.live_pids == [1001, 1002]
+    assert scan.unreadable_count == 2
+
+    # When only unreadable processes remain, unreadable_count > 0 is reported and surfaced alongside manifest.
+    for pid in ("1001", "1002"):
+        shutil.rmtree(fake_proc / pid)
+    scan_only_unreadable = copies.live_pids_using(target, proc_root=fake_proc)
+    assert scan_only_unreadable == copies.ProcScan([], 2)
+
+    real_live_pids = copies.live_pids_using
+    (copies_kitchen.main / ".dkitchen.toml").write_text(
+        f'repo = "example/project"\n[storage]\nscratch_root = "{copies_kitchen.tmp / "scratch-root"}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: scan_only_unreadable)
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "unreadable_procs: 2" in captured.out
+    assert "unreadable_procs: 2" in captured.err
+    assert "0 processes" not in captured.out
+    assert "manifest_sha256:" in captured.out
+    assert target.exists()
+
+    # Unreadable proc_root itself also returns unreadable_count > 0 rather than 0.
+    monkeypatch.setattr(Path, "iterdir", lambda self: (_ for _ in ()).throw(PermissionError("no /proc"))
+                        if self == fake_proc else real_iterdir(self))
+    monkeypatch.setattr(copies, "live_pids_using", real_live_pids)
+    assert copies.live_pids_using(target, proc_root=fake_proc).unreadable_count == 1
+
+
 def _http_response(status: str, headers: dict[str, str], body: str = "") -> str:
     head = "\r\n".join(f"{name}: {value}" for name, value in headers.items())
     return f"HTTP/2.0 {status}\n{head}\r\n\r\n{body}"
@@ -5846,6 +6751,66 @@ def test_github_parse_int_unicode_abuse_detection_and_cached_null(monkeypatch):
     assert github.read_cache("null-key", ttl=60.0, now=t0 + 10.0) == github.CacheEntry(
         body=None, etag='"n1"', fresh=True,
     )
+
+
+def test_github_rest_get_retries_transient_tls_timeout_and_reuses_unchanged_comment_page(monkeypatch):
+    t0 = 1_790_000_000.0
+    monkeypatch.setattr(github.time, "sleep", lambda _s: None)
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess([], 1, "", 'Get "https://api.github.com/repos/o/r/issues/1/comments": net/http: TLS handshake timeout\n'),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response("200 OK", {"ETag": '"c1"'}, '[{"id": 1}, {"id": 2}]'),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    path = "repos/o/r/issues/1/comments?per_page=100&page=1"
+    assert github.rest_get(path, ttl=0.0, now=t0) == [{"id": 1}, {"id": 2}]
+    assert len(calls) == 2
+
+    # Unchanged issue updated >60s before validated_at reuses the cached page without HTTP.
+    quiet_issue = {"number": 1, "comments": 2, "updated_at": "2026-01-01T00:00:00Z"}
+    assert github.cached_issue_comments_page("o/r", quiet_issue, 1, now=t0 + 10.0) == [{"id": 1}, {"id": 2}]
+    # Changing comment count or advancing updated_at near validated_at invalidates the shortcut.
+    assert github.cached_issue_comments_page("o/r", {**quiet_issue, "comments": 3}, 1, now=t0 + 10.0) is None
+    recent_iso = datetime.fromtimestamp(t0 - 10.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert github.cached_issue_comments_page("o/r", {**quiet_issue, "updated_at": recent_iso}, 1, now=t0 + 10.0) is None
+
+    # gh_records uses the same transient retry helper and does not retry permanent errors.
+    gh_calls: list[list[str]] = []
+    outcomes = [
+        ValueError("gh failed: net/http: TLS handshake timeout"),
+        [[{"number": 1}]],
+    ]
+
+    def fake_gh_json(arguments):
+        gh_calls.append(list(arguments))
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(ding, "gh_json", fake_gh_json)
+    assert ding.gh_records("repos/o/r/issues?state=open&per_page=100") == [{"number": 1}]
+    assert len(gh_calls) == 2
+
+    gh_calls.clear()
+
+    def fail_404(arguments):
+        gh_calls.append(list(arguments))
+        raise ValueError("gh failed: HTTP 404")
+
+    monkeypatch.setattr(ding, "gh_json", fail_404)
+    with pytest.raises(ValueError, match="HTTP 404"):
+        ding.gh_records("repos/o/r/issues?state=open&per_page=100")
+    assert len(gh_calls) == 1
 
 
 def test_watch_shares_normalized_poll_cache_across_watches_and_revalidates_after_settle(tmp_path, monkeypatch, capsys):

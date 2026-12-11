@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 _STATUS_LINE = re.compile(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s+[^\r\n]*)?$")
 _HEADER_SPLIT = re.compile(r"\r?\n\r?\n")
@@ -31,10 +31,24 @@ _CLI_RATE_LIMIT_PHRASES = (
     "rate_limited",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_TRANSIENT_TRANSPORT_PHRASES = (
+    "tls handshake timeout",
+    "i/o timeout",
+    "connection reset",
+    "unexpected eof",
+    "stream error",
+    "connection refused",
+    "temporary failure in name resolution",
+)
+_REST_ATTEMPT_TIMEOUT = 20.0
+_REST_MAX_ATTEMPTS = 3
+_REST_RETRY_BACKOFF = 0.5
+_UNCHANGED_MARGIN_SECONDS = 60.0
 _FALLBACK_RESET_SECONDS = 60.0
 _CLOCK_SKEW_SECONDS = 5.0
 _CACHE_PRUNE_INTERVAL = 86400.0
 _CACHE_MAX_AGE = 14 * 86400.0
+_T = TypeVar("_T")
 
 
 def _now(now: float | None = None) -> float:
@@ -275,11 +289,8 @@ def is_rate_limit_response(
     return False
 
 
-def read_cache(key: str, *, ttl: float, now: float | None = None) -> CacheEntry | None:
-    """Read a cached entry, or None on cache miss / corrupt payload.
-
-    Stale entries still return their cached body and etag so callers can send If-None-Match.
-    """
+def read_cache_with_timestamp(key: str, *, ttl: float, now: float | None = None) -> tuple[CacheEntry, float] | None:
+    """Like `read_cache`, also returning the cache entry's `validated_at` POSIX timestamp."""
     moment = _now(now)
     data = _read_json_dict(_cache_path(key))
     if data is None or data.get("key") != key or "body" not in data:
@@ -290,7 +301,96 @@ def read_cache(key: str, *, ttl: float, now: float | None = None) -> CacheEntry 
     raw_etag = data.get("etag")
     etag = raw_etag if isinstance(raw_etag, str) and raw_etag else None
     fresh = ttl > 0 and 0 <= moment - validated_at < ttl
-    return CacheEntry(body=data["body"], etag=etag, fresh=fresh)
+    return CacheEntry(body=data["body"], etag=etag, fresh=fresh), validated_at
+
+
+def read_cache(key: str, *, ttl: float, now: float | None = None) -> CacheEntry | None:
+    """Read a cached entry, or None on cache miss / corrupt payload.
+
+    Stale entries still return their cached body and etag so callers can send If-None-Match.
+    """
+    found = read_cache_with_timestamp(key, ttl=ttl, now=now)
+    return None if found is None else found[0]
+
+
+def is_transient_transport_error(stderr: str) -> bool:
+    """Whether a gh CLI failure with no HTTP status looks like a retryable transport drop."""
+    lower = (stderr or "").lower()
+    return any(phrase in lower for phrase in _TRANSIENT_TRANSPORT_PHRASES)
+
+
+def retry_transient(
+    call: Callable[[float], _T],
+    *,
+    timeout: float = 60.0,
+    max_attempts: int = _REST_MAX_ATTEMPTS,
+    attempt_timeout: float | None = None,
+    backoff: float = _REST_RETRY_BACKOFF,
+    should_retry_result: Callable[[_T], bool] | None = None,
+) -> _T:
+    """Run `call(timeout_seconds)`, retrying bounded transient transport errors and timeouts."""
+    deadline = time.monotonic() + timeout
+    for attempt in range(max_attempts):
+        remaining = max(1.0, deadline - time.monotonic())
+        this_timeout = (
+            min(remaining, attempt_timeout)
+            if attempt_timeout is not None and attempt < max_attempts - 1 and timeout > attempt_timeout
+            else remaining
+        )
+        can_retry = attempt < max_attempts - 1
+        try:
+            value = call(this_timeout)
+        except (subprocess.TimeoutExpired, ValueError) as exc:
+            retryable = isinstance(exc, subprocess.TimeoutExpired) or is_transient_transport_error(str(exc))
+            if can_retry and retryable and time.monotonic() < deadline - 1.0:
+                time.sleep(backoff)
+                continue
+            raise
+        if (
+            should_retry_result is not None
+            and should_retry_result(value)
+            and can_retry
+            and time.monotonic() < deadline - 1.0
+        ):
+            time.sleep(backoff)
+            continue
+        return value
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def cached_issue_comments_page(
+    repo: str,
+    issue: dict[str, Any],
+    page: int,
+    *,
+    now: float | None = None,
+) -> list[dict[str, Any]] | None:
+    """Return a disk-cached comment page when `issue` is provably unchanged since it was validated."""
+    number = issue.get("number")
+    total = issue.get("comments")
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        return None
+    if isinstance(total, bool) or not isinstance(total, int) or total <= 0 or page <= 0:
+        return None
+    expected = min(100, total - (page - 1) * 100)
+    if expected <= 0:
+        return None
+    updated = _parse_iso_timestamp(issue.get("updated_at"))
+    if updated is None:
+        return None
+    moment = _now(now)
+    path = f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
+    found = read_cache_with_timestamp(f"rest:{path}", ttl=0.0, now=moment)
+    if found is None:
+        return None
+    entry, validated_at = found
+    if not (updated + _UNCHANGED_MARGIN_SECONDS <= validated_at <= moment + _CLOCK_SKEW_SECONDS):
+        return None
+    if not isinstance(entry.body, list) or len(entry.body) != expected:
+        return None
+    if not all(isinstance(item, dict) for item in entry.body):
+        return None
+    return entry.body
 
 
 def _maybe_prune_cache() -> None:
@@ -563,9 +663,20 @@ def rest_get(
     if entry is not None and entry.etag:
         cmd += ["-H", f"If-None-Match: {entry.etag}"]
     cmd.append(path)
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
 
-    status, headers, body = parse_http_response(result.stdout or "")
+    def _attempt(attempt_timeout: float) -> tuple[subprocess.CompletedProcess[str], int | None, dict[str, str], str]:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=attempt_timeout, check=False)
+        return proc, *parse_http_response(proc.stdout or "")
+
+    result, status, headers, body = retry_transient(
+        _attempt,
+        timeout=timeout,
+        max_attempts=_REST_MAX_ATTEMPTS,
+        attempt_timeout=_REST_ATTEMPT_TIMEOUT,
+        should_retry_result=lambda item: (
+            item[0].returncode != 0 and item[1] is None and is_transient_transport_error(item[0].stderr or "")
+        ),
+    )
     if entry is not None and (status == 304 or (entry.etag is not None and "HTTP 304" in (result.stderr or ""))):
         _record_header_rate_limit(headers, moment, default_resource="core")
         write_cache(key, entry.body, etag=headers.get("etag") or entry.etag, now=moment)

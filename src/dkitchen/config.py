@@ -81,6 +81,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
     review_pass = "Reviewed {sha}: pass"                                 # first line of a passing review
     review_changes = "Reviewed {sha}: changes requested, see below"      # first line of a failing review
     refresh = ""                        # e.g. "scripts/refresh_checks.sh {pr} {tip}": run before merging; nonzero refuses
+    hold_label = "hold-merge"           # PR or linked ticket label that blocks `ding merge` (empty string disables)
     # by = "orchestrator"               # who merges PRs: "orchestrator" (`ding merge`) or "team" (`ding merge` refuses);
     #                                   # default: "team" in a shared code repo, else "orchestrator"
 
@@ -110,12 +111,18 @@ Every key is optional. The defaults match the English templates in kitchen/:
     # A code repo can carry these same keys in its own pyproject.toml [tool.dkitchen.check]; that table wins.
 
     [build]                              # notes the build skills keep for each other; `ding` skips this table
+
+    [storage]                            # `ding close` storage lifecycle settings
+    scratch_root = ""                    # optional absolute directory holding <owner>/<repo>/<N> scratch dirs for cleanup manifest (never auto-deleted)
+    ignore_dirty = []                    # optional extra untracked paths/globs treated as disposable in dirty worktrees
+    retention_file = ""                  # optional retention manifest path; warns and skips scratch on `until: "#N"` or path references
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from pathlib import Path
 import math
+import os
 import re
 import shlex
 import string
@@ -283,6 +290,7 @@ class Merge:
     review_pass: str = "Reviewed {sha}: pass"
     review_changes: str = "Reviewed {sha}: changes requested, see below"
     refresh: str = ""
+    hold_label: str = "hold-merge"
     by: str | None = None
 
     def refresh_argv(self, pr: int, sha: str, tip: str) -> list[str]:
@@ -297,6 +305,45 @@ MERGE_BY = ("orchestrator", "team")
 @dataclass(frozen=True)
 class Outbound:
     user_decision: str = "user decision"
+
+
+@dataclass(frozen=True)
+class Storage:
+    scratch_root: str = ""
+    ignore_dirty: tuple[str, ...] = ()
+    retention_file: str = ""
+
+
+def validate_scratch_root(raw: str) -> Path:
+    """Validate a non-empty `[storage] scratch_root` and return its normalized absolute Path."""
+    if raw.startswith("~"):
+        raise ValueError(f"{FILE}: [storage] scratch_root must be an absolute path, not a `~` path: {raw!r}")
+    if "$HOME" in raw or "${HOME}" in raw:
+        raise ValueError(f"{FILE}: [storage] scratch_root must be an absolute path, not `$HOME`: {raw!r}")
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ValueError(f"{FILE}: [storage] scratch_root must be an absolute path: {raw!r}")
+    if ".." in path.parts:
+        raise ValueError(f"{FILE}: [storage] scratch_root must not contain `..`: {raw!r}")
+    norm = Path(os.path.normpath(raw))
+    if norm == Path(norm.anchor):
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot be the filesystem root '/'")
+    try:
+        home_raw = Path(os.path.normpath(str(Path.home())))
+        home_resolved = Path.home().resolve()
+    except RuntimeError:
+        home_raw = home_resolved = None
+    if home_raw is not None and norm in {home_raw, home_resolved}:
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot be the home directory: {raw!r}")
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = norm
+    if resolved == Path(resolved.anchor):
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot resolve to the filesystem root '/'")
+    if home_resolved is not None and resolved == home_resolved:
+        raise ValueError(f"{FILE}: [storage] scratch_root cannot resolve to the home directory: {raw!r}")
+    return norm
 
 
 @dataclass(frozen=True)
@@ -430,6 +477,7 @@ class Config:
     merge: Merge = Merge()
     review: Review = Review()
     outbound: Outbound = Outbound()
+    storage: Storage = Storage()
     check: Check | None = None
 
     @property
@@ -493,6 +541,10 @@ def section(cls, values: object, name: str):
         elif key == "review_check":
             if not isinstance(value, str) or (value and not value.strip()):
                 raise ValueError(f"{FILE}: [merge] review_check must be a check name or an empty string")
+        elif key == "hold_label":
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [merge] hold_label must be a single-line label name or empty string")
+            value = value.strip()
         elif key == "refresh":
             try:
                 words = shlex.split(value) if isinstance(value, str) and "\n" not in value and "\r" not in value else []
@@ -587,6 +639,22 @@ def section(cls, values: object, name: str):
             if not isinstance(value, str) or "\n" in value or "\r" in value:
                 raise ValueError(f"{FILE}: [executor] {key} must be a single-line string")
             value = value.strip()
+        elif key == "scratch_root" and cls is Storage:
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [storage] scratch_root must be a single-line string")
+            value = value.strip()
+            if value:
+                validate_scratch_root(value)
+        elif key == "retention_file" and cls is Storage:
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [storage] retention_file must be a single-line string")
+            value = value.strip()
+        elif key == "ignore_dirty" and cls is Storage:
+            if (not isinstance(value, list)
+                    or not all(isinstance(item, str) and item.strip() and "\n" not in item and "\r" not in item
+                               for item in value)):
+                raise ValueError(f"{FILE}: [storage] ignore_dirty must be a list of nonempty single-line patterns")
+            value = tuple(item.strip() for item in value)
         elif key == "issue":
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{FILE}: [{name}] issue must be a positive issue number")
@@ -683,7 +751,7 @@ def read(path: Path, root: Path) -> Config:
         raise ValueError(f"{path}: {exc}") from exc
     sections = {"roles": Roles, "status": Status, "labels": Labels, "log": Log, "sessions": Sessions, "relay": Relay,
                 "rule": Rule, "launch": Launch, "executor": Executor, "watch": Watch, "night": Night, "merge": Merge,
-                "review": Review, "outbound": Outbound}
+                "review": Review, "outbound": Outbound, "storage": Storage}
     if "stations" in data:
         if "roles" in data:
             raise ValueError(f"{FILE}: [stations] and [roles] are the same section; keep only [roles]")
