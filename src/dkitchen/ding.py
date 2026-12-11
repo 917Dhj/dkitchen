@@ -597,15 +597,16 @@ def issue_session(number: int, path: str | None = None, repo: str | None = None)
 def issue_map(repo: str | None = None, *, raise_errors: bool = False) -> dict[str, set[int]]:
     try:
         repo = repo or github_repository()
-        issues = gh_records(f"repos/{repo}/issues?state=all&per_page=100")
-        comments = gh_records(f"repos/{repo}/issues/comments?per_page=100")
-        records = {issue["number"]: (issue, []) for issue in issues if "pull_request" not in issue}
-        for comment in comments:
-            number = int(comment["issue_url"].rsplit("/", 1)[-1])
-            if number in records:
-                records[number][1].append(comment)
+        issues = gh_records(f"repos/{repo}/issues?state=open&per_page=100")
+        records = [issue for issue in issues if "pull_request" not in issue]
         mapping = {}
-        for number, (issue, comments) in records.items():
+        for issue in records:
+            number = issue["number"]
+            raw_comments = (gh_records(f"repos/{repo}/issues/{number}/comments?per_page=100")
+                            if issue.get("comments", 1) else [])
+            comments = [comment for comment in raw_comments
+                        if not comment.get("issue_url")
+                        or int(comment["issue_url"].rsplit("/", 1)[-1]) == number]
             owner, candidates, _ = issue_references(issue, comments)
             if owner is not None:
                 try:

@@ -69,6 +69,7 @@ VIEWER: list[str] = []  # the gh login, read once: in a split kitchen, the user'
 COMMAND_TIMEOUT = 120  # seconds a [watch] commands entry may run before it counts as failed
 INBOX_POLL_SECONDS = 1.0  # how often a watch holding its session's inbox looks for peer messages, during polls too
 STALLED_EVERY_HOURS = 24  # the orchestrator's watch reports each stalled item at most once a day
+DONE_STALLED_HOURS = 24  # open tickets marked done untouched for this long appear under stalled:
 WAITER_LOOKBACK_DAYS = 7  # older inbox records are not rechecked; a silent executor was reported long before
 TICKET_NAMED = re.compile(r"(?<![A-Za-z0-9_/#])#([1-9]\d*)(?!\d)")
 RECENT: ContextVar[dict[tuple, object] | None] = ContextVar("RECENT", default=None)
@@ -718,6 +719,47 @@ def finished_prs(waiting: str, ticket: int, config: Config, repo: str,
                             for number, pr in finished.items())
 
 
+def _role_cleared(role: str, done: set[str], config: Config) -> bool:
+    return any(role_variants(role, config) & role_variants(other, config) for other in done)
+
+
+def _pr_wait_status(waiting_text: str, role: str, ticket: int, config: Config, repo: str,
+                    cache: dict[int, dict]) -> tuple[bool, str]:
+    """Whether `role`'s wait is cleared by finished own PRs, and any finished-PR note to keep.
+
+    Semicolon-separated clauses are evaluated independently so a merged own PR in one clause clears
+    its role without being blocked by an open PR in another clause."""
+    clauses = [part.strip() for part in re.split(r"[;；]+", waiting_text) if part.strip()]
+    if len(clauses) <= 1:
+        done, note = finished_prs(waiting_text, ticket, config, repo, cache)
+        return _role_cleared(role, done, config), note
+    role_clauses = [part for part in clauses if named(part, role, config)]
+    if not role_clauses:
+        done, note = finished_prs(waiting_text, ticket, config, repo, cache)
+        return _role_cleared(role, done, config), note
+    code_repo = config.code_repo()
+    notes: list[str] = []
+    any_active = False
+    for clause in role_clauses:
+        if named_prs(clause, code_repo):
+            done, note = finished_prs(clause, ticket, config, repo, cache)
+            if _role_cleared(role, done, config):
+                continue
+            any_active = True
+            if note:
+                notes.append(note)
+        else:
+            done_all, note = finished_prs(waiting_text, ticket, config, repo, cache)
+            if _role_cleared(role, done_all, config):
+                continue
+            any_active = True
+            if note:
+                notes.append(note)
+    if not any_active:
+        return True, ""
+    return False, "; ".join(dict.fromkeys(notes))
+
+
 def unanswered_waits(config: Config, repo: str, minutes: float, skip: set[int], *,
                      roles: list[str] | None = None, design_fallback: bool = False) -> list[dict]:
     names = role_names(config) if roles is None else roles
@@ -759,10 +801,10 @@ def unanswered_waits(config: Config, repo: str, minutes: float, skip: set[int], 
             if elapsed > minutes:
                 waiting = [name for name in names
                            if name not in answered and (waiting_for(comment["body"], name, config) or name in implicit)]
-                done, note = (finished_prs(state_and_waiting(comment["body"], config)[1], issue["number"], config,
-                                           repo, prs) if waiting else (set(), ""))
+                waiting_text = state_and_waiting(comment["body"], config)[1] if waiting else ""
                 for name in waiting:
-                    if not any(role_variants(name, config) & role_variants(other, config) for other in done):
+                    cleared_role, note = _pr_wait_status(waiting_text, name, issue["number"], config, repo, prs)
+                    if not cleared_role:
                         found.append({"ticket": issue["number"], "role": name, "minutes": elapsed,
                                       "summary": summary(comment["body"], config) + (f" ({note})" if note else ""),
                                       "url": comment["html_url"],
@@ -932,24 +974,37 @@ def stalled(config: Config, repo: str, checkout: Path, hours: float, skip: set[i
         if any(pull["updated_at"] >= cutoff for pull in batch) or len(batch) < 100:
             break
         page += 1
+    done_hours = min(hours, DONE_STALLED_HOURS)
+    done_cutoff = stamp(moment - timedelta(hours=done_hours))
+    done_labels = {f"{config.labels.prefix}done", f"{config.labels.prefix}{config.status.done}"}
     candidates = [issue for issue in open_issues(repo)
-                  if "pull_request" not in issue and issue["number"] not in skip and issue["comments"]
-                  and issue["updated_at"] < cutoff
-                  and not any(label["name"] == config.labels.awaiting_user for label in issue["labels"])]
+                  if "pull_request" not in issue and issue["number"] not in skip
+                  and issue["updated_at"] < done_cutoff
+                  and not any(label["name"] == config.labels.awaiting_user for label in issue.get("labels", []))]
     running = running_issues(checkout, config.sessions, repo) | tmux_issues(tmux_panes(), config, repo) if candidates else set()
     for issue in candidates:
         if issue["number"] in running:
             continue
-        last = next((comment for comment in comments_backwards(repo, issue)
-                     if signer(comment["body"], config) == config.roles.executor), None)
-        if last is None:
-            continue
-        state, waiting = state_and_waiting(last["body"], config)
-        if state == config.status.in_progress and (not waiting or waiting.startswith(config.status.none)):
+        has_done_label = any(label["name"] in done_labels for label in issue.get("labels", []))
+        last = (next((comment for comment in comments_backwards(repo, issue)
+                      if signer(comment["body"], config) == config.roles.executor), None)
+                if issue.get("comments") else None)
+        state, waiting = state_and_waiting(last["body"], config) if last is not None else ("", "")
+        if (issue["updated_at"] < cutoff and last is not None
+                and state == config.status.in_progress
+                and (not waiting or waiting.startswith(config.status.none))):
             found.append({"ticket": issue["number"], "pr": False, "kind": "stalled",
                           "role": config.roles.orchestrator, "minutes": age(issue["updated_at"]),
                           "created_at": issue["updated_at"], "url": last["html_url"],
                           "summary": summary(last["body"], config)})
+        elif has_done_label or state == config.status.done:
+            text = f"done (unclosed): {summary(last['body'], config)}" if last is not None else "done (unclosed)"
+            url = (last["html_url"] if last is not None
+                   else issue.get("html_url") or f"https://github.com/{repo}/issues/{issue['number']}")
+            found.append({"ticket": issue["number"], "pr": False, "kind": "stalled",
+                          "role": config.roles.orchestrator, "minutes": age(issue["updated_at"]),
+                          "created_at": issue["updated_at"], "url": url,
+                          "summary": text})
     return sorted(found, key=lambda item: (item["created_at"], item["ticket"]))
 
 
@@ -964,12 +1019,13 @@ def waits(args, config: Config) -> int:
         if args.role is not None:
             names = [name for name in names if role_variants(name, config) & role_variants(args.role, config)]
         minutes = config.watch.design_answer_minutes if args.minutes is None else args.minutes
-        found = unanswered_waits(config, config.repository(), minutes, set(), roles=names) if names else []
-        found += [item for item in pr_waits(config, config.code_repo(), set())
+        skip = {config.log.issue} if config.log.issue else set()
+        found = unanswered_waits(config, config.repository(), minutes, skip, roles=names) if names else []
+        found += [item for item in pr_waits(config, config.code_repo(), set() if config.split else skip)
                   if item["minutes"] > minutes and (args.role is None or
                      role_variants(args.role, config) & role_variants(item["role"], config))]
         found.sort(key=lambda item: (item["created_at"], item["ticket"], item["role"]))
-        quiet = (stalled(config, config.repository(), config.root, args.stalled_hours, set())
+        quiet = (stalled(config, config.repository(), config.root, args.stalled_hours, skip)
                  if args.role is None or role_variants(args.role, config)
                  & role_variants(config.roles.orchestrator, config) else [])
         if args.json:

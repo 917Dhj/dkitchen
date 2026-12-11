@@ -1245,17 +1245,25 @@ def test_invalid_explicit_issue_refuses_every_command(monkeypatch, tmp_path, act
 
 def test_issue_map_body_comments_and_optional_failure(monkeypatch):
     monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    queried = []
 
     def records(resource):
-        if "issues/comments" in resource:
+        queried.append(resource)
+        if resource == "repos/example/project/issues/2/comments?per_page=100":
             return [{"issue_url": "https://api.github.com/repos/example/project/issues/2",
                      "body": f"Codex session: {OTHER_ID}"}]
-        return [{"number": 1, "body": f"Codex session: {THREAD_ID}"},
-                {"number": 2, "body": "Codex session: invalid"},
-                {"number": 3, "body": f"Codex session: {THREAD_ID}", "pull_request": {}}]
+        if "/comments" in resource:
+            return []
+        return [{"number": 1, "comments": 0, "body": f"Codex session: {THREAD_ID}"},
+                {"number": 2, "comments": 1, "body": "Codex session: invalid"},
+                {"number": 3, "comments": 1, "body": f"Codex session: {THREAD_ID}", "pull_request": {}}]
 
     monkeypatch.setattr(ding, "gh_records", records)
     assert ding.issue_map() == {THREAD_ID: {1}, OTHER_ID: {2}}
+    assert queried == [
+        "repos/example/project/issues?state=open&per_page=100",
+        "repos/example/project/issues/2/comments?per_page=100",
+    ]
     monkeypatch.setattr(ding, "github_repository", lambda: (_ for _ in ()).throw(FileNotFoundError("gh")))
     assert ding.issue_map() == {}
 
@@ -1268,16 +1276,20 @@ def test_issue_map_attributes_claimed_issues_only_to_latest_owner(monkeypatch):
         {"number": 3, "body": "Codex owner: invalid"},
         {"number": 4, "body": f"Codex owner: {THREAD_ID}", "pull_request": {}},
     ]
-    comments = [
-        {"issue_url": "https://api.github.com/repos/example/project/issues/1",
-         "body": f"Codex session: {OTHER_ID}"},
-        {"issue_url": "https://api.github.com/repos/example/project/issues/3",
-         "body": f"Codex owner: {THREAD_ID}\nCodex owner: {{{OTHER_ID}}}"},
-        {"issue_url": "https://api.github.com/repos/example/project/issues/3",
-         "body": f"Codex session: {THREAD_ID}"},
-    ]
+    comments_by_issue = {
+        "repos/example/project/issues/1/comments?per_page=100": [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/1",
+             "body": f"Codex session: {OTHER_ID}"},
+        ],
+        "repos/example/project/issues/3/comments?per_page=100": [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/3",
+             "body": f"Codex owner: {THREAD_ID}\nCodex owner: {{{OTHER_ID}}}"},
+            {"issue_url": "https://api.github.com/repos/example/project/issues/3",
+             "body": f"Codex session: {THREAD_ID}"},
+        ],
+    }
     monkeypatch.setattr(ding, "gh_records", lambda resource:
-                        comments if "issues/comments" in resource else issues)
+                        comments_by_issue.get(resource, []) if "/comments" in resource else issues)
     assert ding.issue_map() == {THREAD_ID: {1, 2}, OTHER_ID: {2, 3}}
 
 
@@ -1289,10 +1301,14 @@ def test_issue_map_omits_invalid_latest_owner_without_losing_other_issues(monkey
         {"number": 2, "body": f"Codex owner: {OTHER_ID}\nCodex session: {OTHER_ID}"},
         {"number": 3, "body": f"Codex session: {OTHER_ID}"},
     ]
-    comments = [{"issue_url": "https://api.github.com/repos/example/project/issues/2",
-                 "body": f"Codex owner: {owner}\nCodex session: {THREAD_ID}"}]
+    comments_by_issue = {
+        "repos/example/project/issues/2/comments?per_page=100": [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/2",
+             "body": f"Codex owner: {owner}\nCodex session: {THREAD_ID}"},
+        ],
+    }
     monkeypatch.setattr(ding, "gh_records", lambda resource:
-                        comments if "issues/comments" in resource else issues)
+                        comments_by_issue.get(resource, []) if "/comments" in resource else issues)
     assert ding.issue_map() == {THREAD_ID: {1}, OTHER_ID: {3}}
     warning = capsys.readouterr().err
     assert len(warning.splitlines()) == 1
@@ -1301,7 +1317,7 @@ def test_issue_map_omits_invalid_latest_owner_without_losing_other_issues(monkey
 
 def test_board_issue_column_uses_owner_attribution(monkeypatch, capsys):
     monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
-    monkeypatch.setattr(ding, "gh_records", lambda resource: [] if "issues/comments" in resource else [
+    monkeypatch.setattr(ding, "gh_records", lambda resource: [] if "/comments" in resource else [
         {"number": 42, "body": f"Codex owner: {THREAD_ID}\nCodex session: {OTHER_ID}"},
     ])
 

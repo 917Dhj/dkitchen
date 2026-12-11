@@ -3266,6 +3266,42 @@ def test_a_wait_on_another_tickets_merged_pr_keeps_its_rows_and_says_so(verifier
     assert row["role"] == "总编排" and row["summary"].endswith("(PR #31 merged)")
 
 
+def test_compound_wait_drops_merged_own_pr_clause_and_keeps_live_clauses(verifier_wait, monkeypatch, capsys):
+    verifier_wait.last["body"] = executor("状态: 阻塞\n在等: 核查审 PR #31；总编排合 PR #32\n关键数字: 0\n下一步: 等")
+    pr_states(monkeypatch, {31: MERGED, 32: {"state": "open", "labels": []}})
+    assert ding.main(["waits", "--json"]) == 0
+    assert [item["role"] for item in json.loads(capsys.readouterr().out)] == ["总编排"]
+
+    verifier_wait.last["body"] = executor("状态: 阻塞\n在等: 核查审 PR #31；总设计确认方案\n关键数字: 0\n下一步: 等")
+    assert ding.main(["waits", "--json"]) == 0
+    assert [item["role"] for item in json.loads(capsys.readouterr().out)] == ["总设计"]
+
+
+def test_waits_flags_unclosed_done_tickets_after_24h_under_stalled(stalled_line, capsys):
+    ticket = stalled_line
+    ticket.pulls = []
+    # 30 hours old: newer than 48h in-progress stalled threshold, older than 24h done threshold.
+    recent_done = "2026-10-27T06:00:00Z"
+    ticket.issues[0]["updated_at"] = recent_done
+    ticket.issues[0]["labels"] = [{"name": "status:done"}]
+    ticket.last.update(created_at=recent_done, updated_at=recent_done,
+                       body=executor("状态: 完成\n在等: 无\n关键数字: 1\n下一步: 关票"))
+    assert ding.main(["waits"]) == 0
+    out = capsys.readouterr().out
+    assert "stalled:" in out and "#26 stalled, not updated for 30 hours: done (unclosed):" in out
+    assert ding.main(["waits", "--json"]) == 0
+    [item] = json.loads(capsys.readouterr().out)
+    assert item["kind"] == "stalled" and item["ticket"] == 26 and item["summary"].startswith("done (unclosed):")
+    # Under 24h is not yet flagged as zombie done.
+    ticket.issues[0]["updated_at"] = "2026-10-28T00:00:00Z"
+    assert ding.main(["waits"]) == 0
+    assert "stalled:" not in capsys.readouterr().out
+    # --stalled-hours 0 disables it too.
+    ticket.issues[0]["updated_at"] = recent_done
+    assert ding.main(["waits", "--stalled-hours", "0"]) == 0
+    assert "stalled:" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("prs, kept", [({31: MERGED}, False), ({31: OTHER}, True)])
 def test_a_finished_pr_also_quiets_the_watch_backstop(verifier_wait, monkeypatch, prs, kept):
     verifier_wait.last["body"] = executor("状态: 进行中\n在等: 核查审 PR #31\n关键数字: 1\n下一步: 等")
