@@ -23,7 +23,7 @@ from uuid import UUID, uuid4
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Iterator
 
 import fcntl
@@ -47,6 +47,12 @@ class AppServerUnavailable(ValueError):
 
 class NoFinalReply(ValueError):
     pass
+
+
+class MultipleSocketsError(ValueError):
+    def __init__(self, message: str, sockets: list[str]):
+        super().__init__(message)
+        self.sockets = sockets
 
 
 @contextmanager
@@ -79,14 +85,39 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _socket_alive(path: Path, timeout: float = 1.0) -> bool:
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(path))
+        return True
+    except OSError:
+        return False
+
+
 def discover_socket(directory: Path) -> str:
     candidates = sorted(path for path in directory.glob("*") if path.is_socket())
-    if len(candidates) != 1:
+    if len(candidates) == 1:
+        return str(candidates[0])
+    if len(candidates) == 0:
         raise ValueError(
-            f"Found {len(candidates)} App Server sockets in {directory}; "
+            f"Found 0 App Server sockets in {directory}; "
             "pass --socket with an existing App Server socket path."
         )
-    return str(candidates[0])
+    live = [path for path in candidates if _socket_alive(path)]
+    if len(live) == 1:
+        return str(live[0])
+    if len(live) > 1:
+        listing = ", ".join(str(path) for path in live)
+        raise MultipleSocketsError(
+            f"Found {len(live)} live App Server sockets in {directory}: {listing}; "
+            "pass --socket with an existing App Server socket path.",
+            [str(path) for path in live],
+        )
+    raise ValueError(
+        f"Found {len(candidates)} App Server sockets in {directory} (0 live); "
+        "pass --socket with an existing App Server socket path."
+    )
 
 
 def initialize(ws, *, deadline: float | None = None):
@@ -475,8 +506,18 @@ def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
     codex = [owner for owner in owners if not inbox.is_target(owner)]
     if codex:
         try:
-            with app_server(socket_path(path)) as call:
-                found += [{"id": thread["id"], "name": thread.get("name")} for thread in live_owners(call, codex)]
+            seen: dict[str, dict] = {}
+            probe_errors: list[str] = []
+            for sock in socket_candidates(path):
+                try:
+                    with app_server(sock) as call:
+                        for thread in live_owners(call, codex):
+                            seen.setdefault(thread["id"], {"id": thread["id"], "name": thread.get("name")})
+                except (ValueError, OSError) as exc:
+                    probe_errors.append(f"{sock}: {exc}")
+            found += list(seen.values())
+            if probe_errors and not seen:
+                raise ValueError("; ".join(probe_errors))
         except (ValueError, OSError) as exc:
             print(f"ding: could not check the ticket's Codex owners ({', '.join(codex)}): {exc}; "
                   "if one of them still works the ticket, stop", file=sys.stderr)
@@ -564,21 +605,26 @@ def issue_session(number: int, path: str | None = None, repo: str | None = None)
         return next(iter(candidates))
     metadata = {}
     try:
-        with app_server(socket_path(path)) as call:
+        for sock in socket_candidates(path):
             try:
-                metadata = {thread["id"]: thread for thread in list_threads(call)}
+                with app_server(sock) as call:
+                    try:
+                        for thread in list_threads(call):
+                            metadata.setdefault(thread["id"], thread)
+                    except (OSError, ValueError):
+                        pass
+                    for thread_id in candidates:
+                        if thread_id in metadata:
+                            continue
+                        try:
+                            result = call("thread/read", {"threadId": thread_id, "includeTurns": False})
+                            thread = thread_metadata(result.get("thread"))
+                            if thread["id"] == thread_id:
+                                metadata[thread_id] = thread
+                        except (OSError, ValueError):
+                            pass
             except (OSError, ValueError):
                 pass
-            for thread_id in candidates:
-                if thread_id in metadata:
-                    continue
-                try:
-                    result = call("thread/read", {"threadId": thread_id, "includeTurns": False})
-                    thread = thread_metadata(result.get("thread"))
-                    if thread["id"] == thread_id:
-                        metadata[thread_id] = thread
-                except (OSError, ValueError):
-                    pass
     except (OSError, ValueError):
         pass
     rows = ["  ID\tNAME\tSTATUS\tCOMMENTS\tLAST_COMMENT\tLINK"]
@@ -674,15 +720,54 @@ def resolve_target(target: str | None, issue: int | None, path: str | None, *, r
         return inbox.target(session, inbox.session_kind(session)) if session else thread_id
     if target and (match := re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target)):
         return issue_session(int(match[2]), path, repo=match[1])
-    with app_server(socket_path(path)) as call:
-        threads = list_threads(call)
-    matches = [thread for thread in threads if display_cell(thread["name"]) == target]
-    if len(matches) == 1:
-        return matches[0]["id"]
-    candidates = matches or threads
-    listing = "\n".join(f"  {display_cell(thread['name'])} ({thread['id']}) {display_cell(thread['cwd'])}"
-                        for thread in candidates) or "  none"
-    raise ValueError(f"Found {len(matches)} sessions named {target!r}. Candidates:\n{listing}")
+    sockets = socket_candidates(path)
+    if len(sockets) == 1:
+        with app_server(sockets[0]) as call:
+            threads = list_threads(call)
+        matches = [thread for thread in threads if display_cell(thread["name"]) == target]
+        if len(matches) == 1:
+            return matches[0]["id"]
+        candidates = matches or threads
+        listing = "\n".join(f"  {display_cell(thread['name'])} ({thread['id']}) {display_cell(thread['cwd'])}"
+                            for thread in candidates) or "  none"
+        raise ValueError(f"Found {len(matches)} sessions named {target!r}. Candidates:\n{listing}")
+    socket_matches: list[tuple[str, dict]] = []
+    all_threads: list[tuple[str, dict]] = []
+    errors: list[tuple[str, str]] = []
+    for sock in sockets:
+        try:
+            with app_server(sock) as call:
+                threads = list_threads(call)
+        except (OSError, ValueError) as exc:
+            errors.append((sock, str(exc) or type(exc).__name__))
+            continue
+        for thread in threads:
+            all_threads.append((sock, thread))
+            if display_cell(thread["name"]) == target:
+                socket_matches.append((sock, thread))
+    chosen = _unique_socket_match(socket_matches)
+    if chosen is not None:
+        for sock, message in errors:
+            print(f"ding: could not probe App Server socket {sock}: {message}", file=sys.stderr)
+        return chosen[1]["id"]
+    if len(socket_matches) > 1:
+        listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in socket_matches)
+        hint = ("pass --socket or specify a session UUID"
+                if len({sock for sock, _ in socket_matches}) > 1 else "specify a session UUID")
+        raise ValueError(
+            f"Found {len(socket_matches)} matches for session {target!r} across live App Server sockets; "
+            f"{hint}:\n{listing}"
+        )
+    probed = _format_probed_sockets(sockets, errors)
+    shown = all_threads[:20]
+    candidates_listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in shown) or "  none"
+    if len(all_threads) > 20:
+        candidates_listing += (f"\n  ... and {len(all_threads) - 20} more "
+                               "(run 'ding board --all' to list all sessions)")
+    raise ValueError(
+        f"Found 0 sessions named {target!r} across {len(sockets)} live App Server sockets.\n"
+        f"Probed sockets:\n{probed}\nCandidates:\n{candidates_listing}"
+    )
 
 
 def reply_head(text: str) -> str:
@@ -1405,6 +1490,79 @@ def socket_path(explicit: str | None) -> str:
     return explicit or discover_socket(Path(f"/tmp/codex-daemon-{os.getuid()}"))
 
 
+def socket_candidates(explicit: str | None) -> list[str]:
+    try:
+        return [socket_path(explicit)]
+    except MultipleSocketsError as exc:
+        return list(exc.sockets)
+
+
+def _format_socket_thread(sock: str, thread: dict) -> str:
+    status = thread.get("status", {}).get("type", "unknown")
+    return f"  {sock}: {display_cell(thread['name'])} ({thread['id']}) [{status}] {display_cell(thread['cwd'])}"
+
+
+def _format_probed_sockets(sockets: list[str], errors: list[tuple[str, str]]) -> str:
+    error_by_socket = dict(errors)
+    lines = []
+    for sock in sockets:
+        detail = f" (probe failed: {error_by_socket[sock]})" if sock in error_by_socket else ""
+        lines.append(f"  {sock}{detail}")
+    return "\n".join(lines)
+
+
+def _unique_socket_match(matches: list[tuple[str, dict]]) -> tuple[str, dict] | None:
+    """Return the unique (socket, thread) match, or None when zero or ambiguous.
+
+    When multiple live daemons share a Codex state DB, the same thread UUID may appear as
+    loaded (idle/active) on one daemon and notLoaded on peers; route only if exactly one
+    daemon has that single UUID loaded. Distinct UUIDs or multiple loaded/unloaded matches
+    are always refused as ambiguous.
+    """
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1 and len({thread["id"] for _, thread in matches}) == 1:
+        loaded = [(sock, thread) for sock, thread in matches if thread["status"]["type"] in {"idle", "active"}]
+        if len(loaded) == 1:
+            return loaded[0]
+    return None
+
+
+def socket_for_thread(thread_id: str, explicit: str | None) -> str:
+    sockets = socket_candidates(explicit)
+    if len(sockets) == 1:
+        return sockets[0]
+    matches: list[tuple[str, dict]] = []
+    errors: list[tuple[str, str]] = []
+    for sock in sockets:
+        try:
+            with app_server(sock) as call:
+                result = call("thread/read", {"threadId": thread_id, "includeTurns": False})
+                thread = thread_metadata(result.get("thread"))
+                if thread["id"] == thread_id:
+                    matches.append((sock, thread))
+        except AppServerError:
+            continue
+        except (OSError, ValueError) as exc:
+            errors.append((sock, str(exc) or type(exc).__name__))
+    chosen = _unique_socket_match(matches)
+    if chosen is not None:
+        for sock, message in errors:
+            print(f"ding: could not probe App Server socket {sock}: {message}", file=sys.stderr)
+        return chosen[0]
+    if len(matches) > 1:
+        listing = "\n".join(_format_socket_thread(sock, thread) for sock, thread in matches)
+        raise ValueError(
+            f"Session {thread_id} matched {len(matches)} live App Server sockets; "
+            f"pass --socket to pick one:\n{listing}"
+        )
+    probed = _format_probed_sockets(sockets, errors)
+    raise ValueError(
+        f"Session {thread_id} was not found on any live App Server socket. "
+        f"Probed sockets:\n{probed}"
+    )
+
+
 def same_message(inputs: object, message: str) -> bool:
     return (isinstance(inputs, list) and len(inputs) == 1 and isinstance(inputs[0], dict)
             and inputs[0].get("type") == "text" and inputs[0].get("text") == message
@@ -1803,7 +1961,7 @@ def send_task(args) -> int:
                 name = inbox.label(inbox.kind_of(event["thread_id"]))
                 raise ValueError(f"--interrupt cannot stop a {name} session's turn; send without it")
         else:
-            path = socket_path(args.socket)
+            path = socket_for_thread(event["thread_id"], args.socket)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         event["error"] = str(exc) or type(exc).__name__
     if event["error"] is None:
@@ -1845,12 +2003,19 @@ def send_task(args) -> int:
     warning = "; do not blindly resend" if event["outcome"] in {"queued", "unknown"} else ""
     detail = f"; {event['error']}" if event["error"] else ""
     print(f"ding: {event['outcome']}{warning}{detail}; record: {record}", file=sys.stderr)
+    if (event["outcome"] == "queued_behind_active" and not modes.get("steer")
+            and not modes.get("interrupt") and not getattr(args, "queue", False)):
+        print("ding: hint: session is active; pass --steer to insert into the current turn "
+              "(or --queue to suppress this hint)", file=sys.stderr)
     return 0 if event["outcome"] in {"started", "steered", "queued_behind_active"} else (
         130 if event["error"] == "KeyboardInterrupt" else 1)
 
 
 def send_to_inbox(args, event: dict, record: Path, modes: dict) -> int:
-    """Deliver to an inbox-backed session (Claude Code or Antigravity); succeed only when its waiter is listening."""
+    """Deliver to an inbox-backed session (Claude Code or Antigravity).
+
+    Exits NO_LISTENER_EXIT (3) when no waiter is listening unless --allow-no-listener is passed.
+    """
     if modes.get("steer"):
         name = inbox.label(inbox.kind_of(event["thread_id"]))
         print(f"ding: a {name} session reads its inbox between turns; --steer queues the message there",
@@ -1871,6 +2036,10 @@ def send_to_inbox(args, event: dict, record: Path, modes: dict) -> int:
     if event.get("withdrawn"):
         print(f"ding: withdrew {len(event['withdrawn'])} earlier unread message(s) from {args.sender}",
               file=sys.stderr)
+    if event["outcome"] == "no_listener" and getattr(args, "allow_no_listener", False):
+        print(f"ding: inbox_queued (no live listener; message saved to inbox); "
+              f"inbox: {event.get('inbox')}; record: {record}", file=sys.stderr)
+        return 0
     detail = f"; {event['error']}" if event.get("error") else ""
     print(f"ding: {event['outcome']}{detail}; inbox: {event.get('inbox')}; record: {record}", file=sys.stderr)
     return {"inbox_queued": 0, "no_listener": NO_LISTENER_EXIT}.get(event["outcome"], 1)
@@ -1922,7 +2091,7 @@ def run_task(args, command: list[str]) -> int:
             if inbox.is_target(args.thread_id):
                 notification.update(inbox.deliver(args.thread_id, args.message, "ding run", message_id=client_id))
             else:
-                path = socket_path(args.socket)
+                path = socket_for_thread(args.thread_id, args.socket)
                 notification.update(deliver_message(args.thread_id, args.message, path, client_id))
         except (OSError, ValueError, KeyboardInterrupt) as exc:
             notification["error"] = str(exc) or type(exc).__name__
@@ -2182,6 +2351,39 @@ def show_claude(args) -> int:
     return 0
 
 
+def recent_open_issues(repo: str, *, hours: float = 24) -> list[dict]:
+    """Open issues (excluding PRs) created or updated within the last `hours`; best-effort."""
+    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    result = subprocess.run(
+        ["gh", "api", f"repos/{repo}/issues?state=open&since={since}&per_page=50&sort=updated&direction=desc"],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    if result.returncode:
+        return []
+    items = json.loads(result.stdout)
+    if not isinstance(items, list):
+        return []
+    return [issue for issue in items
+            if isinstance(issue, dict) and "pull_request" not in issue and isinstance(issue.get("number"), int)]
+
+
+def print_recent_open_issues(repo: str, *, hours: float = 24, exclude: int | None = None) -> None:
+    """Print a compact 1-line-per-issue stderr list of recent open issues to prevent duplicate tickets."""
+    try:
+        issues = [issue for issue in recent_open_issues(repo, hours=hours) if issue["number"] != exclude]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return
+    if not issues:
+        return
+    print(f"ding: recent open issues in {repo} (last {hours:g}h):", file=sys.stderr)
+    for issue in issues[:20]:
+        title = " ".join(str(issue.get("title") or "").split())
+        updated = str(issue.get("updated_at") or "")
+        print(f"  #{issue['number']} {title} ({updated})", file=sys.stderr)
+    if len(issues) > 20:
+        print(f"  ... and {len(issues) - 20} more", file=sys.stderr)
+
+
 def claim_task(args) -> int:
     """Post this session's owner line on a ticket, then say what to do next."""
     from dkitchen import config, copies
@@ -2265,6 +2467,8 @@ def main(argv=None) -> int:
     sub.add_argument("--deps-open", metavar="REASON",
                      help="Go ahead although a ticket on the ticket's dependency line is still open, and leave "
                           "REASON on the ticket")
+    sub.add_argument("--show-recent", action="store_true",
+                     help="Print open issues created or updated in the last 24h on stderr before creating a session")
     message = sub.add_mutually_exclusive_group(required=True)
     message.add_argument("--message", help="First message text, or '-' to read stdin")
     message.add_argument("--message-file", help="UTF-8 file holding the first message")
@@ -2313,12 +2517,17 @@ def main(argv=None) -> int:
             message.add_argument("--message-file", help="UTF-8 message file")
             sub.add_argument("--from", dest="sender", help="Prefix the message with '[from NAME]' on its own line")
         if action == "send":
-            sub.add_argument("--steer", action="store_true",
-                             help="If the session is busy, insert the message into its current turn instead of queueing it")
+            delivery_mode = sub.add_mutually_exclusive_group()
+            delivery_mode.add_argument("--steer", action="store_true",
+                                       help="If the session is busy, insert the message into its current turn instead of queueing it")
+            delivery_mode.add_argument("--queue", action="store_true",
+                                       help="Queue behind an active turn without printing the --steer hint")
             sub.add_argument("--supersede", action="store_true",
                              help="First delete this --from sender's earlier messages still queued for the session")
             sub.add_argument("--interrupt", action="store_true",
                              help="First stop the session's current turn; only when that work is known to be obsolete")
+            sub.add_argument("--allow-no-listener", action="store_true",
+                             help="Exit 0 with inbox_queued when an inbox-backed session has no live listener (default: exit 3)")
         if action in {"run", "launch"}:
             sub.add_argument("--record", required=action == "run", help="Append-only local exit/notification JSONL")
             sub.add_argument("--progress", help="The task's progress.json (progress-v1), shown by `ding board`")
@@ -2589,6 +2798,8 @@ def main(argv=None) -> int:
     sub.add_argument("--tolerance", type=int, default=0, help="check-refs: lines around a reference that may hold its name")
     sub.add_argument("--repo", help="Repository (default: repo in .dkitchen.toml, then the one gh sees)")
     sub.add_argument("--offline", action="store_true", help="check-refs: do not ask GitHub")
+    sub.add_argument("--show-recent", action="store_true",
+                     help="Print open issues created or updated in the last 24h on stderr before creating the ticket")
     sub = commands.add_parser("check", help="Run the repo checks: layout of added files, Ruff, import contracts, "
                                             "guard changes, and the repo's own checks",
                               description="Layout rules apply to the files added since --base; Ruff, import-linter "
@@ -2695,11 +2906,20 @@ def main(argv=None) -> int:
                     title = (args.title or args.name or "").strip()
                     if not title:
                         parser.error("--parent needs --title or --name for the sub-ticket's title")
+                    if args.show_recent:
+                        print_recent_open_issues(args.repo, exclude=args.parent)
                     args.issue = create_sub_issue(args.repo, args.parent, title,
                                                   settings.sessions.parent.format(parent=args.parent)
                                                   + (f"\n\n{override}" if override else ""))
+                elif args.show_recent:
+                    print_recent_open_issues(args.repo, exclude=args.issue)
                 if args.name is not None:
                     args.name = settings.sessions.session_name(issue=args.issue, name=args.name, repo=args.repo)
+            elif args.show_recent:
+                try:
+                    print_recent_open_issues(settings.repository())
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    pass
             return new_task(args)
         if args.action == "rule":
             from dkitchen import config, rule
@@ -2802,7 +3022,7 @@ def main(argv=None) -> int:
             return run_task(args, command)
         if inbox.is_target(args.thread_id):
             return show_claude(args)
-        path = socket_path(args.socket)
+        path = socket_for_thread(args.thread_id, args.socket)
         if args.action == "rename":
             with app_server(path) as call:
                 call("thread/name/set", {"threadId": args.thread_id, "name": args.name})
