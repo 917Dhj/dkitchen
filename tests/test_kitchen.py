@@ -927,6 +927,223 @@ def test_merge_notices_when_post_review_ruling_check_is_skipped(tmp_path, monkey
     assert "post-review ruling check skipped" not in capsys.readouterr().err
 
 
+def test_repo_override_case_insensitive_same_repo_keeps_gates(tmp_path, monkeypatch, capsys):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    own_dir = tmp_path / "own"
+    own_dir.mkdir()
+    shared_cfg = settings(shared_dir, 'repo = "owner/kitchen"\ncode = "owner/code"\nshared = true\n'
+                                      '[merge]\nreview_check = "review"\n')
+    own_cfg = settings(own_dir, 'repo = "owner/repo"\n[merge]\nreview_check = "review"\n'
+                                'required_checks = ["ci"]\nrefresh = "false {pr}"\n')
+
+    # 1. Shared code repo: --repo with different casing matching config.code_repo() still refuses team merge and
+    #    still requires --ticket on ding review.
+    monkeypatch.setattr(config, "load", lambda: shared_cfg)
+    monkeypatch.setattr(orchestrate, "call", lambda *args: pytest.fail(f"unexpected gh call: {args}"))
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Code"]) == 1
+    assert "the team merges PRs in owner/code" in capsys.readouterr().err
+
+    body_file = tmp_path / "review.md"
+    body_file.write_text("Looks good.", encoding="utf-8")
+    assert ding.main(["review", "7", "abc", "pass", "--repo", "Owner/Code", "--body-file", str(body_file)]) == 1
+    assert "add --ticket N" in capsys.readouterr().err
+
+    # 2. Non-shared repo: --repo with different casing matching config.code_repo() still enforces required_checks
+    #    on merge and still refuses --ticket on review.
+    monkeypatch.setattr(config, "load", lambda: own_cfg)
+    assert ding.main(["review", "7", "abc", "pass", "--repo", "Owner/Repo", "--ticket", "42",
+                      "--body-file", str(body_file)]) == 1
+    assert "drop --ticket" in capsys.readouterr().err
+
+    pr_open = json.loads(view(head="abc123")[1]) | {"labels": []}
+    calls = []
+
+    def fake_missing_ci(cfg, *args):
+        calls.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/repo"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_missing_ci)
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Repo"]) == 1
+    err = capsys.readouterr().err
+    assert "check ci has not finished on abc123 (missing)" in err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    # When ci and review both pass on mixed-case --repo Owner/Repo, [merge] refresh still runs (not skipped).
+    def fake_ci_pass_then_refresh(cfg, *args):
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/repo"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"check_runs": [check_run()]}]), stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        if args == ("gh", "api", "repos/owner/repo/git/ref/heads/main"):
+            return SimpleNamespace(returncode=0, stdout='{"object":{"sha":"t1"}}', stderr="")
+        if args == ("false", "7"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="refresh ran")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_ci_pass_then_refresh)
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Repo"]) == 1
+    err = capsys.readouterr().err
+    assert "refresh exited 1" in err and "skipping [merge] refresh" not in err
+
+
+def test_linked_tickets_binds_ticket_lines_to_kitchen_repo_in_split_kitchen():
+    body = (
+        "票：#42\n"
+        "母票：#43, owner/other#7\n"
+        "- Ticket: #44\n"
+        "Issue: #45\n"
+        "Ticket: #46; Closes #95\n"
+        "Closes #99\n"
+        "Fixes #42\n"
+        "Refs Owner/Kitchen#42, #98\n"
+    )
+    assert orchestrate.linked_tickets(body, "owner/code", kitchen_repo="owner/kitchen") == [
+        ("owner/kitchen", 42),
+        ("owner/kitchen", 43),
+        ("owner/other", 7),
+        ("owner/kitchen", 44),
+        ("owner/kitchen", 45),
+        ("owner/kitchen", 46),
+        ("owner/code", 95),
+        ("owner/code", 99),
+        ("owner/code", 42),
+        ("owner/code", 98),
+    ]
+
+
+def test_merge_split_kitchen_binds_ticket_lines_to_kitchen_repo_and_directives_to_code_repo(
+    tmp_path, monkeypatch, capsys,
+):
+    loaded = settings(tmp_path, 'repo = "owner/kitchen"\ncode = "owner/code"\n'
+                                '[merge]\nreview_check = "review"\n'
+                                '[rule]\nsignatures = ["Designer: "]\ntype_label = "Type"\n'
+                                'types = ["actionable", "record"]\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    reviewed_at = "2026-12-07T21:31:31Z"
+    status_payload = json.dumps([{"sha": "abc123", "statuses": [
+        {"context": "review", "state": "success", "target_url": "https://r", "updated_at": reviewed_at}]}])
+    pr_body = "票：#42\nCloses #99"
+    pr_open = json.loads(view(head="abc123", body=pr_body)[1]) | {"labels": []}
+
+    # 1. Hold label on owner/kitchen#42 blocks merge; owner/code#42 is never queried.
+    calls1 = []
+
+    def fake_kitchen_hold(cfg, *args):
+        calls1.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/code"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_kitchen_hold)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "linked ticket owner/kitchen#42 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert ("gh", "api", "repos/owner/kitchen/issues/42") in calls1
+    assert not any("repos/owner/code/issues/42" in " ".join(c) for c in calls1)
+
+    # 2. With mixed-case same-repo --repo Owner/Code: owner/kitchen#42 is clean, Closes #99 resolves to owner/code#99.
+    calls2 = []
+
+    def fake_code_hold(cfg, *args):
+        calls2.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/code"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args == ("gh", "api", "repos/owner/code/issues/99"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_code_hold)
+    assert ding.main(["merge", "7", "abc", "--repo", "Owner/Code"]) == 1
+    assert "linked ticket #99 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert ("gh", "api", "repos/owner/kitchen/issues/42") in calls2
+    assert ("gh", "api", "repos/owner/code/issues/99") in calls2
+
+    # 3. Post-review actionable ruling on owner/kitchen#42 is read from kitchen repo and blocks merge.
+    ruling = {"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/c1",
+              "body": "Designer: hold up\nType: actionable\nAdd a test."}
+
+    def fake_kitchen_ruling(cfg, *args):
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/owner/code"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args == ("gh", "api", "repos/owner/code/issues/99"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if "repos/owner/kitchen/issues/42/comments" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([[ruling]]), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_kitchen_ruling)
+    monkeypatch.setattr(rule, "call", fake_kitchen_ruling)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "linked ticket owner/kitchen#42 has 1 post-review actionable ruling" in capsys.readouterr().err
+
+    # 4. Genuinely cross-repo --repo owner/other binds bare Issue: #132 to owner/other (not owner/kitchen).
+    pr_other = json.loads(view(head="abc123", body="Issue: #132\nTicket: owner/kitchen#42")[1]) | {"labels": []}
+    calls4 = []
+
+    def fake_cross_other(cfg, *args):
+        calls4.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_other), stderr="")
+        if args == ("gh", "api", "repos/owner/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if args == ("gh", "api", "repos/owner/other/issues/132"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_cross_other)
+    assert ding.main(["merge", "20", "abc", "--repo", "owner/other"]) == 1
+    assert "linked ticket owner/other#132 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert not any("repos/owner/kitchen/issues/132" in " ".join(c) for c in calls4)
+
+
 def test_log_needs_a_ticket(tmp_path, capsys):
     args = SimpleNamespace(item=["a"], pending=[], issue=None)
     assert orchestrate.log(args, settings(tmp_path)) == 1

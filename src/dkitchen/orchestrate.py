@@ -178,22 +178,28 @@ def _non_code_lines(text: str) -> list[str]:
     return lines
 
 
-def linked_tickets(pr_body: str, default_repo: str) -> list[tuple[str, int]]:
+def _same_repo(left: str, right: str) -> bool:
+    return left.lower() == right.lower()
+
+
+def linked_tickets(pr_body: str, default_repo: str, kitchen_repo: str | None = None) -> list[tuple[str, int]]:
     """Tickets explicitly linked by a PR body as `(repo, number)` pairs, deduplicated in order.
 
     Recognizes only explicit closing/reference directives (`Closes`/`Fixes`/`Resolves`/`Refs` and
     their tense variants) and line-start structured ticket lines (`票：`, `母票：`, `Ticket:`,
-    `Issue:`, etc.). Bare `#N` binds to `default_repo`; `owner/repo#N` and issue URLs bind to
-    their explicit repository. Arbitrary prose mentions of `#N` are ignored.
+    `Issue:`, etc.). Bare `#N` in closing/reference directives binds to `default_repo`; bare `#N`
+    in structured ticket lines binds to `kitchen_repo` (defaulting to `default_repo`); `owner/repo#N`
+    and issue URLs bind to their explicit repository. Arbitrary prose mentions of `#N` are ignored.
     """
     if not pr_body:
         return []
+    ticket_default = kitchen_repo or default_repo
     found: list[tuple[str, int]] = []
     seen: set[tuple[str, int]] = set()
 
-    def add_refs(segment: str) -> None:
+    def add_refs(segment: str, bare_repo: str) -> None:
         for ref in _EXTRACT_REF_RE.finditer(segment):
-            ref_repo = ref.group(1) or ref.group(3) or ref.group(5) or default_repo
+            ref_repo = ref.group(1) or ref.group(3) or ref.group(5) or bare_repo
             number = int(ref.group(2) or ref.group(4) or ref.group(6) or ref.group(7))
             key = (ref_repo.lower(), number)
             if key not in seen:
@@ -203,12 +209,12 @@ def linked_tickets(pr_body: str, default_repo: str) -> list[tuple[str, int]]:
     for line in _non_code_lines(pr_body):
         ticket_line = _TICKET_LINE_RE.match(line)
         if ticket_line:
-            add_refs(ticket_line.group(1))
+            add_refs(ticket_line.group(1), ticket_default)
             rest = line[ticket_line.end():]
         else:
             rest = line
         for match in _DIRECTIVE_RE.finditer(rest):
-            add_refs(match.group(1))
+            add_refs(match.group(1), default_repo)
     return found
 
 
@@ -239,12 +245,16 @@ def _check_hold_and_rulings(config: Config, repo: str, pr: dict, reviewed_at: st
     hold_label = config.merge.hold_label
     if _has_hold_label(pr.get("labels"), hold_label):
         return f"PR carries hold label {hold_label!r}; remove it before merging"
-    tickets = linked_tickets(pr.get("body") or "", repo)
+    pr_body = pr.get("body") or ""
+    if not pr_body:
+        return None
+    kitchen_repo = repo if cross_repo else (config.repository() if config.split else repo)
+    tickets = linked_tickets(pr_body, repo, kitchen_repo=kitchen_repo)
     if not tickets:
         return None
 
     def ticket_label(ticket_repo: str, ticket: int) -> str:
-        return f"{ticket_repo}#{ticket}" if cross_repo or ticket_repo.lower() != repo.lower() else f"#{ticket}"
+        return f"{ticket_repo}#{ticket}" if cross_repo or not _same_repo(ticket_repo, repo) else f"#{ticket}"
 
     if hold_label:
         for ticket_repo, ticket in tickets:
@@ -298,15 +308,16 @@ def review(args, config: Config) -> int:
     explicit_repo = getattr(args, "repo", None)
     if explicit_repo is not None and not kitchens.REPO.fullmatch(explicit_repo):
         return fail(f"--repo must look like owner/name, not {explicit_repo!r}")
-    cross_repo = explicit_repo is not None and explicit_repo != config.code_repo()
+    code_repo = config.code_repo() if explicit_repo is not None else None
+    cross_repo = explicit_repo is not None and not _same_repo(explicit_repo, code_repo)
     if config.shared and not cross_repo and getattr(args, "ticket", None) is None:
-        return fail(f"{config.code_repo()} is shared, so a PR verdict goes on its ticket, not the PR: "
+        return fail(f"{code_repo or config.code_repo()} is shared, so a PR verdict goes on its ticket, not the PR: "
                     "add --ticket N, the ticket whose PR line names it")
     if not config.shared and not config.split and not cross_repo and getattr(args, "ticket", None) is not None:
-        return fail(f"{config.code_repo()} is not shared, so a PR verdict goes on the PR; drop --ticket")
+        return fail(f"{code_repo or config.code_repo()} is not shared, so a PR verdict goes on the PR; drop --ticket")
     if (not config.shared or cross_repo) and not config.merge.review_check:
         return fail("ding review requires [merge] review_check")
-    repo = explicit_repo or config.code_repo()
+    repo = explicit_repo if cross_repo else (code_repo or config.code_repo())
     result = call(config, "gh", "pr", "view", str(args.pr), "--repo", repo, "--json", "headRefOid")
     if result.returncode:
         return fail(f"cannot read PR HEAD: {result.stderr.strip()}")
@@ -326,7 +337,7 @@ def review(args, config: Config) -> int:
             linked = outbound.links(config, args.ticket).prs
         except (RuntimeError, ValueError, KeyError, TypeError) as error:
             return fail(f"cannot read #{args.ticket}: {error}. Nothing posted")
-        if (repo, args.pr) not in linked:
+        if not any(_same_repo(pr_repo, repo) and pr_num == args.pr for pr_repo, pr_num in linked):
             return fail(f"#{args.ticket} has no PR line for {repo}#{args.pr}; `ding pr` writes one when it opens "
                         "the PR. Nothing posted")
         return verdict.review_ticket(args, config, f"{line.replace('{sha}', sha[:8])} ({repo}#{args.pr})")
@@ -336,7 +347,7 @@ def review(args, config: Config) -> int:
 
         try:
             found = outbound.links(config, args.ticket) if args.ticket is not None else None
-            if found is not None and (repo, args.pr) not in found.prs:
+            if found is not None and not any(_same_repo(pr_repo, repo) and pr_num == args.pr for pr_repo, pr_num in found.prs):
                 return fail(f"#{args.ticket} has no PR line for {repo}#{args.pr}; `ding pr` writes one when it opens "
                             "the PR. No comment, no status")
             outbound.refuse_leaks(config, body, found)
@@ -412,8 +423,9 @@ def merge(args, config: Config) -> int:
     explicit_repo = getattr(args, "repo", None)
     if explicit_repo is not None and not kitchens.REPO.fullmatch(explicit_repo):
         return fail(f"--repo must look like owner/name, not {explicit_repo!r}")
-    cross_repo = explicit_repo is not None and explicit_repo != config.code_repo()
-    repo = explicit_repo or config.code_repo()
+    code_repo = config.code_repo()
+    cross_repo = explicit_repo is not None and not _same_repo(explicit_repo, code_repo)
+    repo = explicit_repo if cross_repo else code_repo
     if config.merger == "team" and not cross_repo:
         return fail(f"the team merges PRs in {repo} ([merge] by = team{'' if config.merge.by else ', the default for a shared code repo'}); "
                     "nothing done")
