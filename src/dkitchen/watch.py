@@ -39,6 +39,7 @@ session refuses to start, and a running one exits once another session takes the
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
@@ -70,6 +71,7 @@ COMMAND_TIMEOUT = 120  # seconds a [watch] commands entry may run before it coun
 INBOX_POLL_SECONDS = 1.0  # how often a watch holding its session's inbox looks for peer messages, during polls too
 STALLED_EVERY_HOURS = 24  # the orchestrator's watch reports each stalled item at most once a day
 DONE_STALLED_HOURS = 24  # open tickets marked done untouched for this long appear under stalled:
+COMMENT_PREFETCH_WORKERS = 4  # bounded concurrent comment-page prefetch during waits/polls
 WAITER_LOOKBACK_DAYS = 7  # older inbox records are not rechecked; a silent executor was reported long before
 TICKET_NAMED = re.compile(r"(?<![A-Za-z0-9_/#])#([1-9]\d*)(?!\d)")
 RECENT: ContextVar[dict[tuple, object] | None] = ContextVar("RECENT", default=None)
@@ -117,6 +119,9 @@ def next_due(last_at: str | None, every: float) -> float:
 
 def gh(path: str):
     return github.rest_get(path, ttl=CACHE_TTL.get())
+
+
+_DEFAULT_GH = gh
 
 
 def _cached(key: tuple, fetch: Callable[[], T]) -> T:
@@ -613,10 +618,54 @@ def open_issue(repo: str, number: int) -> dict | None:
     return issue if issue.get("state") == "open" else None
 
 
+def _prefetch_comment_pages(repo: str, requests: list[tuple[dict, int]]) -> None:
+    """Populate `RECENT` for comment pages using disk-validated cache or bounded concurrent GETs."""
+    if gh is not _DEFAULT_GH:
+        return
+    shared = RECENT.get()
+    if shared is None:
+        return
+    pending: list[str] = []
+    seen: set[str] = set()
+    for issue, page in requests:
+        if page <= 0:
+            continue
+        path = f"repos/{repo}/issues/{issue['number']}/comments?per_page=100&page={page}"
+        key = ("gh", path)
+        if key in shared or path in seen:
+            continue
+        seen.add(path)
+        cached = github.cached_issue_comments_page(repo, issue, page)
+        if cached is not None:
+            shared[key] = cached
+        else:
+            pending.append(path)
+    if len(pending) <= 1:
+        return
+    ttl = CACHE_TTL.get()
+    with ThreadPoolExecutor(max_workers=min(COMMENT_PREFETCH_WORKERS, len(pending))) as pool:
+        for path, body in zip(pending, pool.map(lambda p: github.rest_get(p, ttl=ttl), pending)):
+            shared[("gh", path)] = body
+
+
 def comments_backwards(repo: str, issue: dict):
     number = issue["number"]
-    for page in range((issue["comments"] + 99) // 100, 0, -1):
-        yield from reversed(gh_cached(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"))
+    last_page = (issue["comments"] + 99) // 100
+    shared = RECENT.get()
+    for page in range(last_page, 0, -1):
+        if page == last_page - 1 and last_page > 2:
+            _prefetch_comment_pages(repo, [(issue, p) for p in range(last_page - 1, 0, -1)])
+        path = f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
+        key = ("gh", path)
+        if shared is not None and key in shared:
+            batch = shared[key]
+        elif gh is _DEFAULT_GH and (cached := github.cached_issue_comments_page(repo, issue, page)) is not None:
+            if shared is not None:
+                shared[key] = cached
+            batch = cached
+        else:
+            batch = gh_cached(path)
+        yield from reversed(batch)
 
 
 def label_suppresses(config: Config, repo: str, issue: dict, comment: dict) -> bool:
@@ -765,9 +814,10 @@ def unanswered_waits(config: Config, repo: str, minutes: float, skip: set[int], 
     names = role_names(config) if roles is None else roles
     moment = datetime.now(timezone.utc)
     found, prs = [], {}
-    for issue in open_issues(repo):
-        if "pull_request" in issue or issue["number"] in skip or not issue["comments"]:
-            continue
+    candidates = [issue for issue in open_issues(repo)
+                  if "pull_request" not in issue and issue["number"] not in skip and issue["comments"]]
+    _prefetch_comment_pages(repo, [(issue, (issue["comments"] + 99) // 100) for issue in candidates])
+    for issue in candidates:
         answered, designer_seen = set(), []
         comments = comments_backwards(repo, issue)
 

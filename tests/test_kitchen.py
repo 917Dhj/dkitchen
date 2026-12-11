@@ -5884,6 +5884,37 @@ def test_github_parse_int_unicode_abuse_detection_and_cached_null(monkeypatch):
     )
 
 
+def test_github_rest_get_retries_transient_tls_timeout_and_reuses_unchanged_comment_page(monkeypatch):
+    t0 = 1_790_000_000.0
+    monkeypatch.setattr(github.time, "sleep", lambda _s: None)
+    calls: list[list[str]] = []
+    responses = [
+        subprocess.CompletedProcess([], 1, "", 'Get "https://api.github.com/repos/o/r/issues/1/comments": net/http: TLS handshake timeout\n'),
+        subprocess.CompletedProcess(
+            [], 0,
+            _http_response("200 OK", {"ETag": '"c1"'}, '[{"id": 1}, {"id": 2}]'),
+            "",
+        ),
+    ]
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return responses.pop(0)
+
+    monkeypatch.setattr(github.subprocess, "run", fake_run)
+    path = "repos/o/r/issues/1/comments?per_page=100&page=1"
+    assert github.rest_get(path, ttl=0.0, now=t0) == [{"id": 1}, {"id": 2}]
+    assert len(calls) == 2
+
+    # Unchanged issue updated >60s before validated_at reuses the cached page without HTTP.
+    quiet_issue = {"number": 1, "comments": 2, "updated_at": "2026-01-01T00:00:00Z"}
+    assert github.cached_issue_comments_page("o/r", quiet_issue, 1, now=t0 + 10.0) == [{"id": 1}, {"id": 2}]
+    # Changing comment count or advancing updated_at near validated_at invalidates the shortcut.
+    assert github.cached_issue_comments_page("o/r", {**quiet_issue, "comments": 3}, 1, now=t0 + 10.0) is None
+    recent_iso = datetime.fromtimestamp(t0 - 10.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert github.cached_issue_comments_page("o/r", {**quiet_issue, "updated_at": recent_iso}, 1, now=t0 + 10.0) is None
+
+
 def test_watch_shares_normalized_poll_cache_across_watches_and_revalidates_after_settle(tmp_path, monkeypatch, capsys):
     loaded = config.Config(root=tmp_path, repo="o/r")
     monkeypatch.setattr(config, "load", lambda: loaded)

@@ -1315,6 +1315,70 @@ def test_issue_map_omits_invalid_latest_owner_without_losing_other_issues(monkey
     assert "issue #2" in warning and "invalid owner line" in warning
 
 
+def test_issue_map_per_page_early_stop_log_skip_and_cache_invalidation(monkeypatch, tmp_path):
+    from dkitchen import config, github
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
+    monkeypatch.setattr(
+        config, "load",
+        lambda *args: config.Config(root=tmp_path, repo="example/project", log=config.Log(issue=99)),
+    )
+    old_updated = "2026-10-01T00:00:00Z"
+    issues = [
+        # Multi-page issue with owner on the last page (page 3): pages 1-2 must not be fetched.
+        {"number": 10, "comments": 250, "updated_at": old_updated, "body": ""},
+        # Multi-page issue with owner only on page 1: must fall back to fetching pages 1..2.
+        {"number": 20, "comments": 150, "updated_at": old_updated, "body": ""},
+        # Configured [log] issue: must be skipped completely.
+        {"number": 99, "comments": 1800, "updated_at": old_updated, "body": ""},
+    ]
+    page_calls: list[str] = []
+    pages = {
+        "repos/example/project/issues/10/comments?per_page=100&page=3": [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+             "body": f"Codex owner: {THREAD_ID}"},
+        ],
+        "repos/example/project/issues/20/comments?per_page=100&page=2": [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/20",
+             "body": "plain status update"},
+        ],
+        "repos/example/project/issues/20/comments?per_page=100&page=1": [
+            {"issue_url": "https://api.github.com/repos/example/project/issues/20",
+             "body": f"Codex owner: {OTHER_ID}"},
+        ],
+    }
+
+    def fake_gh_json(arguments):
+        assert arguments == ["api", "--paginate", "--slurp", "repos/example/project/issues?state=open&per_page=100"]
+        return [issues]
+
+    def fake_rest_get(path, **kwargs):
+        page_calls.append(path)
+        assert path in pages, f"unexpected page fetch: {path}"
+        return pages[path]
+
+    monkeypatch.setattr(ding, "gh_json", fake_gh_json)
+    monkeypatch.setattr(github, "rest_get", fake_rest_get)
+
+    assert ding.issue_map() == {THREAD_ID: {10}, OTHER_ID: {20}}
+    assert set(page_calls) == set(pages)
+
+    # Second run with unchanged updated_at & comments reuses the per-issue disk cache (0 comment calls).
+    page_calls.clear()
+    assert ding.issue_map() == {THREAD_ID: {10}, OTHER_ID: {20}}
+    assert page_calls == []
+
+    # Updating issue #10's updated_at & comments invalidates only #10's cache entry.
+    issues[0] = {**issues[0], "comments": 251, "updated_at": "2026-10-02T00:00:00Z"}
+    pages["repos/example/project/issues/10/comments?per_page=100&page=3"] = [
+        {"issue_url": "https://api.github.com/repos/example/project/issues/10",
+         "body": f"Codex owner: {OTHER_ID}"},
+    ]
+    assert ding.issue_map() == {OTHER_ID: {10, 20}}
+    assert page_calls == ["repos/example/project/issues/10/comments?per_page=100&page=3"]
+
+
 def test_board_issue_column_uses_owner_attribution(monkeypatch, capsys):
     monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
     monkeypatch.setattr(ding, "gh_records", lambda resource: [] if "/comments" in resource else [
