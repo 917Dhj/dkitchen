@@ -81,6 +81,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
     review_pass = "Reviewed {sha}: pass"                                 # first line of a passing review
     review_changes = "Reviewed {sha}: changes requested, see below"      # first line of a failing review
     refresh = ""                        # e.g. "scripts/refresh_checks.sh {pr} {tip}": run before merging; nonzero refuses
+    hold_label = "hold-merge"           # PR or linked ticket label that blocks `ding merge` (empty string disables)
     # by = "orchestrator"               # who merges PRs: "orchestrator" (`ding merge`) or "team" (`ding merge` refuses);
     #                                   # default: "team" in a shared code repo, else "orchestrator"
 
@@ -283,6 +284,7 @@ class Merge:
     review_pass: str = "Reviewed {sha}: pass"
     review_changes: str = "Reviewed {sha}: changes requested, see below"
     refresh: str = ""
+    hold_label: str = "hold-merge"
     by: str | None = None
 
     def refresh_argv(self, pr: int, sha: str, tip: str) -> list[str]:
@@ -493,6 +495,10 @@ def section(cls, values: object, name: str):
         elif key == "review_check":
             if not isinstance(value, str) or (value and not value.strip()):
                 raise ValueError(f"{FILE}: [merge] review_check must be a check name or an empty string")
+        elif key == "hold_label":
+            if not isinstance(value, str) or "\n" in value or "\r" in value:
+                raise ValueError(f"{FILE}: [merge] hold_label must be a single-line label name or empty string")
+            value = value.strip()
         elif key == "refresh":
             try:
                 words = shlex.split(value) if isinstance(value, str) and "\n" not in value and "\r" not in value else []

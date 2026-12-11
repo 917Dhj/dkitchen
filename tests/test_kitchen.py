@@ -556,6 +556,132 @@ def test_merge_command_reaches_the_gate(tmp_path, monkeypatch):
     assert calls[1][:3] == ("gh", "pr", "merge")
 
 
+def test_merge_refuses_hold_merge_label_on_pr_or_linked_ticket(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/r"')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    pr_held = json.loads(view()[1]) | {"labels": [{"name": "hold-merge"}]}
+    calls = []
+    monkeypatch.setattr(orchestrate, "call", fake_call([(0, json.dumps(pr_held))], calls))
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "hold label 'hold-merge'" in capsys.readouterr().err
+
+    pr_linked = json.loads(view(body="Closes #42")[1]) | {"labels": []}
+    calls = []
+    gh_router(monkeypatch, [
+        (("api", "repos/o/r", "issues/42"), json.dumps({"labels": [{"name": "hold-merge"}]})),
+        (("api", "repos/o/r"), json.dumps({"default_branch": "main"})),
+        (("pr", "view", "7"), json.dumps(pr_linked)),
+    ], calls)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    assert "linked ticket #42 carries hold label 'hold-merge'" in capsys.readouterr().err
+
+
+def test_merge_refuses_post_review_actionable_ruling_unless_ack_ruling_and_ignores_record(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, CHINESE + '\n[merge]\nreview_check = "review"\n'
+                                '[rule]\nsignatures = ["总工程师："]\ntype_label = "类型"\n'
+                                'types = ["可执行", "建议，待用户决定", "记录"]\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    reviewed_at = "2026-12-07T21:31:31Z"
+    pr_open = json.loads(view(head="abc123", body="Fixes #42")[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", head="abc123", body="Fixes #42")[1]) | {"labels": []}
+    status_payload = json.dumps([{"sha": "abc123", "statuses": [
+        {"context": "review", "state": "success", "target_url": "https://r", "updated_at": reviewed_at}]}])
+
+    def run_merge(comments, extra_argv=()):
+        calls = []
+        pr_views = [json.dumps(pr_open), json.dumps(pr_merged)]
+
+        def fake_gh(cfg, *args):
+            calls.append(args)
+            joined = " ".join(args)
+            if args[:3] == ("gh", "pr", "view"):
+                return SimpleNamespace(returncode=0, stdout=pr_views.pop(0), stderr="")
+            if args == ("gh", "api", "repos/o/r"):
+                return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+            if "check-runs" in joined:
+                return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+            if "commits/abc123/status" in joined:
+                return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+            if "issues/42/comments" in joined:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([comments]), stderr="")
+            if "issues/42" in joined:
+                return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+            if args[:3] == ("gh", "pr", "merge"):
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            pytest.fail(f"unexpected call: {args}")
+
+        monkeypatch.setattr(orchestrate, "call", fake_gh)
+        monkeypatch.setattr(rule, "call", fake_gh)
+        return ding.main(["merge", "7", "abc", *extra_argv]), calls
+
+    actionable_post = {"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/c1",
+                       "body": "总工程师：合入前要改\n类型：可执行\n请补测试"}
+    record_post = {"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/c2",
+                   "body": "总工程师：备注\n类型：记录\n仅供参考"}
+    actionable_pre = {"created_at": "2026-12-07T21:00:00Z", "html_url": "https://r/c0",
+                      "body": "总工程师：早先裁定\n类型：可执行\n已处理"}
+
+    code, calls = run_merge([actionable_post])
+    assert code == 1 and "post-review actionable ruling" in capsys.readouterr().err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    code, calls = run_merge([actionable_post], ("--ack-ruling",))
+    assert code == 0 and any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    code, calls = run_merge([record_post, actionable_pre])
+    assert code == 0 and any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+
+def test_review_and_merge_support_cross_repo_override(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/kitchen"\n[merge]\nreview_check = "review"\n'
+                                'required_checks = ["hca-check"]\nrefresh = "false {pr}"\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    body = tmp_path / "review.md"
+    body.write_text("Looks good.", encoding="utf-8")
+    calls = []
+    sha = "abcdef0123456789"
+    monkeypatch.setattr(orchestrate, "call", fake_call([
+        (0, json.dumps({"headRefOid": sha})),
+        (0, '{"html_url":"https://github.com/o/other/pull/20#issuecomment-1"}'),
+        (0, "{}"),
+    ], calls))
+    assert ding.main(["review", "20", sha[:8], "pass", "--repo", "o/other", "--ticket", "42",
+                      "--body-file", str(body)]) == 0
+    assert calls[0][:6] == ("gh", "pr", "view", "20", "--repo", "o/other")
+    assert calls[1][2] == "repos/o/other/issues/20/comments"
+    assert calls[2][2] == f"repos/o/other/statuses/{sha}"
+
+    pr_open = json.loads(view(head=sha)[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", head=sha)[1]) | {"labels": []}
+    pr_views = [json.dumps(pr_open), json.dumps(pr_merged)]
+    merge_calls = []
+
+    def fake_merge_call(cfg, *args):
+        merge_calls.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=pr_views.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if f"commits/{sha}/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": sha, "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_merge_call)
+    assert ding.main(["merge", "20", sha[:8], "--repo", "o/other"]) == 0
+    err = capsys.readouterr().err
+    assert "skipping [merge] refresh for cross-repo o/other" in err
+    assert any(c[:6] == ("gh", "pr", "merge", "20", "--repo", "o/other") for c in merge_calls)
+
+    assert ding.main(["merge", "20", sha[:8], "--repo", "invalid-repo"]) == 1
+    assert "--repo must look like owner/name" in capsys.readouterr().err
+
+
 def test_log_needs_a_ticket(tmp_path, capsys):
     args = SimpleNamespace(item=["a"], pending=[], issue=None)
     assert orchestrate.log(args, settings(tmp_path)) == 1

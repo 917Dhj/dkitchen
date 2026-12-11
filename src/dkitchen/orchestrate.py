@@ -20,7 +20,7 @@ import shlex
 import subprocess
 import sys
 
-from dkitchen import ding, watch
+from dkitchen import ding, kitchens, truncate, watch
 from dkitchen.config import Config
 
 
@@ -55,9 +55,12 @@ def comment(config: Config, repo: str, issue: int, body: str) -> int:
     return 0
 
 
-def head_checks(config: Config, repo: str, sha: str) -> dict:
+def head_checks(config: Config, repo: str, sha: str, *,
+                timestamps: dict[str, str] | None = None,
+                include_required: bool = True) -> dict:
     """Read the latest check runs and statuses on the exact reviewed commit, without polling."""
-    if not (config.merge.required_checks or config.merge.review_check):
+    required = config.merge.required_checks if include_required else ()
+    if not (required or config.merge.review_check):
         return {}
     checks = {}
     for endpoint in ("check-runs?filter=latest&per_page=100", "status?per_page=100"):
@@ -73,6 +76,10 @@ def head_checks(config: Config, repo: str, sha: str) -> dict:
             elif page["sha"] == sha:
                 for status in page["statuses"]:
                     checks.setdefault(status["context"], []).append((status["state"], status["target_url"]))
+                    if timestamps is not None and status["state"] == "success":
+                        stamp = status.get("updated_at") or status.get("created_at") or ""
+                        if isinstance(stamp, str) and stamp > timestamps.get(status["context"], ""):
+                            timestamps[status["context"]] = stamp
     return checks
 
 
@@ -86,7 +93,9 @@ def default_branch(config: Config, repo: str) -> str:
     return branch
 
 
-def readiness(config: Config, repo: str, pr: dict, branch: str, checks: dict | None = None) -> dict:
+def readiness(config: Config, repo: str, pr: dict, branch: str, checks: dict | None = None, *,
+              timestamps: dict[str, str] | None = None,
+              include_required: bool = True) -> dict:
     """GitHub facts on this HEAD, shared by merge, watch and waits."""
     reasons = []
     if pr["state"] != "OPEN":
@@ -97,8 +106,10 @@ def readiness(config: Config, repo: str, pr: dict, branch: str, checks: dict | N
         reasons.append(f"PR base is {pr['baseRefName']}, not repository default branch {branch}")
     pending_only = not reasons
     sha = pr["headRefOid"]
-    checks = head_checks(config, repo, sha) if checks is None else checks
-    required = config.merge.required_checks + ((config.merge.review_check,) if config.merge.review_check else ())
+    checks = (head_checks(config, repo, sha, timestamps=timestamps, include_required=include_required)
+              if checks is None else checks)
+    required = ((config.merge.required_checks if include_required else ())
+                + ((config.merge.review_check,) if config.merge.review_check else ()))
     for name in dict.fromkeys(required):
         for state, url in checks.get(name, [("missing", None)]):
             if state in {"pending", "missing", None}:
@@ -117,16 +128,93 @@ def readiness(config: Config, repo: str, pr: dict, branch: str, checks: dict | N
             "pending_only": bool(reasons) and pending_only}
 
 
+def linked_tickets(pr_body: str, kitchen_repo: str) -> list[int]:
+    """Ticket numbers cited by a PR body as `#N` or `<kitchen_repo>/issues/N`, deduplicated in order."""
+    if not pr_body:
+        return []
+    pattern = re.compile(
+        rf"https://github\.com/{re.escape(kitchen_repo)}/issues/([1-9][0-9]*)(?!\d)"
+        r"|(?<![0-9A-Za-z/#])#([1-9][0-9]*)(?!\d)"
+    )
+    found: list[int] = []
+    for match in pattern.finditer(pr_body):
+        number = int(match.group(1) or match.group(2))
+        if number not in found:
+            found.append(number)
+    return found
+
+
+def _has_hold_label(labels: object, hold_label: str) -> bool:
+    if not hold_label or not isinstance(labels, list):
+        return False
+    return any(isinstance(label, dict) and label.get("name") == hold_label for label in labels)
+
+
+def _is_actionable_ruling(body: str, config: Config) -> bool:
+    """True when `body` is a designer ruling whose type is in [rule] default_notify_types (ignoring record)."""
+    if not body:
+        return False
+    lines = body.replace("\r\n", "\n").split("\n")
+    if not lines[0].startswith(config.designer_signatures) or len(lines) < 2:
+        return False
+    prefix_re = re.compile(rf"^{re.escape(config.rule.type_label)}\s*[:：]\s*(.+?)\s*$")
+    match = prefix_re.match(lines[1])
+    if match is None:
+        return False
+    kind = match.group(1).strip()
+    return kind in config.rule.default_notify_types
+
+
+def _check_hold_and_rulings(config: Config, pr: dict, reviewed_at: str | None, *,
+                            ack_ruling: bool = False) -> str | None:
+    """Return a refusal message if PR or linked tickets carry hold-merge or unacknowledged post-review rulings."""
+    hold_label = config.merge.hold_label
+    if _has_hold_label(pr.get("labels"), hold_label):
+        return f"PR carries hold label {hold_label!r}; remove it before merging"
+    kitchen_repo = config.kitchen_repo()
+    tickets = linked_tickets(pr.get("body") or "", kitchen_repo)
+    if not tickets:
+        return None
+    for ticket in tickets:
+        if hold_label:
+            issue_res = call(config, "gh", "api", f"repos/{kitchen_repo}/issues/{ticket}")
+            if issue_res.returncode:
+                raise RuntimeError(f"cannot read linked ticket #{ticket}: {issue_res.stderr.strip()}")
+            issue_data = json.loads(issue_res.stdout)
+            if _has_hold_label(issue_data.get("labels"), hold_label):
+                return f"linked ticket #{ticket} carries hold label {hold_label!r}; remove it before merging"
+        if not ack_ruling and reviewed_at:
+            from dkitchen import rule
+            comments = rule.comments_of(config, kitchen_repo, ticket)
+            post_rulings = [
+                c for c in comments
+                if isinstance(c, dict) and (c.get("created_at") or "") > reviewed_at
+                and _is_actionable_ruling(c.get("body") or "", config)
+            ]
+            if post_rulings:
+                summary = "\n".join(
+                    f"  - {c.get('html_url', '')} ({c.get('created_at', '')}): {truncate(rule.first_line(c.get('body') or ''), 80)}"
+                    for c in post_rulings
+                )
+                return (f"linked ticket #{ticket} has {len(post_rulings)} post-review actionable ruling(s) after "
+                        f"{reviewed_at}:\n{summary}\nVerify they are addressed, then rerun with --ack-ruling")
+    return None
+
+
 def review(args, config: Config) -> int:
     """Record a verdict on a PR HEAD: as a PR comment and commit status, or, in a shared code repo, on its ticket."""
-    if config.shared and getattr(args, "ticket", None) is None:
+    explicit_repo = getattr(args, "repo", None)
+    if explicit_repo is not None and not kitchens.REPO.fullmatch(explicit_repo):
+        return fail(f"--repo must look like owner/name, not {explicit_repo!r}")
+    cross_repo = explicit_repo is not None and explicit_repo != config.code_repo()
+    if config.shared and not cross_repo and getattr(args, "ticket", None) is None:
         return fail(f"{config.code_repo()} is shared, so a PR verdict goes on its ticket, not the PR: "
                     "add --ticket N, the ticket whose PR line names it")
-    if not config.shared and not config.split and getattr(args, "ticket", None) is not None:
+    if not config.shared and not config.split and not cross_repo and getattr(args, "ticket", None) is not None:
         return fail(f"{config.code_repo()} is not shared, so a PR verdict goes on the PR; drop --ticket")
-    if not config.shared and not config.merge.review_check:
+    if (not config.shared or cross_repo) and not config.merge.review_check:
         return fail("ding review requires [merge] review_check")
-    repo = config.code_repo()
+    repo = explicit_repo or config.code_repo()
     result = call(config, "gh", "pr", "view", str(args.pr), "--repo", repo, "--json", "headRefOid")
     if result.returncode:
         return fail(f"cannot read PR HEAD: {result.stderr.strip()}")
@@ -139,7 +227,7 @@ def review(args, config: Config) -> int:
     if not args.sha or not sha.startswith(args.sha):
         return fail(f"PR #{args.pr} HEAD is now {sha}, not the reviewed {args.sha}; review it again")
     line = config.merge.review_pass if args.verdict == "pass" else config.merge.review_changes
-    if config.shared:
+    if config.shared and not cross_repo:
         from dkitchen import outbound, verdict
 
         try:
@@ -151,7 +239,7 @@ def review(args, config: Config) -> int:
                         "the PR. Nothing posted")
         return verdict.review_ticket(args, config, f"{line.replace('{sha}', sha[:8])} ({repo}#{args.pr})")
     body = f"{line.replace('{sha}', sha[:8])}\n\n{Path(args.body_file).read_text(encoding='utf-8')}"
-    if config.split:
+    if config.split and not cross_repo:
         from dkitchen import outbound
 
         try:
@@ -229,13 +317,18 @@ def refresh(config: Config, repo: str, number: int, pr: dict, branch: str) -> st
 
 
 def merge(args, config: Config) -> int:
-    repo = config.code_repo()
-    if config.merger == "team":
+    explicit_repo = getattr(args, "repo", None)
+    if explicit_repo is not None and not kitchens.REPO.fullmatch(explicit_repo):
+        return fail(f"--repo must look like owner/name, not {explicit_repo!r}")
+    cross_repo = explicit_repo is not None and explicit_repo != config.code_repo()
+    repo = explicit_repo or config.code_repo()
+    if config.merger == "team" and not cross_repo:
         return fail(f"the team merges PRs in {repo} ([merge] by = team{'' if config.merge.by else ', the default for a shared code repo'}); "
                     "nothing done")
 
     def view() -> dict:
-        result = call(config, "gh", "pr", "view", str(args.pr), "--repo", repo, "--json", "isDraft,state,headRefOid,mergeCommit,body,baseRefName")
+        result = call(config, "gh", "pr", "view", str(args.pr), "--repo", repo, "--json",
+                      "isDraft,state,headRefOid,mergeCommit,body,baseRefName,labels")
         if result.returncode:
             raise RuntimeError(result.stderr.strip())
         return json.loads(result.stdout)
@@ -253,13 +346,22 @@ def merge(args, config: Config) -> int:
         branch = default_branch(config, repo)
         if pr["baseRefName"] != branch:
             return fail(f"PR base is {pr['baseRefName']}, not repository default branch {branch}")
-        failures = readiness(config, repo, pr, branch)["reasons"]
+        timestamps: dict[str, str] = {}
+        failures = readiness(config, repo, pr, branch, timestamps=timestamps,
+                             include_required=not cross_repo)["reasons"]
         if failures:
             return fail("PR readiness blocks merge:\n" + "\n".join(failures))
+        reviewed_at = timestamps.get(config.merge.review_check) if config.merge.review_check else None
+        blocked = _check_hold_and_rulings(config, pr, reviewed_at, ack_ruling=getattr(args, "ack_ruling", False))
+        if blocked:
+            return fail(blocked)
         if config.merge.refresh:
-            refused = refresh(config, repo, args.pr, pr, branch)
-            if refused:
-                return fail(refused)
+            if cross_repo:
+                print(f"ding: skipping [merge] refresh for cross-repo {repo}", file=sys.stderr)
+            else:
+                refused = refresh(config, repo, args.pr, pr, branch)
+                if refused:
+                    return fail(refused)
         result = call(config, "gh", "pr", "merge", str(args.pr), "--repo", repo, "--merge",
                       "--match-head-commit", pr["headRefOid"])
         if result.returncode:

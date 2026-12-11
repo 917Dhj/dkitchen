@@ -2399,16 +2399,22 @@ def main(argv=None) -> int:
                      help="PR number, reviewed HEAD (full SHA or prefix), and pass or changes; with --ticket, only the verdict")
     sub.add_argument("--ticket", type=int, help="Ticket whose run stage was verified, instead of a PR; with PR SHA, the ticket whose code issues the text may cite")
     sub.add_argument("--body-file", required=True, type=Path, help="UTF-8 review text")
+    sub.add_argument("--repo", help="Target PR repository OWNER/REPO (overrides configured code repo)")
     sub = commands.add_parser("merge", help="Merge a reviewed PR at the reviewed HEAD",
                               description="Merge only at the reviewed HEAD into the default branch. With [merge] review_check set, "
                                           "require that review status on the HEAD. In .dkitchen.toml, [merge] required_checks = [\"ci\"] "
                                           "requires success on that exact HEAD. Default: [] (no check gate). "
                                           "Missing, pending, failed, neutral or skipped checks refuse immediately; "
-                                          "there is no bypass flag. With [merge] refresh = \"CMD {pr} --base {tip}\", CMD then "
+                                          "there is no bypass flag. Refuses PRs or linked tickets carrying [merge] hold_label "
+                                          "(default 'hold-merge') or unacknowledged post-review actionable rulings (--ack-ruling). "
+                                          "With [merge] refresh = \"CMD {pr} --base {tip}\", CMD then "
                                           "runs in the repo root and must validate against {tip}: a nonzero exit refuses, and it runs again (at most 3 times) while the "
                                           "default branch moves.")
     sub.add_argument("pr", type=int, help="PR number")
     sub.add_argument("sha", help="The HEAD that was reviewed (full or prefix)")
+    sub.add_argument("--repo", help="Target PR repository OWNER/REPO (overrides configured code repo)")
+    sub.add_argument("--ack-ruling", action="store_true",
+                     help="Proceed despite post-review actionable rulings on linked ticket(s)")
     sub = commands.add_parser("log", help="Post an entry to the orchestrator log ticket",
                               description="Post a signed, UTC-stamped entry to the orchestrator log ticket. With [log] issue "
                                           "set, --issue N for any other ticket is refused (use `gh issue comment` for a note on "
