@@ -35,6 +35,8 @@ ISSUE_REPOSITORY = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 STATUS_FIELDS = "Status,Waiting on,Key numbers,Next"
 SHELL_PROGRAMS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
 NO_LISTENER_EXIT = 3  # `ding send`: queued in a Claude Code inbox that no `ding inbox --wait` reads yet
+MAX_TARGET_CANDIDATES = 20
+SENDMESSAGE_ADDRESS = re.compile(r"^(?:uds|bridge|did):")
 ISSUE_MAP_WORKERS = 4  # bounded concurrent page fetches for open-issue comment scans
 
 
@@ -775,6 +777,9 @@ def resolve_target(target: str | None, issue: int | None, path: str | None, *, r
         from dkitchen import config, roles
         return roles.target(role, config.load())
     target = normalize_target(target, issue)
+    if target and SENDMESSAGE_ADDRESS.match(target):
+        raise ValueError(f"{target!r} is a SendMessage address, not a ding target; "
+                         "use --role NAME, claude:<id>, agy:<id>, or '#N'.")
     if target and (inbox.is_target(target) or target.startswith("local_")):
         return inbox.target(target)
     try:
@@ -795,8 +800,12 @@ def resolve_target(target: str | None, issue: int | None, path: str | None, *, r
     if len(matches) == 1:
         return matches[0]["id"]
     candidates = matches or threads
+    shown = candidates[:MAX_TARGET_CANDIDATES]
     listing = "\n".join(f"  {display_cell(thread['name'])} ({thread['id']}) {display_cell(thread['cwd'])}"
-                        for thread in candidates) or "  none"
+                        for thread in shown) or "  none"
+    if len(candidates) > MAX_TARGET_CANDIDATES:
+        listing += (f"\n  ... and {len(candidates) - MAX_TARGET_CANDIDATES} more "
+                    "(run 'ding board --all' to list all sessions)")
     raise ValueError(f"Found {len(matches)} sessions named {target!r}. Candidates:\n{listing}")
 
 
@@ -2307,10 +2316,13 @@ def claim_task(args) -> int:
                          "a Claude Code session (CLAUDE_CODE_SESSION_ID), or an Antigravity session "
                          "(ANTIGRAVITY_CONVERSATION_ID)")
     kind, session_id = caller
-    target = normalize_target(args.ticket, None)
+    raw_ticket = args.ticket.strip() if isinstance(args.ticket, str) else args.ticket
+    if isinstance(raw_ticket, str) and re.fullmatch(r"[1-9][0-9]*", raw_ticket):
+        raw_ticket = f"#{raw_ticket}"
+    target = normalize_target(raw_ticket, None)
     match = re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target or "")
     if not match:
-        raise ValueError("claim takes a ticket: '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
+        raise ValueError("claim takes a ticket: 'NUMBER', '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     repo, number = match[1], int(match[2])
     me = session_id if kind == "codex" else inbox.target(session_id, kind)
     if not args.replace:
@@ -2397,6 +2409,7 @@ def main(argv=None) -> int:
                        help="Minimum age in seconds for the local unwrapped process audit (default: 600)")
     board.add_argument("--min-cpu", type=nonnegative_number, default=10,
                        help="Minimum lifetime CPU percent per core outside tmux panes (default: 10)")
+    send_parser = None
     for action, summary in (("read", "Print a session's latest final reply"),
                             ("status", "Print a session's App Server status as JSON"),
                             ("info", "Print a session's ID, name, working directory, and status as JSON"),
@@ -2410,6 +2423,16 @@ def main(argv=None) -> int:
             sub.add_argument("--no-progress", metavar="REASON",
                              help="The task has no progress file; exempts [launch] require's progress and records why")
             sub.add_argument("name", help="Name of the dedicated ding-NAME tmux session and its first window")
+        elif action == "send":
+            send_parser = sub
+            sub.add_argument("target_or_message", nargs="?", metavar="TARGET",
+                             help="Target (UUID, claude:<id>, agy:<id>, name, '#NUMBER', OWNER/REPO#NUMBER, or URL), or message when --issue/--role is given")
+            sub.add_argument("positional_message", nargs="?", metavar="MESSAGE",
+                             help="Optional message text (alternative to --message / --message-file)")
+            target = sub.add_mutually_exclusive_group()
+            target.add_argument("--issue", type=int, help="Issue's latest owner line, or its unique Codex session")
+            target.add_argument("--role", metavar="NAME",
+                                help="Standing role held by a session (`ding role take NAME`), aliases included")
         else:
             target = sub.add_mutually_exclusive_group(required=True)
             target.add_argument("thread_id", nargs="?", help="Session UUID, claude:<id>, agy:<id>, exact name, '#NUMBER', OWNER/REPO#NUMBER, or GitHub issue/pull URL")
@@ -2423,7 +2446,7 @@ def main(argv=None) -> int:
         if action == "rename":
             sub.add_argument("--name", required=True, help="New session name, preserved exactly as supplied")
         if action in {"send", "run", "launch"}:
-            message = sub.add_mutually_exclusive_group(required=action != "launch")
+            message = sub.add_mutually_exclusive_group(required=action == "run")
             message.add_argument("--message", help="Message text, or '-' to read stdin")
             message.add_argument("--message-file", help="UTF-8 message file")
             sub.add_argument("--from", dest="sender", help="Prefix the message with '[from NAME]' on its own line")
@@ -2446,7 +2469,7 @@ def main(argv=None) -> int:
                               description="Run by the executor itself. Posts `Codex owner:`, `Claude owner:`, or "
                                           "`Agy owner:` with a status block, refusing while another working executor "
                                           "owns the ticket.")
-    sub.add_argument("ticket", help="'#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
+    sub.add_argument("ticket", help="'NUMBER', '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     sub.add_argument("--replace", action="store_true", help="Take over a ticket another working session owns")
     sub.add_argument("--deps-open", metavar="REASON",
                      help="Claim although a ticket on the ticket's dependency line is still open, and put REASON "
@@ -2739,7 +2762,32 @@ def main(argv=None) -> int:
         separator = argv.index("--")
         command = argv[separator + 1:]
         argv = argv[:separator]
-    args = parser.parse_args(argv)
+    if argv and argv[0] == "send" and send_parser is not None:
+        args = send_parser.parse_intermixed_args(argv[1:])
+        args.action = "send"
+    else:
+        args = parser.parse_args(argv)
+    if args.action == "send":
+        positionals = [value for value in (args.target_or_message, args.positional_message) if value is not None]
+        has_flag_target = args.issue is not None or args.role is not None
+        if has_flag_target:
+            if len(positionals) > 1:
+                send_parser.error("too many positional arguments for send")
+            args.thread_id = None
+            if len(positionals) == 1:
+                if args.message is not None or args.message_file is not None:
+                    send_parser.error("positional message cannot be combined with --message or --message-file")
+                args.message = positionals[0]
+        else:
+            if not positionals:
+                send_parser.error("send requires a target (TARGET, --issue, or --role)")
+            args.thread_id = positionals[0]
+            if len(positionals) == 2:
+                if args.message is not None or args.message_file is not None:
+                    send_parser.error("positional message cannot be combined with --message or --message-file")
+                args.message = positionals[1]
+        if args.message is None and args.message_file is None:
+            send_parser.error("send requires a message (positional MESSAGE, --message, or --message-file)")
     if args.action == "rename" and not args.name.strip():
         parser.error("--name must contain non-whitespace text")
     if getattr(args, "issue", None) is not None and args.issue <= 0:

@@ -156,6 +156,8 @@ ding inbox --all            # every message, read or not
 
 **`claim`** reads the calling session's identity (`CODEX_THREAD_ID`, `CLAUDE_CODE_HOST_SESSION_ID`/`CLAUDE_CODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`) and posts on the ticket a status block saying work has started, the owner line, and the session line. It refuses while another working executor owns the ticket, unless `--replace`, and while a ticket on its [dependency line](#create-a-session-new) is open, unless `--deps-open REASON`. When the session's directory is a git worktree other than the repository's main checkout, `claim` also registers it for the ticket, so [`ding close`](#closing-a-ticket-own-and-close) removes it. Then it prints the next step: for a Claude Code or `agy` session, starting the waiter.
 
+`claim` accepts a bare positive ticket number (`ding claim 57`, normalized to `'#57'`), `'#57'`, `OWNER/REPO#57`, or the issue URL.
+
 **Delivery.** `send`, `relay`, the notifications of `rule` and `review --ticket`, and the exit wake of `launch` reach a Claude Code session by appending to its inbox:
 
 | Outcome | Meaning | Exit |
@@ -309,6 +311,8 @@ ding send '#42' --from orchestrator --message 'Stage 2 is approved within the ti
 ding send '#42' --from orchestrator --message-file note.md
 printf '%s\n' 'Short note' | ding send '#42' --message -
 ```
+
+The message can also be passed as a positional argument, intermixed with flags (`ding send '#42' 'Short note'`, or `ding send --role Designer 'Short note'` when `--role` or `--issue` names the target); it cannot be combined with `--message` or `--message-file`.
 
 `--from NAME` adds a first line `[from NAME]`, so the receiver knows who is talking. Without `--from`, a session that holds exactly one standing role (`ding role take`) sends as that role, to any target; a session that holds none or several sends unnamed, as before. Message files are read as UTF-8.
 
