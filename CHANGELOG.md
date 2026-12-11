@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.6
+
+- **`ding close` closes the ticket whatever the owner state, and archives idle Codex owners.** It used to refuse while any owner's Codex session was unarchived, even one idle for days; nothing archived Codex sessions, so in one kitchen all 30 open done tickets were refused (#137). `ding close` now closes the issue first. Registered worktrees and copies are kept only for an owner actively running a turn (Codex `status.type == "active"`, or the existing Claude Code / Antigravity checks), or when the Codex owners cannot be fully verified because a socket failed to probe and an owner was not found elsewhere; each kept copy is printed with the reason. After closing, idle or not-loaded Codex owners are archived with `thread/archive` (`--dry-run` prints them). `ding claim` and `ding new --issue` still treat every unarchived Codex session, idle included, as owning the ticket (#141).
+
 ## 0.6.5
 
 - **`ding waits` finishes on a large repository.** `issue_map()` paged every issue and every comment ever written, so on a repository with 2,500+ issues `ding waits` hit the 60-second timeout and its `stalled:` output degraded. It now reads open issues only, fetches their comments with bounded concurrency and early stop, skips the `[log]` issue, and caches comment pages by ETag; transient GitHub and TLS errors share one retry path. On one kitchen (54 open issues, 7,234 comments) a cold run takes 31 s and a warm one 16 s, against 185 s before. Sessions on closed tickets are no longer mapped to them. A compound `Waiting on` line is cleared clause by clause as its PRs merge, and an open ticket marked done and idle for more than 24 hours is reported as stalled (`--stalled-hours 0` turns this off) (#129, #133).
