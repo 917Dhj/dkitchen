@@ -23,6 +23,7 @@ from uuid import UUID, uuid4
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterator
 
@@ -499,6 +500,21 @@ def ticket_owners(repo: str, number: int) -> list[str]:
     return owners
 
 
+@dataclass(frozen=True)
+class TicketOwnerStatus:
+    owners: list[str]
+    working: list[dict]
+    idle_codex: list[dict]
+    codex_unreachable: bool
+    probe_errors: tuple[str, ...] = ()
+    missing_codex: tuple[str, ...] = ()
+
+
+def _is_active_codex_thread(thread: dict) -> bool:
+    status = thread.get("status")
+    return isinstance(status, dict) and status.get("type") == "active"
+
+
 def live_owners(call, owners: list[str]) -> list[dict]:
     """The owners whose sessions are not archived."""
     if not owners:
@@ -507,28 +523,75 @@ def live_owners(call, owners: list[str]) -> list[dict]:
     return [live[owner] for owner in owners if owner in live]
 
 
-def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
-    """The ticket's owners still working: unarchived Codex sessions, or active Claude Code / Antigravity sessions."""
+def inspect_ticket_owners(repo: str, number: int, path: str | None) -> TicketOwnerStatus:
+    """Inspect a ticket's owners: who is working right now, which Codex owners are idle/unarchived,
+    and whether Codex owners could not be fully verified across App Server sockets."""
     owners = ticket_owners(repo, number)
-    found = []
+    working: list[dict] = []
+    idle_codex: list[dict] = []
+    codex_unreachable = False
+    probe_errors: list[str] = []
+    missing_codex: list[str] = []
     codex = [owner for owner in owners if not inbox.is_target(owner)]
     if codex:
+        codex_set = set(codex)
+        # Prefer the most active/loaded state seen across reachable sockets: active (2) > idle (1) > notLoaded (0).
+        rank = {"active": 2, "idle": 1}
+        by_id: dict[str, tuple[int, str, dict]] = {}
+        probed = 0
         try:
-            seen: dict[str, dict] = {}
-            probe_errors: list[str] = []
-            for sock in socket_candidates(path):
-                try:
-                    with app_server(sock) as call:
-                        for thread in live_owners(call, codex):
-                            seen.setdefault(thread["id"], {"id": thread["id"], "name": thread.get("name")})
-                except (ValueError, OSError) as exc:
-                    probe_errors.append(f"{sock}: {exc}")
-            found += list(seen.values())
-            if probe_errors and not seen:
-                raise ValueError("; ".join(probe_errors))
+            sockets = socket_candidates(path)
         except (ValueError, OSError) as exc:
+            codex_unreachable = True
+            missing_codex = list(codex)
             print(f"ding: could not check the ticket's Codex owners ({', '.join(codex)}): {exc}; "
                   "if one of them still works the ticket, stop", file=sys.stderr)
+        else:
+            for sock in sockets:
+                try:
+                    with app_server(sock) as call:
+                        threads = list_threads(call)
+                    probed += 1
+                except (ValueError, OSError) as exc:
+                    reason = " ".join(str(exc).split()) or type(exc).__name__
+                    probe_errors.append(f"{sock}: {reason}")
+                    continue
+                for thread in threads:
+                    tid = thread["id"]
+                    if tid not in codex_set:
+                        continue
+                    status_type = thread.get("status", {}).get("type", "")
+                    score = rank.get(status_type, 0)
+                    prev = by_id.get(tid)
+                    if prev is None or score > prev[0]:
+                        by_id[tid] = (score, sock, thread)
+            if probed == 0:
+                codex_unreachable = True
+                missing_codex = list(codex)
+                detail = "; ".join(probe_errors) if probe_errors else "no App Server socket"
+                print(f"ding: could not check the ticket's Codex owners ({', '.join(codex)}): {detail}; "
+                      "if one of them still works the ticket, stop", file=sys.stderr)
+            else:
+                for owner in codex:
+                    entry = by_id.get(owner)
+                    if entry is None:
+                        missing_codex.append(owner)
+                        continue
+                    _, sock, thread = entry
+                    if _is_active_codex_thread(thread):
+                        working.append({"id": thread["id"], "name": thread.get("name")})
+                    else:
+                        idle_codex.append({
+                            "id": thread["id"],
+                            "name": thread.get("name"),
+                            "socket": sock,
+                            "status": thread.get("status", {}).get("type", "unknown"),
+                        })
+                if probe_errors and missing_codex:
+                    codex_unreachable = True
+                    detail = "; ".join(probe_errors)
+                    print(f"ding: could not check the ticket's Codex owners ({', '.join(missing_codex)}): {detail}; "
+                          "if one of them still works the ticket, stop", file=sys.stderr)
     for owner in owners:
         if not inbox.is_target(owner):
             continue
@@ -545,8 +608,24 @@ def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
         if running or inbox.active(owner):
             name = title or (f"{inbox.label(kind)} session, running" if running else
                              f"{inbox.label(kind)} session, waiting or active in the last {inbox.ACTIVE_MINUTES} minutes")
-            found.append({"id": owner, "name": name})
-    return found
+            working.append({"id": owner, "name": name})
+    return TicketOwnerStatus(
+        owners=owners,
+        working=working,
+        idle_codex=idle_codex,
+        codex_unreachable=codex_unreachable,
+        probe_errors=tuple(probe_errors),
+        missing_codex=tuple(missing_codex),
+    )
+
+
+def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
+    """The ticket's owners still working: unarchived Codex sessions, or active Claude Code / Antigravity sessions."""
+    status = inspect_ticket_owners(repo, number, path)
+    live_by_id = {owner["id"]: owner for owner in status.working}
+    for owner in status.idle_codex:
+        live_by_id.setdefault(owner["id"], {"id": owner["id"], "name": owner.get("name")})
+    return [live_by_id[owner] for owner in status.owners if owner in live_by_id]
 
 
 def create_sub_issue(repo: str, parent: int, title: str, body: str, rerun: bool = True) -> int:
@@ -2727,12 +2806,13 @@ def main(argv=None) -> int:
                                           "machine. `ding claim` already registers the executor's own worktree.")
     sub.add_argument("path", help="Existing directory, not a symbolic link or a main checkout")
     sub.add_argument("--ticket", type=int, required=True, metavar="N", help="Ticket that owns the copy")
-    sub = commands.add_parser("close", help="Close a ticket, then remove the worktrees and copies registered to it",
-                              description="Refuses while a working session owns the ticket. Closes it with gh, then "
-                                          "removes what `ding claim` and `ding own` registered for it: a worktree "
-                                          "with `git worktree remove` (never --force: a dirty one is kept), a "
-                                          "registered directory with a recursive delete. Unregistered paths are "
-                                          "never touched.")
+    sub = commands.add_parser("close", help="Close a ticket, archive idle owners, and remove registered copies",
+                              description="Closes the ticket with gh regardless of owner state, archives its idle "
+                                          "Codex and Antigravity owners, then removes what `ding claim` and `ding own` "
+                                          "registered for it unless an owner is actively working or Codex owners cannot "
+                                          "be verified across App Server sockets: a worktree with `git worktree remove` "
+                                          "(never --force: a dirty one is kept), a registered directory with a "
+                                          "recursive delete. Unregistered paths are never touched.")
     sub.add_argument("ticket", type=int, metavar="N")
     sub.add_argument("--comment", help="Comment to leave when closing")
     sub.add_argument("--dry-run", action="store_true", help="Print what would be closed and removed; change nothing")

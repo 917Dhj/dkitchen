@@ -181,8 +181,9 @@ ding close 57 --comment 'Merged in #60.'   # the orchestrator, instead of `gh is
 ding close 57 --dry-run                    # print the plan; change nothing
 ```
 
-`close` refuses while a working session owns the ticket, with the same test as `new` and `claim`. Otherwise it closes the issue with `gh` (with `--comment` when given) and then handles each copy registered to that ticket:
+`close` always closes the issue with `gh` (with `--comment` when given), whatever the owner state. After a successful close it archives the ticket's idle/unloaded Codex owners (`thread/archive`) and idle Antigravity owners (leaving active sessions alone; with `--dry-run`, it prints what would be closed and archived without changing anything). It then handles each copy registered to that ticket:
 
+- if an owner is still working right now (Codex `status.type == "active"`, or active Claude Code / Antigravity), or if the Codex App Server cannot be reached or a socket probe fails while any Codex owner is not found on reachable sockets, the copy stays (with one line naming the owner or failed sockets and the kept path);
 - a worktree is removed with `git worktree remove`, never with `--force`, so a worktree with uncommitted or untracked files stays;
 - a registered directory is deleted recursively;
 - a path already gone is dropped from the registry;
