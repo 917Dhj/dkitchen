@@ -682,6 +682,251 @@ def test_review_and_merge_support_cross_repo_override(tmp_path, monkeypatch, cap
     assert "--repo must look like owner/name" in capsys.readouterr().err
 
 
+def test_linked_tickets_only_matches_explicit_directives_and_ticket_lines():
+    body = (
+        "Summary: see #999, related to #888, follow-up to o/r#777, prefixes #666, references #555.\n"
+        "Ticket #444 explains background; also https://github.com/o/r/issues/333 and Refs PR #222.\n"
+        "Ticket: see #111 for context.\n"
+        "Inline `Closes #101` should be ignored.\n"
+        "```\n"
+        "Fixes #102\n"
+        "票：#103\n"
+        "```\n"
+        "Closes #10. Also mentions #998.\n"
+        "Fixes o/other#20, #21 and https://github.com/a/b/issues/30\n"
+        "Resolves: #40\n"
+        "Refs #50\n"
+        "票：#60\n"
+        "母票：o/kitchen#70\n"
+        "- Ticket: #80, o/other#20\n"
+    )
+    assert orchestrate.linked_tickets(body, "o/target") == [
+        ("o/target", 10),
+        ("o/other", 20),
+        ("o/target", 21),
+        ("a/b", 30),
+        ("o/target", 40),
+        ("o/target", 50),
+        ("o/target", 60),
+        ("o/kitchen", 70),
+        ("o/target", 80),
+    ]
+
+
+def test_merge_ignores_prose_ticket_mentions_and_blocks_explicit_links_including_cross_repo(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/kitchen"')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+
+    # Prose mention of #999 must NOT trigger issue lookup or block merge.
+    pr_prose = json.loads(view(body="See #999 for background; related to o/kitchen#998.")[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", body=pr_prose["body"])[1]) | {"labels": []}
+    pr_views = [json.dumps(pr_prose), json.dumps(pr_merged)]
+    prose_calls = []
+
+    def fake_prose(cfg, *args):
+        prose_calls.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=pr_views.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/kitchen"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call (prose #999 should not be fetched): {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_prose)
+    assert ding.main(["merge", "7", "abc"]) == 0
+    assert any(c[:3] == ("gh", "pr", "merge") for c in prose_calls)
+    capsys.readouterr()
+
+    # Explicit directives and structured ticket lines DO block when the ticket has hold-merge.
+    for body_text in ("Closes #999", "Refs #999", "票：#999", "Ticket: #999", "母票：#999"):
+        pr_linked = json.loads(view(body=body_text)[1]) | {"labels": []}
+        calls = []
+        gh_router(monkeypatch, [
+            (("api", "repos/o/kitchen/issues/999"), json.dumps({"labels": [{"name": "hold-merge"}]})),
+            (("api", "repos/o/kitchen"), json.dumps({"default_branch": "main"})),
+            (("pr", "view", "7"), json.dumps(pr_linked)),
+        ], calls)
+        assert ding.main(["merge", "7", "abc"]) == 1, f"expected block for {body_text!r}"
+        assert "linked ticket #999 carries hold label 'hold-merge'" in capsys.readouterr().err
+        assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    # Cross-repo --repo binds bare #132 to o/other (not o/kitchen), respects explicit o/kitchen#42, and ignores prose #999.
+    pr_cross = json.loads(view(body="Fixes #132.\nRefs o/kitchen#42.\nSee #999 for background.")[1]) | {"labels": []}
+    cross_calls = []
+
+    def fake_cross_hold_other(cfg, *args):
+        cross_calls.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_cross), stderr="")
+        if args == ("gh", "api", "repos/o/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args == ("gh", "api", "repos/o/other/issues/132"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_cross_hold_other)
+    assert ding.main(["merge", "20", "abc", "--repo", "o/other"]) == 1
+    assert "linked ticket o/other#132 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert ("gh", "api", "repos/o/other/issues/132") in cross_calls
+    assert not any("repos/o/kitchen/issues/132" in " ".join(c) for c in cross_calls)
+
+    # When o/other#132 is clean, explicit o/kitchen#42 is still checked in o/kitchen and prose #999 is ignored.
+    cross_calls2 = []
+
+    def fake_cross_hold_kitchen(cfg, *args):
+        cross_calls2.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_cross), stderr="")
+        if args == ("gh", "api", "repos/o/other"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args == ("gh", "api", "repos/o/other/issues/132"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args == ("gh", "api", "repos/o/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_cross_hold_kitchen)
+    assert ding.main(["merge", "20", "abc", "--repo", "o/other"]) == 1
+    assert "linked ticket o/kitchen#42 carries hold label 'hold-merge'" in capsys.readouterr().err
+    assert not any("issues/999" in " ".join(c) for c in cross_calls2)
+
+
+def test_merge_refuses_cleanly_when_linked_ticket_lookup_fails(tmp_path, monkeypatch, capsys):
+    loaded = settings(tmp_path, 'repo = "o/r"\n[merge]\nreview_check = "review"\n')
+    monkeypatch.setattr(config, "load", lambda: loaded)
+    reviewed_at = "2026-12-07T21:31:31Z"
+    pr_open = json.loads(view(head="abc123", body="Closes #42")[1]) | {"labels": []}
+    status_payload = json.dumps([{"sha": "abc123", "statuses": [
+        {"context": "review", "state": "success", "target_url": "https://r", "updated_at": reviewed_at}]}])
+
+    # 1. Issue lookup fails (HTTP 500) -> _check_hold_and_rulings returns refusal without raising, ding merge exits 1.
+    calls = []
+
+    def fake_issue_err(cfg, *args):
+        calls.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if "issues/42" in joined:
+            return SimpleNamespace(returncode=1, stdout="", stderr="gh: Internal Server Error (HTTP 500)")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_issue_err)
+    direct = orchestrate._check_hold_and_rulings(loaded, "o/r", pr_open, reviewed_at)
+    assert direct is not None and "cannot read linked ticket #42" in direct and "HTTP 500" in direct
+
+    assert ding.main(["merge", "7", "abc"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot read linked ticket #42" in err and "HTTP 500" in err and "merge refused" in err
+    assert "cannot read PR #7" not in err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls)
+
+    # 2. Malformed JSON on issue lookup -> refuses cleanly without traceback.
+    monkeypatch.setattr(orchestrate, "call", lambda cfg, *args: (
+        SimpleNamespace(returncode=0, stdout="not-json", stderr="") if "issues/42" in " ".join(args)
+        else fake_issue_err(cfg, *args)
+    ))
+    assert ding.main(["merge", "7", "abc"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot read linked ticket #42" in err and "merge refused" in err
+
+    # 3. Issue lookup succeeds, comments lookup fails -> refuses cleanly without traceback.
+    calls2 = []
+
+    def fake_comments_err(cfg, *args):
+        calls2.append(args)
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pr_open), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
+        if "issues/42/comments" in joined:
+            return SimpleNamespace(returncode=1, stdout="", stderr="gh: API rate limit exceeded (HTTP 403)")
+        if "issues/42" in joined:
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_comments_err)
+    monkeypatch.setattr(rule, "call", fake_comments_err)
+    assert ding.main(["merge", "7", "abc"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot read comments on linked ticket #42" in err and "HTTP 403" in err and "merge refused" in err
+    assert not any(c[:3] == ("gh", "pr", "merge") for c in calls2)
+
+
+def test_merge_notices_when_post_review_ruling_check_is_skipped(tmp_path, monkeypatch, capsys):
+    pr_open = json.loads(view(head="abc123", body="Closes #42")[1]) | {"labels": []}
+    pr_merged = json.loads(view(state="MERGED", head="abc123", body="Closes #42")[1]) | {"labels": []}
+    loaded_no_rc = settings(tmp_path, 'repo = "o/r"\n')
+    loaded_rc = settings(tmp_path, 'repo = "o/r"\n[merge]\nreview_check = "review"\n')
+
+    # Case 1: [merge] review_check is not configured -> prints explicit skip notice on stderr.
+    monkeypatch.setattr(config, "load", lambda: loaded_no_rc)
+    views = [json.dumps(pr_open), json.dumps(pr_merged)]
+
+    def fake_no_rc(cfg, *args):
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=views.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if args == ("gh", "api", "repos/o/r/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_no_rc)
+    assert ding.main(["merge", "7", "abc"]) == 0
+    err = capsys.readouterr().err
+    assert "post-review ruling check skipped" in err and "review_check" in err
+
+    # Case 2: [merge] review_check is configured, but status has no updated_at/created_at -> prints explicit skip notice.
+    monkeypatch.setattr(config, "load", lambda: loaded_rc)
+    views2 = [json.dumps(pr_open), json.dumps(pr_merged)]
+
+    def fake_no_ts(cfg, *args):
+        joined = " ".join(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return SimpleNamespace(returncode=0, stdout=views2.pop(0), stderr="")
+        if args == ("gh", "api", "repos/o/r"):
+            return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
+        if "check-runs" in joined:
+            return SimpleNamespace(returncode=0, stdout='[{"check_runs":[]}]', stderr="")
+        if "commits/abc123/status" in joined:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+                {"context": "review", "state": "success", "target_url": "https://r"}]}]), stderr="")
+        if args == ("gh", "api", "repos/o/r/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+        if args[:3] == ("gh", "pr", "merge"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        pytest.fail(f"unexpected call: {args}")
+
+    monkeypatch.setattr(orchestrate, "call", fake_no_ts)
+    assert ding.main(["merge", "7", "abc"]) == 0
+    err = capsys.readouterr().err
+    assert "post-review ruling check skipped" in err and "updated_at" in err
+
+    # Case 3: With --ack-ruling, skip notice is suppressed since the caller explicitly acknowledged rulings.
+    views3 = [json.dumps(pr_open), json.dumps(pr_merged)]
+    monkeypatch.setattr(orchestrate, "call", lambda cfg, *args: (
+        SimpleNamespace(returncode=0, stdout=views3.pop(0), stderr="") if args[:3] == ("gh", "pr", "view")
+        else fake_no_ts(cfg, *args)
+    ))
+    assert ding.main(["merge", "7", "abc", "--ack-ruling"]) == 0
+    assert "post-review ruling check skipped" not in capsys.readouterr().err
+
+
 def test_log_needs_a_ticket(tmp_path, capsys):
     args = SimpleNamespace(item=["a"], pending=[], issue=None)
     assert orchestrate.log(args, settings(tmp_path)) == 1

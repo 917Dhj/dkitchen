@@ -77,8 +77,11 @@ def head_checks(config: Config, repo: str, sha: str, *,
                 for status in page["statuses"]:
                     checks.setdefault(status["context"], []).append((status["state"], status["target_url"]))
                     if timestamps is not None and status["state"] == "success":
-                        stamp = status.get("updated_at") or status.get("created_at") or ""
-                        if isinstance(stamp, str) and stamp > timestamps.get(status["context"], ""):
+                        raw = status.get("updated_at")
+                        if not isinstance(raw, str) or not raw.strip():
+                            raw = status.get("created_at")
+                        stamp = raw.strip() if isinstance(raw, str) else ""
+                        if stamp and stamp > timestamps.get(status["context"], ""):
                             timestamps[status["context"]] = stamp
     return checks
 
@@ -128,19 +131,84 @@ def readiness(config: Config, repo: str, pr: dict, branch: str, checks: dict | N
             "pending_only": bool(reasons) and pending_only}
 
 
-def linked_tickets(pr_body: str, kitchen_repo: str) -> list[int]:
-    """Ticket numbers cited by a PR body as `#N` or `<kitchen_repo>/issues/N`, deduplicated in order."""
+_REPO_PAT = r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+"
+_ONE_REF_PAT = (
+    rf"(?:\[[^\]]*\]\(https://github\.com/{_REPO_PAT}/issues/[1-9][0-9]*(?:#[\w-]+)?\)"
+    rf"|https://github\.com/{_REPO_PAT}/issues/[1-9][0-9]*(?![0-9A-Za-z_])(?:#[\w-]+)?"
+    rf"|{_REPO_PAT}#[1-9][0-9]*(?![0-9A-Za-z_])"
+    r"|#[1-9][0-9]*(?![0-9A-Za-z_]))"
+)
+_REF_SEP_PAT = r"(?:[ \t]*[,，][ \t]*(?:(?:and|&)[ \t]+)?|[ \t]*[、/;；][ \t]*|[ \t]+(?:and|&)[ \t]+)"
+_REF_LIST_PAT = rf"({_ONE_REF_PAT}(?:{_REF_SEP_PAT}{_ONE_REF_PAT})*)"
+
+_DIRECTIVE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:clos(?:e[sd]?)|fix(?:e[sd])?|resolv(?:e[sd]?)|refs?)"
+    rf"(?:\*{{1,2}})?(?:[ \t]*[:：](?:\*{{1,2}})?[ \t]*|[ \t]+){_REF_LIST_PAT}",
+    re.IGNORECASE,
+)
+_TICKET_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:\*{1,2})?"
+    r"(?:(?:母|父|子|关联|对应)?票|parent[ \t]+ticket|tickets?|issues?)"
+    rf"(?:\*{{1,2}})?[ \t]*[:：](?:\*{{1,2}})?[ \t]*{_REF_LIST_PAT}",
+    re.IGNORECASE,
+)
+_EXTRACT_REF_RE = re.compile(
+    rf"\[[^\]]*\]\(https://github\.com/({_REPO_PAT})/issues/([1-9][0-9]*)(?:#[\w-]+)?\)"
+    rf"|https://github\.com/({_REPO_PAT})/issues/([1-9][0-9]*)(?![0-9A-Za-z_])(?:#[\w-]+)?"
+    rf"|({_REPO_PAT})#([1-9][0-9]*)(?![0-9A-Za-z_])"
+    r"|#([1-9][0-9]*)(?![0-9A-Za-z_])"
+)
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\1).)+?(?<!`)\1(?!`)")
+
+
+def _non_code_lines(text: str) -> list[str]:
+    """Return lines outside fenced code blocks with inline backtick code spans blanked out."""
+    lines: list[str] = []
+    fence: str | None = None
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.lstrip(" \t")
+        if fence is None:
+            match = re.match(r"^(`{3,}|~{3,})", stripped)
+            if match:
+                fence = match.group(1)
+                continue
+            lines.append(_INLINE_CODE_RE.sub(" ", line))
+        elif stripped.startswith(fence) and not stripped.strip(fence[0]).strip():
+            fence = None
+    return lines
+
+
+def linked_tickets(pr_body: str, default_repo: str) -> list[tuple[str, int]]:
+    """Tickets explicitly linked by a PR body as `(repo, number)` pairs, deduplicated in order.
+
+    Recognizes only explicit closing/reference directives (`Closes`/`Fixes`/`Resolves`/`Refs` and
+    their tense variants) and line-start structured ticket lines (`票：`, `母票：`, `Ticket:`,
+    `Issue:`, etc.). Bare `#N` binds to `default_repo`; `owner/repo#N` and issue URLs bind to
+    their explicit repository. Arbitrary prose mentions of `#N` are ignored.
+    """
     if not pr_body:
         return []
-    pattern = re.compile(
-        rf"https://github\.com/{re.escape(kitchen_repo)}/issues/([1-9][0-9]*)(?!\d)"
-        r"|(?<![0-9A-Za-z/#])#([1-9][0-9]*)(?!\d)"
-    )
-    found: list[int] = []
-    for match in pattern.finditer(pr_body):
-        number = int(match.group(1) or match.group(2))
-        if number not in found:
-            found.append(number)
+    found: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def add_refs(segment: str) -> None:
+        for ref in _EXTRACT_REF_RE.finditer(segment):
+            ref_repo = ref.group(1) or ref.group(3) or ref.group(5) or default_repo
+            number = int(ref.group(2) or ref.group(4) or ref.group(6) or ref.group(7))
+            key = (ref_repo.lower(), number)
+            if key not in seen:
+                seen.add(key)
+                found.append((ref_repo, number))
+
+    for line in _non_code_lines(pr_body):
+        ticket_line = _TICKET_LINE_RE.match(line)
+        if ticket_line:
+            add_refs(ticket_line.group(1))
+            rest = line[ticket_line.end():]
+        else:
+            rest = line
+        for match in _DIRECTIVE_RE.finditer(rest):
+            add_refs(match.group(1))
     return found
 
 
@@ -165,39 +233,63 @@ def _is_actionable_ruling(body: str, config: Config) -> bool:
     return kind in config.rule.default_notify_types
 
 
-def _check_hold_and_rulings(config: Config, pr: dict, reviewed_at: str | None, *,
-                            ack_ruling: bool = False) -> str | None:
-    """Return a refusal message if PR or linked tickets carry hold-merge or unacknowledged post-review rulings."""
+def _check_hold_and_rulings(config: Config, repo: str, pr: dict, reviewed_at: str | None, *,
+                            ack_ruling: bool = False, cross_repo: bool = False) -> str | None:
+    """Return a refusal message if PR or linked tickets carry hold-merge, fail lookup, or have post-review rulings."""
     hold_label = config.merge.hold_label
     if _has_hold_label(pr.get("labels"), hold_label):
         return f"PR carries hold label {hold_label!r}; remove it before merging"
-    kitchen_repo = config.kitchen_repo()
-    tickets = linked_tickets(pr.get("body") or "", kitchen_repo)
+    tickets = linked_tickets(pr.get("body") or "", repo)
     if not tickets:
         return None
-    for ticket in tickets:
-        if hold_label:
-            issue_res = call(config, "gh", "api", f"repos/{kitchen_repo}/issues/{ticket}")
-            if issue_res.returncode:
-                raise RuntimeError(f"cannot read linked ticket #{ticket}: {issue_res.stderr.strip()}")
-            issue_data = json.loads(issue_res.stdout)
+
+    def ticket_label(ticket_repo: str, ticket: int) -> str:
+        return f"{ticket_repo}#{ticket}" if cross_repo or ticket_repo.lower() != repo.lower() else f"#{ticket}"
+
+    if hold_label:
+        for ticket_repo, ticket in tickets:
+            label = ticket_label(ticket_repo, ticket)
+            try:
+                issue_res = call(config, "gh", "api", f"repos/{ticket_repo}/issues/{ticket}")
+                if issue_res.returncode:
+                    detail = (issue_res.stderr or issue_res.stdout).strip() or f"gh api exited {issue_res.returncode}"
+                    return f"cannot read linked ticket {label} to check {hold_label!r} label: {detail}; merge refused"
+                issue_data = json.loads(issue_res.stdout)
+                if not isinstance(issue_data, dict):
+                    raise TypeError(f"expected JSON object, got {type(issue_data).__name__}")
+            except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+                return f"cannot read linked ticket {label} to check {hold_label!r} label: {error}; merge refused"
             if _has_hold_label(issue_data.get("labels"), hold_label):
-                return f"linked ticket #{ticket} carries hold label {hold_label!r}; remove it before merging"
-        if not ack_ruling and reviewed_at:
+                return f"linked ticket {label} carries hold label {hold_label!r}; remove it before merging"
+
+    if not ack_ruling:
+        if not config.merge.review_check:
+            print("ding: post-review ruling check skipped ([merge] review_check is not configured)", file=sys.stderr)
+        elif not reviewed_at:
+            print(f"ding: post-review ruling check skipped (status {config.merge.review_check!r} has no updated_at timestamp)",
+                  file=sys.stderr)
+        else:
             from dkitchen import rule
-            comments = rule.comments_of(config, kitchen_repo, ticket)
-            post_rulings = [
-                c for c in comments
-                if isinstance(c, dict) and (c.get("created_at") or "") > reviewed_at
-                and _is_actionable_ruling(c.get("body") or "", config)
-            ]
-            if post_rulings:
-                summary = "\n".join(
-                    f"  - {c.get('html_url', '')} ({c.get('created_at', '')}): {truncate(rule.first_line(c.get('body') or ''), 80)}"
-                    for c in post_rulings
-                )
-                return (f"linked ticket #{ticket} has {len(post_rulings)} post-review actionable ruling(s) after "
-                        f"{reviewed_at}:\n{summary}\nVerify they are addressed, then rerun with --ack-ruling")
+            for ticket_repo, ticket in tickets:
+                label = ticket_label(ticket_repo, ticket)
+                try:
+                    comments = rule.comments_of(config, ticket_repo, ticket)
+                    if not isinstance(comments, list):
+                        raise TypeError(f"expected JSON list, got {type(comments).__name__}")
+                except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+                    return f"cannot read comments on linked ticket {label} to check post-review rulings: {error}; merge refused"
+                post_rulings = [
+                    c for c in comments
+                    if isinstance(c, dict) and (c.get("created_at") or "") > reviewed_at
+                    and _is_actionable_ruling(c.get("body") or "", config)
+                ]
+                if post_rulings:
+                    summary = "\n".join(
+                        f"  - {c.get('html_url', '')} ({c.get('created_at', '')}): {truncate(rule.first_line(c.get('body') or ''), 80)}"
+                        for c in post_rulings
+                    )
+                    return (f"linked ticket {label} has {len(post_rulings)} post-review actionable ruling(s) after "
+                            f"{reviewed_at}:\n{summary}\nVerify they are addressed, then rerun with --ack-ruling")
     return None
 
 
@@ -352,7 +444,11 @@ def merge(args, config: Config) -> int:
         if failures:
             return fail("PR readiness blocks merge:\n" + "\n".join(failures))
         reviewed_at = timestamps.get(config.merge.review_check) if config.merge.review_check else None
-        blocked = _check_hold_and_rulings(config, pr, reviewed_at, ack_ruling=getattr(args, "ack_ruling", False))
+        blocked = _check_hold_and_rulings(
+            config, repo, pr, reviewed_at,
+            ack_ruling=getattr(args, "ack_ruling", False),
+            cross_repo=cross_repo,
+        )
         if blocked:
             return fail(blocked)
         if config.merge.refresh:
@@ -367,7 +463,7 @@ def merge(args, config: Config) -> int:
         if result.returncode:
             return fail(f"merge failed: {(result.stderr or result.stdout).strip()}")
         pr = view()
-    except (RuntimeError, ValueError, KeyError, TypeError) as error:
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         return fail(f"cannot read PR #{args.pr}: {error}")
     if pr["state"] != "MERGED":
         return fail(f"the merge command succeeded, but PR #{args.pr} is {pr['state']}; find out why before logging it")
