@@ -5952,7 +5952,7 @@ def copies_kitchen(monkeypatch, tmp_path):
     git_in(main, "commit", "-q", "-m", "Start")
     monkeypatch.chdir(main)
     monkeypatch.setenv("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000001")
-    monkeypatch.setattr(ding, "live_ticket_owners", lambda *args: [])
+    monkeypatch.setattr(ding, "ticket_owners", lambda repo, number: [])
     closed = []
     run = subprocess.run
 
@@ -6028,14 +6028,193 @@ def test_close_keeps_a_dirty_worktree_and_reports_it(copies_kitchen, capsys):
     assert registered() == [("example/project#42", str(tree), "worktree")]
 
 
-def test_close_refuses_while_a_session_owns_the_ticket(copies_kitchen, monkeypatch, capsys):
+def test_close_closes_issue_and_keeps_copies_while_a_session_is_working(copies_kitchen, monkeypatch, capsys):
     scratch = copies_kitchen.tmp / "scratch"
     scratch.mkdir()
     assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
-    monkeypatch.setattr(ding, "live_ticket_owners", lambda *args: [{"id": "claude:local_1", "name": "Run"}])
-    assert ding.main(["close", "42"]) == 1
-    assert "still working" in capsys.readouterr().err
-    assert copies_kitchen.closed == [] and scratch.exists() and len(registered()) == 1
+    monkeypatch.setattr(
+        ding,
+        "inspect_ticket_owners",
+        lambda repo, number, path: ding.TicketOwnerStatus(
+            owners=["claude:local_1"],
+            working=[{"id": "claude:local_1", "name": "Run"}],
+            idle_codex=[],
+            codex_unreachable=False,
+        ),
+    )
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    assert "closed example/project#42" in out
+    assert f"kept dir {scratch.resolve()}: executor still working: claude:local_1 (Run)" in out
+    assert copies_kitchen.closed == [["42", "--repo", "example/project"]] and scratch.exists() and len(registered()) == 1
+
+
+def _codex_close_env(monkeypatch, owners, sockets_map, *, archive_errors=None):
+    """Wire ticket_owners, socket_candidates, and app_server for offline Codex close tests."""
+    archived = []
+    archive_errors = archive_errors or {}
+    monkeypatch.setattr(ding, "ticket_owners", lambda repo, number: list(owners))
+    monkeypatch.setattr(ding, "socket_candidates", lambda path: list(sockets_map.keys()))
+
+    @contextlib.contextmanager
+    def fake_app_server(sock):
+        spec = sockets_map[sock]
+        if isinstance(spec, Exception):
+            raise spec
+
+        def call(method, params):
+            if method == "thread/list":
+                return {"data": list(spec), "nextCursor": None}
+            if method == "thread/archive":
+                tid = params["threadId"]
+                if tid in archive_errors:
+                    raise archive_errors[tid]
+                archived.append((sock, tid))
+                return {}
+            raise AssertionError(f"unexpected RPC {method}: {params}")
+
+        yield call
+
+    monkeypatch.setattr(ding, "app_server", fake_app_server)
+    return archived
+
+
+def test_close_idle_codex_owner_closes_removes_copies_and_archives(copies_kitchen, monkeypatch, capsys):
+    idle_id = "00000000-0000-4000-8000-000000000011"
+    unloaded_id = "00000000-0000-4000-8000-000000000012"
+    tree = copies_kitchen.worktree("wt-42")
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    capsys.readouterr()
+    archived = _codex_close_env(
+        monkeypatch,
+        [idle_id, unloaded_id],
+        {"/sock/a": [
+            {"id": idle_id, "name": "【#42】Idle run", "cwd": str(tree), "status": {"type": "idle"}},
+            {"id": unloaded_id, "name": "【#42】Old run", "cwd": str(tree), "status": {"type": "notLoaded"}},
+        ]},
+    )
+
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would close example/project#42" in out
+    assert f"would archive {idle_id} (【#42】Idle run)" in out
+    assert f"would archive {unloaded_id} (【#42】Old run)" in out
+    assert f"would remove worktree {tree}" in out
+    assert f"would remove dir {scratch.resolve()}" in out
+    assert copies_kitchen.closed == [] and archived == [] and tree.exists() and scratch.exists()
+
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    assert "closed example/project#42" in out
+    assert f"archived {idle_id} (【#42】Idle run)" in out
+    assert f"archived {unloaded_id} (【#42】Old run)" in out
+    assert f"removed worktree {tree}" in out
+    assert f"removed dir {scratch.resolve()}" in out
+    assert copies_kitchen.closed == [["42", "--repo", "example/project"]]
+    assert archived == [("/sock/a", idle_id), ("/sock/a", unloaded_id)]
+    assert not tree.exists() and not scratch.exists() and registered() == []
+
+
+def test_close_active_codex_owner_closes_keeps_copies_and_skips_archive(copies_kitchen, monkeypatch, capsys):
+    active_id = "00000000-0000-4000-8000-000000000021"
+    idle_id = "00000000-0000-4000-8000-000000000022"
+    tree = copies_kitchen.worktree("wt-42")
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("CODEX_THREAD_ID", active_id)
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    capsys.readouterr()
+    archived = _codex_close_env(
+        monkeypatch,
+        [active_id, idle_id],
+        {
+            "/sock/peer": [
+                {"id": active_id, "name": "【#42】Active run", "cwd": str(tree), "status": {"type": "notLoaded"}},
+            ],
+            "/sock/main": [
+                {"id": active_id, "name": "【#42】Active run", "cwd": str(tree), "status": {"type": "active"}},
+                {"id": idle_id, "name": "【#42】Idle run", "cwd": str(tree), "status": {"type": "idle"}},
+            ],
+        },
+    )
+
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    dry_out = capsys.readouterr().out
+    assert "would close example/project#42" in dry_out
+    assert f"would archive {idle_id} (【#42】Idle run)" in dry_out
+    assert f"would archive {active_id}" not in dry_out
+    assert f"kept worktree {tree}: executor still working: {active_id} (【#42】Active run)" in dry_out
+    assert f"kept dir {scratch.resolve()}: executor still working: {active_id} (【#42】Active run)" in dry_out
+    assert copies_kitchen.closed == [] and archived == []
+
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    assert "closed example/project#42" in out
+    assert f"archived {idle_id} (【#42】Idle run)" in out
+    assert f"archived {active_id}" not in out
+    assert f"kept worktree {tree}: executor still working: {active_id} (【#42】Active run)" in out
+    assert f"kept dir {scratch.resolve()}: executor still working: {active_id} (【#42】Active run)" in out
+    assert copies_kitchen.closed == [["42", "--repo", "example/project"]]
+    assert archived == [("/sock/main", idle_id)]
+    assert tree.exists() and scratch.exists() and len(registered()) == 2
+
+
+def test_close_unreachable_app_server_closes_warns_and_keeps_copies(copies_kitchen, monkeypatch, capsys):
+    owner_id = "00000000-0000-4000-8000-000000000031"
+    tree = copies_kitchen.worktree("wt-42")
+    assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+    monkeypatch.setattr(ding, "ticket_owners", lambda repo, number: [owner_id])
+    monkeypatch.setattr(ding, "socket_candidates", lambda path: (_ for _ in ()).throw(ValueError("no socket")))
+
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert "would close example/project#42" in captured.out
+    assert f"kept worktree {tree}: could not check Codex owners (App Server unreachable)" in captured.out
+    assert "could not check the ticket's Codex owners" in captured.err
+    assert copies_kitchen.closed == [] and tree.exists()
+
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "closed example/project#42" in captured.out
+    assert f"kept worktree {tree}: could not check Codex owners (App Server unreachable)" in captured.out
+    assert "could not check the ticket's Codex owners" in captured.err
+    assert copies_kitchen.closed == [["42", "--repo", "example/project"]]
+    assert tree.exists() and len(registered()) == 1
+
+
+def test_close_reports_codex_archive_failure_and_ignores_unreachable_peer_socket(copies_kitchen, monkeypatch, capsys):
+    bad_id = "00000000-0000-4000-8000-000000000041"
+    ok_id = "00000000-0000-4000-8000-000000000042"
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    capsys.readouterr()
+    archived = _codex_close_env(
+        monkeypatch,
+        [bad_id, ok_id],
+        {
+            "/sock/ok": [
+                {"id": bad_id, "name": "【#42】First", "cwd": str(scratch), "status": {"type": "notLoaded"}},
+                {"id": ok_id, "name": "【#42】Second", "cwd": str(scratch), "status": {"type": "idle"}},
+            ],
+            "/sock/desktop-401": ding.AppServerUnavailable("Handshake status 401 Unauthorized"),
+        },
+        archive_errors={bad_id: ding.AppServerError("cannot archive\nsecond line")},
+    )
+
+    assert ding.main(["close", "42"]) == 0
+    captured = capsys.readouterr()
+    assert "closed example/project#42" in captured.out
+    assert f"archived {ok_id} (【#42】Second)" in captured.out
+    assert f"removed dir {scratch.resolve()}" in captured.out
+    err_lines = [line for line in captured.err.splitlines() if line]
+    assert err_lines == [f"ding: could not archive {bad_id} (【#42】First): cannot archive second line"]
+    assert archived == [("/sock/ok", ok_id)]
+    assert not scratch.exists() and registered() == []
 
 
 def test_close_never_touches_a_path_that_is_not_registered_to_the_ticket(copies_kitchen, monkeypatch):

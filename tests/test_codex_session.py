@@ -3790,13 +3790,14 @@ def test_supersede_requires_a_sender(capsys):
     assert "--supersede needs --from" in capsys.readouterr().err
 
 
-def owned_ticket_server(monkeypatch, owners, live):
+def owned_ticket_server(monkeypatch, owners, live, *, status="active"):
     requests = []
 
     def call(method, params):
         requests.append((method, params))
         if method == "thread/list":
-            return {"data": [thread(thread_id=owner, name="【#57】old") for owner in live], "nextCursor": None}
+            return {"data": [thread(thread_id=owner, name="【#57】old", status=status) for owner in live],
+                    "nextCursor": None}
         return {"thread/start": {"thread": {"id": THREAD_ID}}, "thread/name/set": {},
                 "turn/start": {"turn": {"id": "turn-1", "status": "inProgress"}}}[method]
 
@@ -3805,16 +3806,66 @@ def owned_ticket_server(monkeypatch, owners, live):
     return requests
 
 
-@pytest.mark.parametrize("live, replace, code", [([OTHER_ID], False, 1), ([], False, 0), ([OTHER_ID], True, 0)])
-def test_new_issue_refuses_a_second_live_executor_unless_replacing(tmp_path, monkeypatch, capsys, live, replace, code):
+@pytest.mark.parametrize("live, status, replace, code", [
+    ([OTHER_ID], "active", False, 1),
+    ([OTHER_ID], "idle", False, 0),
+    ([OTHER_ID], "notLoaded", False, 0),
+    ([], "active", False, 0),
+    ([OTHER_ID], "active", True, 0),
+])
+def test_new_issue_refuses_a_second_live_executor_unless_replacing(tmp_path, monkeypatch, capsys,
+                                                                  live, status, replace, code):
     cwd = ticket_repo(tmp_path, None)
-    requests = owned_ticket_server(monkeypatch, [OTHER_ID], live)
+    requests = owned_ticket_server(monkeypatch, [OTHER_ID], live, status=status)
     argv = ["new", "--cwd", str(cwd), "--issue", "57", "--name", "Run", "--message", "Brief", "--socket", "/s"]
     assert ding.main(argv + (["--replace"] if replace else [])) == code
     started = any(method == "thread/start" for method, _ in requests)
     assert started == (code == 0)
     if code:
         assert "--parent 57" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("status, replace, code", [
+    ("active", False, 1),
+    ("idle", False, 0),
+    ("notLoaded", False, 0),
+    ("active", True, 0),
+])
+def test_claim_checks_codex_owner_active_status(tmp_path, monkeypatch, capsys, status, replace, code):
+    cwd = ticket_repo(tmp_path, None)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    owned_ticket_server(monkeypatch, [OTHER_ID], [OTHER_ID], status=status)
+    posted = []
+    real_run = subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if list(argv[:3]) == ["gh", "issue", "comment"]:
+            posted.append(kwargs.get("input"))
+            return subprocess.CompletedProcess(argv, 0, "https://example.test/comment\n", "")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    argv = ["claim", "example/project#57", "--socket", "/s", *(["--replace"] if replace else [])]
+    assert ding.main(argv) == code
+    assert bool(posted) == (code == 0)
+    if code:
+        assert "still working" in capsys.readouterr().err
+
+
+def test_live_owners_filters_to_active_codex_threads():
+    third_id = "00000000-0000-4000-8000-000000000003"
+
+    def call(method, params):
+        assert method == "thread/list"
+        return {"data": [
+            thread(thread_id=THREAD_ID, name="Active", status="active"),
+            thread(thread_id=OTHER_ID, name="Idle", status="idle"),
+            thread(thread_id=third_id, name="Unloaded", status="notLoaded"),
+        ], "nextCursor": None}
+
+    found = ding.live_owners(call, [THREAD_ID, OTHER_ID, third_id])
+    assert [t["id"] for t in found] == [THREAD_ID]
 
 
 def test_new_parent_opens_a_sub_ticket_and_owns_it(tmp_path, monkeypatch, capsys):

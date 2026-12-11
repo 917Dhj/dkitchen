@@ -470,18 +470,43 @@ def _report_scratch_manifest(
     return manifest
 
 
-def archive_agy_owners(repo: str, number: int) -> None:
-    """Archive any Antigravity Desktop executor conversations that owned this ticket; best effort."""
+def _format_owner(owner: dict) -> str:
+    owner_id = owner["id"]
+    name = owner.get("name")
+    return f"{owner_id} ({name})" if name and name != owner_id else owner_id
+
+
+def _copy_working_owners(entry: dict, working: list[dict]) -> list[dict]:
+    """Working owners responsible for keeping `entry`."""
+    if not working:
+        return []
+    recorded_by = entry.get("recorded_by")
+    if isinstance(recorded_by, str) and recorded_by:
+        matched = [owner for owner in working if owner["id"] == recorded_by or inbox.bare(owner["id"]) == recorded_by]
+        if matched:
+            return matched
+    return working
+
+
+def archive_agy_owners(
+    repo: str,
+    number: int,
+    *,
+    owners: list[str] | None = None,
+    skip: set[str] | frozenset[str] = frozenset(),
+) -> None:
+    """Archive any idle Antigravity Desktop executor conversations that owned this ticket; best effort."""
     from dkitchen import agy
     if not agy.available():
         return
-    try:
-        owners = ding.ticket_owners(repo, number)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"ding: could not look up agy owners to archive for {repo}#{number}: {exc}", file=sys.stderr)
-        return
+    if owners is None:
+        try:
+            owners = ding.ticket_owners(repo, number)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"ding: could not look up agy owners to archive for {repo}#{number}: {exc}", file=sys.stderr)
+            return
     for owner in owners:
-        if inbox.kind_of(owner) != "agy":
+        if inbox.kind_of(owner) != "agy" or owner in skip:
             continue
         conv = agy.get_conversation(owner)
         if conv is not None and agy.conversation_archived(conv):
@@ -494,14 +519,38 @@ def archive_agy_owners(repo: str, number: int) -> None:
             print(f"archived {owner}")
 
 
+def archive_codex_owners(idle_codex: list[dict], *, dry_run: bool = False) -> None:
+    """Archive idle/notLoaded Codex owners of a closed ticket via App Server `thread/archive`; best effort."""
+    if not idle_codex:
+        return
+    if dry_run:
+        for owner in idle_codex:
+            print(f"would archive {_format_owner(owner)}")
+        return
+    by_socket: dict[str, list[dict]] = {}
+    for owner in idle_codex:
+        by_socket.setdefault(owner["socket"], []).append(owner)
+    for sock, group in by_socket.items():
+        try:
+            with ding.app_server(sock) as call:
+                for owner in group:
+                    label = _format_owner(owner)
+                    try:
+                        call("thread/archive", {"threadId": owner["id"]})
+                    except (ValueError, OSError) as exc:
+                        reason = " ".join(str(exc).split()) or type(exc).__name__
+                        print(f"ding: could not archive {label}: {reason}", file=sys.stderr)
+                    else:
+                        print(f"archived {label}")
+        except (ValueError, OSError) as exc:
+            reason = " ".join(str(exc).split()) or type(exc).__name__
+            for owner in group:
+                print(f"ding: could not archive {_format_owner(owner)}: {reason}", file=sys.stderr)
+
+
 def close(args, settings: Config) -> int:
     repo = settings.kitchen_repo()
     ticket = f"{repo}#{args.ticket}"
-    owners = ding.live_ticket_owners(repo, args.ticket, args.socket)
-    if owners:
-        named = ", ".join(f"{owner['id']} ({owner.get('name') or 'unnamed'})" for owner in owners)
-        return fail(f"{ticket} has an executor that is still working: {named}; close it once that session is "
-                    "archived or has stopped")
     if args.dry_run:
         print(f"would close {ticket}")
     else:
@@ -510,7 +559,19 @@ def close(args, settings: Config) -> int:
         if result.returncode:
             return fail(f"could not close {ticket}: {result.stderr.strip() or result.returncode}")
         print(f"closed {ticket}")
-        archive_agy_owners(repo, args.ticket)
+    unverified_reason: str | None = None
+    try:
+        owner_status = ding.inspect_ticket_owners(repo, args.ticket, args.socket)
+        if owner_status.codex_unreachable:
+            unverified_reason = "could not check Codex owners (App Server unreachable)"
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ding: could not look up owners for {ticket}: {exc}", file=sys.stderr)
+        owner_status = ding.TicketOwnerStatus(owners=[], working=[], idle_codex=[], codex_unreachable=True)
+        unverified_reason = "could not verify ticket owners"
+    working_ids = {owner["id"] for owner in owner_status.working}
+    if not args.dry_run:
+        archive_agy_owners(repo, args.ticket, owners=owner_status.owners, skip=working_ids)
+    archive_codex_owners(owner_status.idle_codex, dry_run=args.dry_run)
     scratch_pair: tuple[Path, Path] | None = None
     scratch_invalid = False
     scratch_refs: tuple[str, ...] = ()
@@ -534,10 +595,17 @@ def close(args, settings: Config) -> int:
     registered_paths = set()
     for entry in (entry for entry in registered if entry["ticket"] == ticket):
         registered_paths.add(str(Path(entry["path"]).resolve()) if Path(entry["path"]).exists() else entry["path"])
-        action, why = plan(entry, registered, ignore_dirty=ignore_dirty)
-        if action == "remove" and not args.dry_run:
-            why = remove(entry, ignore_dirty=ignore_dirty)
-            action = "keep" if why else "removed"
+        blockers = _copy_working_owners(entry, owner_status.working)
+        if blockers:
+            named = ", ".join(_format_owner(owner) for owner in blockers)
+            action, why = "keep", f"executor still working: {named}"
+        elif unverified_reason:
+            action, why = "keep", unverified_reason
+        else:
+            action, why = plan(entry, registered, ignore_dirty=ignore_dirty)
+            if action == "remove" and not args.dry_run:
+                why = remove(entry, ignore_dirty=ignore_dirty)
+                action = "keep" if why else "removed"
         if action != "keep":
             released.append(entry)
         verb = {"remove": "would remove", "removed": "removed", "gone": "dropped", "share": "kept", "keep": "kept"}[action]
