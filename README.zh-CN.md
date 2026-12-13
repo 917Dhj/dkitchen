@@ -46,16 +46,16 @@ dkitchen 就这样组织你的 agent。你是主厨。
 | 岗位 | 在后厨相当于 | 做什么 | 由谁担任 |
 | --- | --- | --- | --- |
 | 👑 **你** | 主厨 | 定方向，批设计和预算，判断结果对工作的意义。 | 你 |
-| 🤖 **总编排** | 出菜口的副主厨 | 排票、排算力和并发；合并 PR、关票，向你汇报事实。 | Claude Code 或 Antigravity（`agy`） |
-| 🤔 **总设计** | 研发菜谱的厨师 | 写票，设计方法和所有模型会看到的文字，解读结果。 | Claude Code 或 Antigravity（`agy`） |
-| 🔍 **总核查** | 试菜的人 | 对照代码和数据抽查跑完的运行和产物，并审 PR。只报告查到了什么，不做决定。 | Claude Code 或 Antigravity（`agy`） |
+| 🤖 **总编排** | 出菜口的副主厨 | 排票、排算力和并发；合并 PR、关票，向你汇报事实。 | Codex、Claude Code 或 Antigravity（`agy`） |
+| 🤔 **总设计** | 研发菜谱的厨师 | 写票，设计方法和所有模型会看到的文字，解读结果。 | Codex、Claude Code 或 Antigravity（`agy`） |
+| 🔍 **总核查** | 试菜的人 | 对照代码和数据抽查跑完的运行和产物，并审 PR。只报告查到了什么，不做决定。 | Codex、Claude Code 或 Antigravity（`agy`） |
 | 🔪 **执行者** | 各灶台的厨师 | 一张票一个新会话，各自一个工作树。实现、运行，并在票里汇报。 | Codex、Claude Code 或 Antigravity（`agy`） |
 
 每个岗位都有成文的规则：自己负责什么、交给谁、什么时候必须停下。哪个岗位都不归的事，agent 会来问你。
 
 ## 🚀 快速开始
 
-**环境要求：** Linux 或其他 POSIX 系统（装有 `tmux`）· Python 3.10+ · 一个 GitHub 仓库与已登录的 `gh` 命令行 · **Claude Code** 或 **Antigravity（`agy`）**（若使用 Codex 作为执行者，需在同一用户下运行 Codex App Server）。
+**环境要求：** Linux 或其他 POSIX 系统（装有 `tmux`）· Python 3.10+ · 一个 GitHub 仓库与已登录的 `gh` 命令行 · **Claude Code** 或 **Antigravity（`agy`）**（若使用 Codex，需在同一用户下运行 Codex App Server）。
 
 ### 1. 安装 `ding`
 
@@ -209,7 +209,7 @@ ding launch train -- python train.py                                    # 在 tm
 ## ❓ 常见问题
 
 **必须同时用 Claude Code 和 Codex 吗？**
-不需要。常驻岗位（总编排、总设计、总核查）支持 **Claude Code** 或 **Antigravity（`agy`）**，可以自由混搭；执行者支持 **Codex**、**Claude Code** 或 **Antigravity（`agy`）**（在 `.dkitchen.toml` 里配置 `[executor] default`，或派发时传 `--executor`）。只用你手上已有的一套工具就能跑，也可以混搭（例如 Claude Code / `agy` 跑常驻岗位，Codex 跑执行者）。
+不需要。总编排、总设计、总核查和执行者都可以使用 Codex、Claude Code 或 Antigravity（`agy`）。用 Claude Code 或 `agy` 安装和配置厨房后，Codex 总编排运行 `ding role take 总编排`，再运行 `ding watch --background`。其他常驻岗位加上 `--for 岗位名`。请使用厨房配置里的实际岗位名。
 
 **让 agent 无人值守地跑，安全吗？**
 凡是会改变方向、结果或花费的事，它们都会停下；批准只认你在票里的原话。每个动作都是 GitHub 上的一条留言或一个 PR，第二天早上喝咖啡的时候就能把昨晚的事查一遍。
