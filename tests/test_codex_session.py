@@ -180,6 +180,90 @@ def test_socket_discovery(tmp_path):
         assert str(tmp_path / "first") in str(exc.value) and str(tmp_path / "second") in str(exc.value)
 
 
+def test_managed_daemon_alias_and_stale_peer(tmp_path, monkeypatch, isolated_codex_daemon):
+    directory = ding.SOCKET_DIRECTORY
+    directory.mkdir()
+    control = tmp_path / "control.sock"
+    control.symlink_to(directory / "primary")
+
+    def version(argv, **options):
+        assert argv == ["codex", "app-server", "daemon", "version"]
+        assert options["timeout"] and options["stdin"] == subprocess.DEVNULL
+        return SimpleNamespace(stdout=json.dumps({"status": "running", "socketPath": str(control)}))
+
+    monkeypatch.setattr(ding, "daemon_socket", isolated_codex_daemon)
+    monkeypatch.setattr(subprocess, "run", version)
+    with socket.socket(socket.AF_UNIX) as primary, socket.socket(socket.AF_UNIX) as stale:
+        primary.bind(str(directory / "primary"))
+        primary.listen()
+        stale.bind(str(directory / "stale"))
+        assert ding.socket_path(None) == str(control.resolve())
+        assert ding.socket_candidates(None) == [str(control.resolve())]
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("explicit socket must bypass discovery"))
+    assert ding.socket_path("/manual") == ding.socket_for_thread(THREAD_ID, "/manual") == "/manual"
+
+
+@pytest.mark.parametrize("result", [FileNotFoundError(), subprocess.CalledProcessError(2, "codex"),
+                                    subprocess.TimeoutExpired("codex", 3), "invalid", '{"status":"stopped"}',
+                                    '{"status":"running","socketPath":"relative"}'])
+def test_daemon_version_falls_back_to_legacy_discovery(monkeypatch, isolated_codex_daemon, result):
+    def version(*args, **kwargs):
+        if isinstance(result, Exception):
+            raise result
+        return SimpleNamespace(stdout=result)
+
+    monkeypatch.setattr(ding, "daemon_socket", isolated_codex_daemon)
+    monkeypatch.setattr(subprocess, "run", version)
+    monkeypatch.setattr(ding, "discover_socket", lambda directory: "/legacy")
+    assert ding.socket_path(None) == ding.socket_for_thread(THREAD_ID, None) == "/legacy"
+
+
+def test_desktop_401_does_not_hide_managed_thread_or_ambiguity(monkeypatch):
+    sockets = ["/primary", "/desktop-one.sock", "/desktop-two.sock"]
+    monkeypatch.setattr(ding, "routing_sockets", lambda explicit: (sockets[0], sockets))
+    threads = {"/primary": thread()}
+
+    def server(path):
+        if path not in threads:
+            raise ding.AppServerUnauthorized("401 Unauthorized")
+        return server_calls(lambda method, params: {"data": [threads[path]], "thread": threads[path]})
+
+    monkeypatch.setattr(ding, "app_server", server)
+    assert ding.resolve_target("Build", None, None) == THREAD_ID
+    assert ding.socket_for_thread(THREAD_ID, None) == "/primary"
+    threads[sockets[1]] = thread(OTHER_ID)
+    with pytest.raises(ValueError, match="2 matches"):
+        ding.resolve_target("Build", None, None)
+    threads[sockets[1]] = thread()
+    with pytest.raises(ValueError, match="matched 2"):
+        ding.socket_for_thread(THREAD_ID, None)
+    threads["/primary"] = thread(status="notLoaded")
+    assert ding.socket_for_thread(THREAD_ID, None) == sockets[1]
+    del threads["/primary"]
+    with pytest.raises(ValueError, match="401 Unauthorized"):
+        ding.socket_for_thread(THREAD_ID, None)
+    sockets[0] = "/desktop-primary.sock"
+    with pytest.raises(ValueError, match="401 Unauthorized"):
+        ding.resolve_target("Build", None, None)
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_only_websocket_401_is_unauthorized(tmp_path, monkeypatch, code):
+    import websocket
+
+    def reject(*args, **kwargs):
+        raise websocket.WebSocketBadStatusException("handshake", code, "rejected")
+
+    monkeypatch.setattr(websocket, "create_connection", reject)
+    path = str(tmp_path / "desktop-test.sock")
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(path)
+        server.listen()
+        with pytest.raises(ding.AppServerUnavailable) as exc, ding.app_server(path):
+            pytest.fail("rejected handshake")
+    assert isinstance(exc.value, ding.AppServerUnauthorized) == (code == 401)
+
+
 def test_multi_socket_probes_all_daemons_for_name_uuid_role_and_run(tmp_path, monkeypatch, capsys):
     s1, s2 = str(tmp_path / "a.sock"), str(tmp_path / "b.sock")
     monkeypatch.setattr(ding, "discover_socket", lambda directory: (_ for _ in ()).throw(
@@ -634,7 +718,7 @@ def test_new_protocol_and_exact_text(tmp_path, monkeypatch, capsys, source, stat
 
     def discover(directory):
         assert not explicit_socket
-        assert directory == Path(f"/tmp/codex-daemon-{ding.os.getuid()}")
+        assert directory == ding.SOCKET_DIRECTORY
         return "/test.sock"
 
     monkeypatch.setattr(ding, "app_server", server)
@@ -2049,7 +2133,7 @@ def test_send_positional_message(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
     monkeypatch.setattr(ding, "resolve_target", lambda *a, **k: THREAD_ID)
-    monkeypatch.setattr(ding, "socket_path", lambda explicit: "/s")
+    monkeypatch.setattr(ding, "discover_socket", lambda directory: "/s")
     received = []
     monkeypatch.setattr(ding, "deliver_message", lambda tid, msg, path, cid, **modes: (
         received.append((tid, msg, modes)) or {"outcome": "started", "error": None}))
@@ -2972,6 +3056,47 @@ def fake_tmux(monkeypatch):
     monkeypatch.setattr(ding.subprocess, "run", lambda argv, **kwargs:
                         calls.append((argv, kwargs)) or SimpleNamespace(returncode=0, stdout="", stderr=""))
     return calls
+
+
+@pytest.mark.parametrize("change", ["new-peer", "restart", "unloaded", "lost-ack"])
+def test_launch_rechecks_original_thread_before_waking(tmp_path, monkeypatch, fake_tmux, change):
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "custom"))
+    monkeypatch.setattr(ding, "daemon_socket", lambda: "/original")
+    monkeypatch.setattr(ding, "task_exit_code", lambda *a, **kw: (0, None))
+    status = "active"
+
+    def server(path):
+        assert path == "/original"
+        if status == "gone":
+            raise FileNotFoundError(path)
+        return server_calls(lambda method, params: {"thread": thread(status=status)})
+
+    monkeypatch.setattr(ding, "app_server", server)
+    record = tmp_path / "record.jsonl"
+    assert ding.main(["launch", "job", "--record", str(record), "--", "task"]) == 0
+    argv = fake_tmux[0][0]
+    assert f"CODEX_HOME={tmp_path / 'custom'}" in argv
+    inner = shlex.split(argv[-1].split(" && exec ", 1)[1])
+    assert inner[inner.index("--launch-socket") + 1] == "/original"
+    if change in {"restart", "unloaded"}:
+        status = "gone" if change == "restart" else "notLoaded"
+        monkeypatch.setattr(ding, "daemon_socket", lambda: "/replacement")
+        expected = "/replacement"
+    else:
+        status = "idle"
+        monkeypatch.setattr(ding, "daemon_socket", lambda: pytest.fail("origin still owns the thread"))
+        expected = "/original"
+    sent = []
+
+    def deliver(tid, message, path, client_id):
+        sent.append((tid, path))
+        return {"outcome": "unknown" if change == "lost-ack" else "started"}
+
+    monkeypatch.setattr(ding, "deliver_message", deliver)
+    assert ding.main(inner[2:]) == 0
+    assert sent == [(THREAD_ID, expected)]
+    assert records(record)[-1]["outcome"] == ("unknown" if change == "lost-ack" else "started")
 
 
 def test_launch_captures_caller_session_environment_command_and_paths(tmp_path, monkeypatch, fake_tmux, capsys):
@@ -4261,7 +4386,7 @@ def test_send_queued_behind_active_neutral_steer_hint(tmp_path, monkeypatch, cap
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(ding, "github_repository", lambda: "example/project")
     monkeypatch.setattr(ding, "resolve_target", lambda *a, **k: THREAD_ID)
-    monkeypatch.setattr(ding, "socket_path", lambda explicit: "/s")
+    monkeypatch.setattr(ding, "discover_socket", lambda directory: "/s")
     monkeypatch.setattr(ding, "deliver_message", lambda tid, msg, path, cid, **modes: (
         {"outcome": "queued_behind_active", "error": None}))
 

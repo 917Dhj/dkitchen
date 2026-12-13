@@ -25,3 +25,15 @@ def tickets_without_dependencies(monkeypatch):
     """No test reads a real ticket from GitHub; a test of the dependency line sets its own ticket body."""
     from dkitchen import ding
     monkeypatch.setattr(ding, "ticket_body", lambda repo, number: "")
+
+
+@pytest.fixture(autouse=True)
+def isolated_codex_daemon(monkeypatch, tmp_path):
+    """Keep discovery inside the test even when run by a live Codex session."""
+    from dkitchen import ding
+    original = ding.daemon_socket
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.setattr(ding, "daemon_socket", lambda: None)
+    monkeypatch.setattr(ding, "SOCKET_DIRECTORY", tmp_path / "sockets")
+    return original

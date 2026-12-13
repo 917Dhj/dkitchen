@@ -32,6 +32,7 @@ import fcntl
 from dkitchen import inbox
 
 
+SOCKET_DIRECTORY = Path(f"/tmp/codex-daemon-{os.getuid()}")
 ISSUE_REPOSITORY = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 STATUS_FIELDS = "Status,Waiting on,Key numbers,Next"
 SHELL_PROGRAMS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
@@ -46,6 +47,10 @@ class AppServerError(ValueError):
 
 
 class AppServerUnavailable(ValueError):
+    pass
+
+
+class AppServerUnauthorized(AppServerUnavailable):
     pass
 
 
@@ -241,6 +246,10 @@ def app_server(path: str, *, deadline: float | None = None):
                 yield initialize(ws, deadline=deadline)
             finally:
                 ws.close()
+    except websocket.WebSocketBadStatusException as exc:
+        if exc.status_code == 401:
+            raise AppServerUnauthorized(f"{path}: WebSocket handshake returned 401 Unauthorized") from exc
+        raise AppServerUnavailable(str(exc)) from exc
     except websocket.WebSocketException as exc:
         raise AppServerUnavailable(str(exc)) from exc
 
@@ -919,9 +928,9 @@ def resolve_target(target: str | None, issue: int | None, path: str | None, *, r
         return inbox.target(session, inbox.session_kind(session)) if session else thread_id
     if target and (match := re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target)):
         return issue_session(int(match[2]), path, repo=match[1])
-    sockets = socket_candidates(path)
+    primary, sockets = routing_sockets(path)
     if len(sockets) > 1:
-        return _resolve_target_across_sockets(target, sockets)
+        return _resolve_target_across_sockets(target, sockets, primary)
     with app_server(sockets[0]) as call:
         threads = list_threads(call)
     matches = [thread for thread in threads if display_cell(thread["name"]) == target]
@@ -1653,15 +1662,52 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
         print("\t".join(display_cell(cell) for cell in cells))
 
 
+def daemon_socket() -> str | None:
+    """Older Codex CLIs have no daemon version command."""
+    try:
+        result = subprocess.run(["codex", "app-server", "daemon", "version"], timeout=3,
+                                stdin=subprocess.DEVNULL, capture_output=True, check=True)
+        info = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(info, dict) or info.get("status") != "running":
+        return None
+    path = info.get("socketPath")
+    if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
+        return None
+    # The control socket is often a symlink to one of the scanned endpoints.
+    return os.path.realpath(path)
+
+
 def socket_path(explicit: str | None) -> str:
-    return explicit or discover_socket(Path(f"/tmp/codex-daemon-{os.getuid()}"))
+    return explicit or daemon_socket() or discover_socket(SOCKET_DIRECTORY)
 
 
 def socket_candidates(explicit: str | None) -> list[str]:
+    return routing_sockets(explicit)[1]
+
+
+def routing_sockets(explicit: str | None) -> tuple[str | None, list[str]]:
+    if explicit:
+        return None, [explicit]
+    primary = daemon_socket()
+    if primary:
+        # Other daemons can share the same session store. Keep them for ownership checks.
+        paths = [primary]
+        for peer in sorted(SOCKET_DIRECTORY.glob("*")):
+            path = os.path.realpath(peer)
+            if path not in paths and peer.is_socket() and _socket_alive(peer):
+                paths.append(path)
+        return primary, paths
     try:
-        return [socket_path(explicit)]
+        return None, [discover_socket(SOCKET_DIRECTORY)]
     except MultipleSocketsError as exc:
-        return list(exc.sockets)
+        return None, exc.sockets
+
+
+def _private_desktop_socket(path: str, primary: str | None, error: Exception) -> bool:
+    return (primary is not None and path != primary and Path(path).match("desktop-*.sock")
+            and isinstance(error, AppServerUnauthorized))
 
 
 def _format_socket_thread(sock: str, thread: dict) -> str:
@@ -1696,7 +1742,7 @@ def _unique_socket_match(matches: list[tuple[str, dict]]) -> tuple[str, dict] | 
     return None
 
 
-def _resolve_target_across_sockets(target: str | None, sockets: list[str]) -> str:
+def _resolve_target_across_sockets(target: str | None, sockets: list[str], primary: str | None) -> str:
     socket_matches: list[tuple[str, dict]] = []
     all_threads: list[tuple[str, dict]] = []
     errors: list[tuple[str, str]] = []
@@ -1705,7 +1751,8 @@ def _resolve_target_across_sockets(target: str | None, sockets: list[str]) -> st
             with app_server(sock) as call:
                 threads = list_threads(call)
         except (OSError, ValueError) as exc:
-            errors.append((sock, str(exc) or type(exc).__name__))
+            if not _private_desktop_socket(sock, primary, exc):
+                errors.append((sock, str(exc) or type(exc).__name__))
             continue
         for thread in threads:
             all_threads.append((sock, thread))
@@ -1745,7 +1792,7 @@ def _resolve_target_across_sockets(target: str | None, sockets: list[str]) -> st
 
 
 def socket_for_thread(thread_id: str, explicit: str | None) -> str:
-    sockets = socket_candidates(explicit)
+    primary, sockets = routing_sockets(explicit)
     if len(sockets) == 1:
         return sockets[0]
     matches: list[tuple[str, dict]] = []
@@ -1761,7 +1808,8 @@ def socket_for_thread(thread_id: str, explicit: str | None) -> str:
                 if thread["id"] == thread_id:
                     matches.append((sock, thread))
         except (OSError, ValueError) as exc:
-            errors.append((sock, str(exc) or type(exc).__name__))
+            if not _private_desktop_socket(sock, primary, exc):
+                errors.append((sock, str(exc) or type(exc).__name__))
     if errors:
         probed = _format_probed_sockets(sockets, errors)
         detail = ("\nMatches found on reachable sockets:\n"
@@ -2292,6 +2340,20 @@ def task_exit_code(command: list[str], *, env: dict | None = None) -> tuple[int,
     return (128 - code if code < 0 else code), None
 
 
+def wake_socket(thread_id: str, explicit: str | None, hint: str | None) -> str:
+    # Only retry discovery before submitting anything. A lost acknowledgement is ambiguous.
+    if hint and not explicit:
+        try:
+            with app_server(hint) as call:
+                if delivery_status(call, thread_id)["type"] in {"active", "idle"}:
+                    return hint
+        except AppServerUnauthorized:
+            raise
+        except (OSError, ValueError):
+            pass
+    return socket_for_thread(thread_id, explicit)
+
+
 def run_task(args, command: list[str]) -> int:
     record = Path(args.record)
     progress = Path(args.progress) if getattr(args, "progress", None) else None
@@ -2314,7 +2376,7 @@ def run_task(args, command: list[str]) -> int:
             if inbox.is_target(args.thread_id):
                 notification.update(inbox.deliver(args.thread_id, args.message, "ding run", message_id=client_id))
             else:
-                path = socket_for_thread(args.thread_id, args.socket)
+                path = wake_socket(args.thread_id, args.socket, getattr(args, "launch_socket", None))
                 notification.update(deliver_message(args.thread_id, args.message, path, client_id))
         except (OSError, ValueError, KeyboardInterrupt) as exc:
             notification["error"] = str(exc) or type(exc).__name__
@@ -2479,6 +2541,14 @@ def launch_task(args, command: list[str]) -> int:
     inner.extend(["--message-file", str(message_path)])
     if args.socket is not None:
         inner.extend(["--socket", str(Path(args.socket).resolve())])
+    elif kind == "codex":
+        try:
+            origin = socket_for_thread(thread_id, None)
+            with app_server(origin) as call:
+                if delivery_status(call, thread_id)["type"] in {"active", "idle"}:
+                    inner.extend(["--launch-socket", origin])
+        except (OSError, ValueError) as exc:
+            print(f"ding: cannot confirm launch socket; will discover at exit: {exc}", file=sys.stderr)
     inner.extend(["--", *command])
     environment = {
         **({"CODEX_THREAD_ID": thread_id} if kind == "codex" else {}), "PATH": os.environ.get("PATH", os.defpath),
@@ -2486,6 +2556,8 @@ def launch_task(args, command: list[str]) -> int:
         "XDG_STATE_HOME": str(run_registry().parent.parent.resolve()),
         "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
     }
+    if kind == "codex" and "CODEX_HOME" in os.environ:
+        environment["CODEX_HOME"] = os.environ["CODEX_HOME"]
     arguments = [str(Path(tmux).absolute()), "new-session", "-d", "-s", f"ding-{args.name}",
                  "-n", args.name, "-c", str(Path.cwd())]
     for key, value in environment.items():
@@ -2783,6 +2855,8 @@ def main(argv=None) -> int:
                              help="First stop the session's current turn; only when that work is known to be obsolete")
             sub.add_argument("--allow-no-listener", action="store_true",
                              help="Exit 0 with inbox_queued when an inbox-backed session has no live listener (default: exit 3)")
+        if action == "run":
+            sub.add_argument("--launch-socket", help=argparse.SUPPRESS)
         if action in {"run", "launch"}:
             sub.add_argument("--record", required=action == "run", help="Append-only local exit/notification JSONL")
             sub.add_argument("--progress", help="The task's progress.json (progress-v1), shown by `ding board`")

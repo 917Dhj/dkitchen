@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Codex Desktop sockets no longer block messages and job notifications when a separate Desktop endpoint requires authentication.** `ding` discovers the running App Server through the Codex CLI and checks other daemons for ambiguous targets. `ding launch` remembers the caller's socket and checks the thread again when the job exits. Explicit `--socket` selections still take precedence.
+
 ## 0.6.6
 
 - **`ding close` closes the ticket whatever the owner state, and archives idle Codex owners.** It used to refuse while any owner's Codex session was unarchived, even one idle for days; nothing archived Codex sessions, so in one kitchen all 30 open done tickets were refused (#137). `ding close` now closes the issue first. Registered worktrees and copies are kept only for an owner actively running a turn (Codex `status.type == "active"`, or the existing Claude Code / Antigravity checks), or when the Codex owners cannot be fully verified because a socket failed to probe and an owner was not found elsewhere; each kept copy is printed with the reason. After closing, idle or not-loaded Codex owners are archived with `thread/archive` (`--dry-run` prints them). `ding claim` and `ding new --issue` still treat every unarchived Codex session, idle included, as owning the ticket (#141).
