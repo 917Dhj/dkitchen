@@ -26,7 +26,7 @@ You need:
 
 - Linux or another POSIX system (`ding` uses Unix sockets and file locks), with `tmux` for `launch`
 - Python 3.10 or later
-- A Codex App Server running under your user. `ding` uses its experimental queue API, tested with `codex-cli 0.162.0`; other Codex versions may behave differently.
+- A Codex App Server running under your user. `ding` uses its experimental queue API, tested with `codex-cli 0.162.0` and `0.177.4`; other Codex versions may behave differently.
 - The `gh` CLI, logged in, if you want to address sessions by GitHub issue
 
 Install with pipx:
@@ -43,7 +43,23 @@ python3 -m venv ~/.venvs/dkitchen
 export PATH="$HOME/.venvs/dkitchen/bin:$PATH"
 ```
 
-`ding` finds the App Server under `/tmp/codex-daemon-<your uid>`, ignoring dead/stale sockets that refuse connections. When multiple live daemons exist, commands targeting an existing session (`send`, `run`, `read`, `status`, `info`, `rename`) probe every live socket and route only when all live sockets probe cleanly and yield a unique target: either a single matching daemon, or the same session UUID loaded (`idle`/`active`) on exactly one daemon and `notLoaded` on peers sharing the Codex session store. If any live socket fails to probe, or if zero daemons, distinct UUIDs, or multiple loaded/unloaded daemons match, `ding` refuses and lists the probed sockets and matches; pass `--socket PATH` to pick one explicitly (and for `new` or `board`; for `run` and `launch`, put it before the `--`). For sessions on another machine, SSH there and run `ding` on that machine.
+Use `--socket PATH` to select one local App Server explicitly. For `run` and `launch`, put it before the `--`. For a session on another machine, SSH there and run `ding` on that machine.
+
+Without an override, `ding` asks `codex app-server daemon version` for the running daemon's socket. `new` and `board` use that daemon. If the CLI cannot report a running daemon, `ding` falls back to scanning `/tmp/codex-daemon-<your uid>`.
+
+For an existing session, `ding` also checks other live sockets in that directory. It counts symlinks to the same socket once. When Codex reports a running daemon, a separate `desktop-*.sock` that rejects the WebSocket handshake with HTTP 401 does not block routing. A 401 from the default daemon or any other probe failure still blocks automatic routing.
+
+A name must identify one session UUID. If several daemons share the same session store, exactly one must have that UUID loaded (`idle` or `active`) and the others must report `notLoaded`. To resolve an ambiguity, specify the UUID or select the daemon with `--socket PATH`.
+
+### Check a Codex upgrade
+
+From a dkitchen checkout with the development dependencies installed, run:
+
+```bash
+DKITCHEN_CODEX_COMPAT=1 python -m pytest -q tests/test_codex_compat.py
+```
+
+The suite uses `codex` on PATH or the executable specified by `CODEX_BIN`. It needs tmux. The tests start a private App Server with a temporary home, a loopback model stub, and isolated tmux sessions. They exercise queueing, steering, cancellation, a Desktop peer returning HTTP 401, notification receipts, and restart recovery. The watch test drives repeated batches with simulated GitHub activity and overlapping direct messages. The test harness rearms the watch after each batch. It does not test whether a model remembers to rearm it.
 
 ## A quick tour
 
@@ -322,11 +338,12 @@ What happens depends on what the receiver is doing:
 | Receiver | Result | Exit code | Meaning |
 | --- | --- | --- | --- |
 | Idle (or not loaded) | `started` | 0 | `ding` restored the session if needed, and the message began running within 60 seconds. |
-| Busy | `queued_behind_active` | 0 | The message waits in the session's queue and runs after the current turn ends normally. |
+| Busy | `queued_behind_active` | 0 | The queue accepted the message behind active work. Its position may already have changed. |
+| Became active during submission | `accepted` | 0 | Codex accepted the message. Its queue entry is gone and the matching turn is still unconfirmed. |
 | Unclear | `queued` or `unknown` | non-zero | Delivery could not be confirmed. **Do not resend yet.** |
 | Error | `failed` | non-zero | Nothing was delivered. |
 
-Neither `started` nor `queued_behind_active` means the work is done. Look for the receiver's reply on the ticket.
+A successful send confirms acceptance. Look for the receiver's reply on the ticket.
 
 When a new decision replaces what the receiver is busy with, three options change how a busy receiver gets it:
 
@@ -340,7 +357,24 @@ A queued message only runs after a normal turn end. If the receiver is waiting f
 
 Every send is written to `~/.local/state/ding/sent.jsonl` before delivery, with its ID, time, sender, target, and full text. The result is appended when known. Issue targets are logged as `OWNER/REPO#42`.
 
+## Check one Codex message with `ding delivery`
+
+Use the client message ID printed by `ding send`. For a job notification, take `client_message_id` from the job's exit record and pass that file too.
+
+```bash
+ding delivery "$message_id"
+ding delivery "$message_id" --record "$exit_record"
+```
+
+The command reads the local receipt and, when needed, the thread history and queue. It never resumes a thread, updates a receipt, or sends a message. Use `--socket PATH` to select an App Server.
+
+The JSON result includes `state` and, for a matching turn, `turn_id`. Turn states are `in_progress`, `completed`, `interrupted`, or `failed`. A completed turn can still leave work outstanding. Other results are `queued` (still in the queue), `superseded` (confirmed deletion), `failed` without a turn ID (delivery failed), and `unknown` (insufficient evidence). Check before resending. Exit code 0 means the query succeeded.
+
 ## Run a long job: `launch`
+
+Codex subagents should return the command, working directory, and run requirements to their parent session. The parent runs `ding launch` and receives the exit notification. Codex rejects direct notifications to spawned subagents.
+
+Before preflight, `launch` checks the caller with a read-only `thread/read`, including when you pass `--socket`. It refuses a Codex launch only on a confirmed `source.subAgent.thread_spawn.parent_thread_id`. If the lookup fails or the field is missing, launch proceeds as usual.
 
 From inside a Codex or Claude Code session:
 
@@ -367,12 +401,14 @@ Options:
 - `--expect-hours H` records how long you expect the task to take, in the run registry. The orchestrator's `ding watch` wakes once when the task has run longer than `[watch] overrun_factor` (default 1.5) times H, so a job far past its estimate is not left unnoticed. `run` takes the same option.
 - `--no-progress REASON` says the task has no progress file (a download, a one-shot copy). It exempts the `--progress` requirement of `[launch] require` (below) and records the reason in the launch record; it needs a nonempty reason and excludes `--progress`. `launch` only.
 - `--record PATH` writes the job's record somewhere you choose.
-- `--socket PATH` picks the App Server.
+- `--socket PATH` pins the exit notification to that App Server.
+
+With automatic routing, `launch` saves the socket when it can verify that the caller's thread is loaded there. On exit, `run` checks the same thread ID again. If the socket disappeared or the thread is no longer loaded, it repeats discovery before sending. A failed acknowledgement never triggers a second send.
 
 Things to know:
 
 - **Names** are 1 to 64 letters, digits, `_`, or `-`, starting with a letter or digit. A name in use by a running job is an error; `ding` never reuses or replaces a tmux session. Once the job exits, its name is free again.
-- **The environment** inside tmux carries only `PATH`, `HOME`, `XDG_STATE_HOME`, `PYTHONPATH`, and the session ID from your shell. Anything else may come from tmux's own environment, so pass what the job needs explicitly:
+- **The environment** inside tmux carries `PATH`, `HOME`, `XDG_STATE_HOME`, `PYTHONPATH`, the session ID, and (for Codex) `CODEX_HOME` when set. Anything else may come from tmux's own environment, so pass what the job needs explicitly:
 
   ```bash
   ding launch train -- env CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 python train.py
@@ -463,7 +499,8 @@ It never reruns the job. The wrapped job and everything it starts see `DING_RUN_
 | --- | --- |
 | `running` | The wrapper is alive and the job has not exited. |
 | `exited(CODE)` | The job exited with `CODE`, and the wake-up started, was queued behind active work, or is still being sent. |
-| `notify_failed` | The job exited, but the wake-up failed or could not be confirmed. Tell the session yourself. |
+| `notify_failed` | The job exited and the notification failed or had no inbox listener. |
+| `notify_unknown` | The job exited without a conclusive wake-up receipt. Check Codex notifications with `ding delivery` before taking action. |
 | `lost` | The wrapper died before the job exited, for example after a reboot or `kill -9`. |
 | `unknown` | The record could not be read. `board` prints a warning. |
 
@@ -485,7 +522,7 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | `ding merge 57 a1b2c3d` | Orchestrator | Merges PR #57 only if its HEAD is still the reviewed `a1b2c3d`, it is open and not a draft, its base is the default branch, and the required checks and the review status pass on that HEAD. Then it confirms the merge and prints the merge commit. |
 | `ding log --item TEXT [--pending TEXT]` | Orchestrator | Posts a signed, UTC-stamped entry to the orchestrator log ticket: one line per `--item`, then the matters waiting for the user. With `[log] issue` set, `--issue N` for any other ticket is refused (use `gh issue comment` for a note on a work ticket, or `ding relay --comment` when its executor should hear it too) unless `--force`. An entry with no items and nothing pending (no `--pending`, or only the configured "none" word) is not posted; `ding` says so on stderr and exits 0. |
 | `ding night open\|show\|close` | Orchestrator opens/closes; any role reads | Records night orders on `[log] issue`, shows the open orders and their link, or closes them. Orders expire at `--until`. Calls no model. |
-| `ding watch [--for NAME]` | A role, in the background | Waits for GitHub activity, prints it as one batch, and exits. `--for NAME` selects requests and explicit handoffs to that role. See [Watches](../kitchen/team/watch.md). |
+| `ding watch [--background] [--for NAME]` | A role, in the background | Waits for GitHub activity, prints it as one batch, and exits. `--for NAME` selects requests and explicit handoffs to that role. See [Watches](../kitchen/team/watch.md). |
 | `ding role take NAME`<br>`ding role [NAME]`<br>`ding role NAME --to` | The session taking a role; anyone who needs its holder | `take` records the calling session's id (Claude Code session id, Antigravity `agy` conversation id, or Codex thread id) as NAME's holder on this host, for this repository, and prints the previous holder. Without NAME it lists every held role with its waiter status (`waiting`, `no-waiter`, or `codex`); with NAME it prints only the holder's id, and exits 1 when nobody holds it. `--to` prints the `ding send` target (`claude:<id>`, `agy:<id>`, or Codex thread id). See [Role holders](#role-holders-role). |
 | `ding waits [--for NAME] [--minutes N] [--stalled-hours H] [--json]` | Any role | Lists overdue unanswered waits from the latest executor comment on each open ticket, oldest first, then under `stalled:` the lines that name no wait yet have not moved for H hours. Read-only; no model calls or watch state changes. |
 | `ding check [--base REF]` | Executor before hand-over; CI on every PR | Runs the repo checks set in `[check]`, or in the checkout's `pyproject.toml` `[tool.dkitchen.check]`: layout rules on the files added since `--base` (default `origin/main`), then Ruff, import-linter and the repo's own checks on the whole tree, the guard-change trailer rule, and the byte caps on the rule files. See [Repo checks](#repo-checks). |
@@ -546,6 +583,12 @@ The orchestrator's `ding watch` wakes on a comment whose line 2 is `verdict_chan
 With `review_check` configured, `merge`, `watch` and `waits` share the same readiness function: the PR must be open, non-draft, target the repository's default branch, and have every configured check plus the review check succeed on its exact HEAD. `merge` never reads executor comments. To hold a PR, mark it draft.
 
 PR watches read open PR facts and HEAD check rollups in one paginated GraphQL request (up to 100 PRs per page), sharing those checks with the readiness function. A rollup exceeding 100 contexts falls back to the paginated REST check reads. PR watches report `ready`, `review-failed`, and reviewed non-draft PRs blocked by failed checks or a wrong base to the orchestrator, and `review-missing` (including a pending review check) to the reviewer. The reviewer is the first nonempty `review:<NAME>` label, or the verifier role when absent. `ding watch --for NAME` accepts that name even when it is not a configured role. With `review_check` set, a first line matching `review_pass` or `review_changes` is recognised as a verifier comment, never a user approval; PR readiness events carry the verdict. Each event is reported once per PR, HEAD and event kind, persisted in `pr_reported`; a new HEAD can wake again. A PR blocked only by pending or missing checks waits for the backstop. An unreviewed PR, a reviewed blocked PR, or a ready but unmerged PR wakes the orchestrator once after `[watch] design_answer_minutes`. These timers start when that watch first observes the condition, persist in `pr_observed`, and do not reset on unrelated PR comments. Setting the threshold to 0 disables these delayed reminders, not the immediate PR events. Without `review_check`, PR status polling is disabled.
+
+**Codex standing roles.** After taking the role, run `ding watch --background` for the orchestrator or `ding watch --background --for Designer` for a designer. Use the configured role name. The command returns after starting a tmux session. Repeat it at the end of every round. The same thread reuses its active watch on that tmux server, including when a direct message started the round. The running watch keeps its original options. Configured aliases share the canonical role's state file. Use `--state PATH` to select a particular file.
+
+A batch or poll failure wakes the launching thread through the Codex App Server. Read the log named in the wake, handle the batch or fix the error, then rearm. The optional `--socket PATH` selects the server. A role transfer stops the old watch with a local `role_moved` receipt and no notification. The new holder runs the command again. If a different watch still owns the state, the command reports the conflict. Check the old watch before retrying.
+
+The managed watch runs only the built-in poller. Job-specific `[launch]` progress, time estimates and preflight hooks apply to `ding launch`. Claude Code and agy keep using plain `ding watch` as a host background task.
 
 `ding watch` keeps its place in `~/.local/state/ding/watch/OWNER-REPO.json`, so rerunning the same command after handling a batch loses nothing. Only one watch runs per state file. It always skips the orchestrator log ticket; add `--skip-issue N` for others. On an independent schedule, it also checks for executors still marked in progress whose attributed board sessions are all `idle` or `notLoaded`, with no running `ding run` or live tmux job (named `issue<N>`, or launched by the session that owns the ticket; only runs started in this kitchen's checkout, its code checkout, or their worktrees count). After `[watch] idle_minutes` (default 45), it reports the ticket once per executor comment. The check interval is `idle_minutes / 3`, capped at 15 minutes; a longer `--interval` is shortened to meet that deadline. `--stale-every` controls only the existing stale check. Awaiting-user tickets, `--skip-issue`, and the log ticket are excluded; another `status:` label suppresses idle/stale checks only when its latest addition is after the executor comment; a ticket without an attributed session uses only the existing stale check.
 

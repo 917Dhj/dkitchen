@@ -1,6 +1,6 @@
 # Watches
 
-The orchestrator, every designer, and the verifier each keep a watch running in the background. `ding watch` reads GitHub, `ding board`, tmux, and this session's `ding` inbox, and calls no model. It exits when something needs its role, including a message a peer role sent with `ding send --role`, and its exit wakes the session. Start yours at session start. After handling a batch, start it again: that is the last step of every round. While no watch runs, messages to your role wait unread.
+The orchestrator, every designer, and the verifier each keep a watch running in the background. `ding watch` reads GitHub, `ding board`, tmux, and this session's `ding` inbox, and calls no model. It exits when something needs its role, including a message a peer role sent with `ding send --role`, and its exit wakes the session. Start yours at session start. After handling a batch, start it again: that is the last step of every round. On Claude Code and agy, messages to your role wait in the inbox while no watch runs. Codex receives direct messages through the App Server.
 
 | Role | Command |
 | --- | --- |
@@ -10,9 +10,11 @@ The orchestrator, every designer, and the verifier each keep a watch running in 
 
 <!-- fill: one more row per extra design line, with its role name. -->
 
-Start the watch as a background task, on its own: no `&`, no output redirection, and nothing chained before it. Otherwise the batch it prints is lost while its state file still moves forward. When woken, handle every item in the batch before starting the watch again. If a batch was lost anyway, `ding waits` lists the waits still unanswered.
+**Codex** — Add `--background` to the command above. Run it directly at the end of each round, including rounds started by a direct message. An existing watch for this thread and role keeps running. When a watch wakes you, read the log named in the notification and handle the whole batch. If another session takes the role, the old watch stops quietly. The new holder starts its own watch.
 
-A closed session or a host reboot stops a watch silently. When the user is back, each role's background tasks show whether its watch still runs.
+**Claude Code and agy** — Start the watch as a background task, on its own: no `&`, no output redirection, and nothing chained before it. Otherwise the batch it prints is lost while its state file still moves forward. When woken, handle every item in the batch before starting the watch again. If a batch was lost anyway, `ding waits` lists the waits still unanswered.
+
+A host reboot stops all watches. On Claude Code and agy, closing the session also stops its background task. On Codex, rerun the same command to check or restart the watch.
 
 Watches on the same host share a GitHub poll cache with ETag revalidation under `~/.local/state/ding/github/`, and the orchestrator watch persists `last_idle_at` and `last_stale_at` so restarts do not repeat recent scans. On a GitHub rate limit, a watch prints one line on stderr and sleeps until the UTC reset plus jitter without counting toward `--max-errors`. Messages in its inbox still wake it at once. `ding waits` prints the remaining GitHub core API budget on stderr without changing stdout, and rate-limited `ding send` or `ding new` calls report the UTC reset time.
 

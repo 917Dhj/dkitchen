@@ -46,16 +46,16 @@ dkitchen sets up your agents the same way. You are the head chef.
 | Role | In a kitchen | What it does | Runs on |
 | --- | --- | --- | --- |
 | 👑 **You** | Head chef | Choose the direction, approve designs and budgets, decide what the results mean for your work. | You |
-| 🤖 **Orchestrator** | Sous chef at the pass | Schedules tickets, compute, and concurrency. Merges PRs, closes tickets, reports facts to you. | Claude Code or Antigravity (`agy`) |
-| 🤔 **Designer** | Recipe developer | Writes tickets, designs methods and every piece of text a model will see, interprets results. | Claude Code or Antigravity (`agy`) |
-| 🔍 **Verifier** | Taster | Spot-checks finished runs and outputs against code and data, and reviews PRs. Reports what it found and never makes the call. | Claude Code or Antigravity (`agy`) |
+| 🤖 **Orchestrator** | Sous chef at the pass | Schedules tickets, compute, and concurrency. Merges PRs, closes tickets, reports facts to you. | Codex, Claude Code, or Antigravity (`agy`) |
+| 🤔 **Designer** | Recipe developer | Writes tickets, designs methods and every piece of text a model will see, interprets results. | Codex, Claude Code, or Antigravity (`agy`) |
+| 🔍 **Verifier** | Taster | Spot-checks finished runs and outputs against code and data, and reviews PRs. Reports what it found and never makes the call. | Codex, Claude Code, or Antigravity (`agy`) |
 | 🔪 **Executors** | Line cooks | One fresh session per ticket, in its own worktree. Implements, runs, and reports on the ticket. | Codex, Claude Code, or Antigravity (`agy`) |
 
 Each role has written rules for what it owns, what it hands off, and when it must stop. When something fits no role, the agents ask you.
 
 ## 🚀 Quick start
 
-**Requirements:** Linux or another POSIX system with `tmux` · Python 3.10+ · a GitHub repo and logged-in `gh` CLI · **Claude Code** or **Antigravity (`agy`)** (plus **Codex** with its App Server running under the same user if you use Codex executors).
+**Requirements:** Linux or another POSIX system with `tmux` · Python 3.10+ · a GitHub repo and logged-in `gh` CLI · **Claude Code** or **Antigravity (`agy`)** (plus **Codex** with its App Server running under the same user if you use Codex).
 
 ### 1. Install `ding`
 
@@ -209,7 +209,7 @@ Everyday skills (used while the kitchen runs):
 ## ❓ FAQ
 
 **Do I need both Claude Code and Codex?**
-No. Standing roles (orchestrator, designer, verifier) run on **Claude Code** or **Antigravity (`agy`)**, freely mixed. Executors can run on **Codex**, **Claude Code**, or **Antigravity (`agy`)** — set `[executor] default` in `.dkitchen.toml` or pass `--executor`. Use whichever tool you already have, or mix them (for example, Claude Code or `agy` for standing roles and Codex for executors).
+No. You can mix Codex, Claude Code, and Antigravity (`agy`) across all roles. Use Claude Code or `agy` for plugin setup. In a Codex orchestrator thread, run `ding role take Orchestrator`, then `ding watch --background`. Other standing roles add `--for NAME` to the watch command. Use the role names configured in your kitchen.
 
 **Is it safe to let agents run unattended?**
 They stop for anything that changes direction, results, or spending, and approvals only come from your own words on a ticket. Every action is a comment or a PR on GitHub, so you can audit the night's work over coffee.

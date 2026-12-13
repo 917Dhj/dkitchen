@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+## 0.7.0
+
+- **Codex can now watch a standing role.** Run `ding role take Orchestrator` and then `ding watch --background` in the Codex thread that owns the role. For designers and verifiers, add `--for NAME` with the configured role name. Repeat the watch command at the end of each round. A direct message can start a round while the watch is still running. Repeating the command reuses that watch without another notification. A batch or polling failure wakes the thread with a log path. On handoff, the old watch stops quietly and the new holder starts its own watch. Claude Code and Antigravity keep their existing background tasks.
+
+- **Upgrading an existing kitchen.** Upgrade `ding` and your plugin, then rerun `build-team` to refresh role and watch instructions. Codex watches need tmux and an App Server running under the same user. Maintainers can run the [opt-in compatibility tests](tests/test_codex_compat.py) with an isolated App Server and a local model stub.
+
+- **Check a Codex message with `ding delivery MESSAGE_ID`.** For job notifications, add `--record PATH`. When a session becomes active during submission, `ding` checks the message ID before reporting a queued or started turn. `board` distinguishes unconfirmed notifications (`notify_unknown`) from failures.
+
+- **`ding launch` asks Codex subagents to hand jobs back to their parent.** Codex rejects direct exit notifications to spawned subagents. When the App Server identifies such a caller, `ding` stops before preflight or tmux. Missing identity data leaves launch behavior unchanged.
+
+- **Codex Desktop sockets no longer block messages and job notifications when a separate Desktop endpoint requires authentication.** `ding` discovers the running App Server through the Codex CLI and checks other daemons for ambiguous targets. `ding launch` remembers the caller's socket and checks the thread again when the job exits. Explicit `--socket` selections still take precedence.
+
 ## 0.6.6
 
 - **`ding close` closes the ticket whatever the owner state, and archives idle Codex owners.** It used to refuse while any owner's Codex session was unarchived, even one idle for days; nothing archived Codex sessions, so in one kitchen all 30 open done tickets were refused (#137). `ding close` now closes the issue first. Registered worktrees and copies are kept only for an owner actively running a turn (Codex `status.type == "active"`, or the existing Claude Code / Antigravity checks), or when the Codex owners cannot be fully verified because a socket failed to probe and an owner was not found elsewhere; each kept copy is printed with the reason. After closing, idle or not-loaded Codex owners are archived with `thread/archive` (`--dry-run` prints them). `ding claim` and `ding new --issue` still treat every unarchived Codex session, idle included, as owning the ticket (#141).

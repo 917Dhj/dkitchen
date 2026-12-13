@@ -1498,6 +1498,19 @@ def default_state(repo: str, role: str | None = None) -> Path:
     return state / "ding/watch" / f"{repo.replace('/', '-')}{suffix}.json"
 
 
+ROLE_MOVED = 79  # Private watch worker exit, distinct from lock and stdout errors.
+
+
+def target(args, config: Config, repo: str) -> tuple[str | None, Path]:
+    role = getattr(args, "role", None)
+    if role and getattr(args, "background", False):
+        from dkitchen import roles
+        role = roles.canonical(role, config) or role
+    if role is not None and role_variants(role, config) & role_variants(config.roles.orchestrator, config):
+        role = None
+    return role, args.state or default_state(repo, role)
+
+
 def holder_check(config: Config, repo: str, watched: str | None):
     """A check that returns why the calling session must not watch this role, or None; warns once when it can't tell.
 
@@ -1600,15 +1613,14 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
         print("ding: watch stdout is /dev/null; use a pipe or a file so its batch is not lost", file=sys.stderr)
         return 3
     repo = config.repository()
-    role = getattr(args, "role", None)
-    if role is not None and role_variants(role, config) & role_variants(config.roles.orchestrator, config):
-        role = None
+    role, path = target(args, config, repo)
+    background = getattr(args, "watch_worker", False)
+    moved_exit = ROLE_MOVED if background else 3
     collect_options = {"role": role} if role is not None else {}
     moved = holder_check(config, repo, role)
     if message := moved():
         print(f"ding: {message}; this watch is not started", file=sys.stderr)
-        return 3
-    path = args.state or default_state(repo, role)
+        return moved_exit
     checkout = args.checkout or config.root
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_suffix(".lock").open("w")
@@ -1640,6 +1652,12 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     skip = set(args.skip_issue) | ({config.log.issue} if config.log.issue else set())
     # Label changes made while the orchestrator was handling the last batch are its own; skip them.
     labels_since = state.get("labels_since", max(since, started) if path.exists() else since)
+    if background and not path.exists():
+        # A handoff can interrupt the first poll before the first batch is committed.
+        state["labels_since"] = labels_since
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False))
+        tmp.replace(path)
     detail = (f"comments and PRs since {since}, labels since {labels_since}" if role is None
               else f"requests and handoffs to {role!r} since {since}")
     also = " and this session's inbox" if own else ""
@@ -1648,6 +1666,14 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
 
     def nap(seconds: float) -> list[dict]:
         """Sleep, but return early with any messages that reach this session's inbox meanwhile."""
+        if background:
+            deadline = time.monotonic() + seconds
+            while seconds > 0:
+                time.sleep(min(seconds, INBOX_POLL_SECONDS))
+                seconds = deadline - time.monotonic()
+                if moved():
+                    break
+            return []
         if own is None:
             time.sleep(seconds)
             return []
@@ -1676,7 +1702,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
         An orchestrator's poll can take minutes. A poll cut short leaves the state as it was, so the next watch
         finds the same GitHub activity again; the abandoned daemon thread dies with the process.
         """
-        if own is None:
+        if own is None and not background:
             return poll(), []
         outcome: dict = {}
 
@@ -1692,7 +1718,9 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             worker.join(INBOX_POLL_SECONDS)
             if not worker.is_alive():
                 break
-            if messages := own[1]():
+            if background and moved():
+                return None, []
+            if own and (messages := own[1]()):
                 return None, messages
         if "error" in outcome:
             raise outcome["error"]
@@ -1714,7 +1742,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     while True:
         if message := moved():
             print(f"{message}; this watch exits without advancing its state")
-            return 3
+            return moved_exit
         polled = now()
         RECENT.get().clear()
 
@@ -1779,6 +1807,8 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
 
         try:
             result, messages = read_while(poll)
+            if background and (result is None or moved()):
+                return ROLE_MOVED
             errors = 0
             last_rate_limit_log = None
         except github.RateLimitError as limit:
@@ -1798,9 +1828,11 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                 remaining -= chunk
                 if remaining > 0 and (message := moved()):
                     print(f"{message}; this watch exits without advancing its state")
-                    return 3
+                    return moved_exit
             continue
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+            if background and moved():
+                return ROLE_MOVED
             errors += 1
             print(f"{polled} poll failed {errors}/{args.max_errors}: {error}", file=sys.stderr)
             if errors >= args.max_errors:

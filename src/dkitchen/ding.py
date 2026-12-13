@@ -32,6 +32,7 @@ import fcntl
 from dkitchen import inbox
 
 
+SOCKET_DIRECTORY = Path(f"/tmp/codex-daemon-{os.getuid()}")
 ISSUE_REPOSITORY = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 STATUS_FIELDS = "Status,Waiting on,Key numbers,Next"
 SHELL_PROGRAMS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
@@ -46,6 +47,10 @@ class AppServerError(ValueError):
 
 
 class AppServerUnavailable(ValueError):
+    pass
+
+
+class AppServerUnauthorized(AppServerUnavailable):
     pass
 
 
@@ -241,6 +246,10 @@ def app_server(path: str, *, deadline: float | None = None):
                 yield initialize(ws, deadline=deadline)
             finally:
                 ws.close()
+    except websocket.WebSocketBadStatusException as exc:
+        if exc.status_code == 401:
+            raise AppServerUnauthorized(f"{path}: WebSocket handshake returned 401 Unauthorized") from exc
+        raise AppServerUnavailable(str(exc)) from exc
     except websocket.WebSocketException as exc:
         raise AppServerUnavailable(str(exc)) from exc
 
@@ -919,9 +928,9 @@ def resolve_target(target: str | None, issue: int | None, path: str | None, *, r
         return inbox.target(session, inbox.session_kind(session)) if session else thread_id
     if target and (match := re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target)):
         return issue_session(int(match[2]), path, repo=match[1])
-    sockets = socket_candidates(path)
+    primary, sockets = routing_sockets(path)
     if len(sockets) > 1:
-        return _resolve_target_across_sockets(target, sockets)
+        return _resolve_target_across_sockets(target, sockets, primary)
     with app_server(sockets[0]) as call:
         threads = list_threads(call)
     matches = [thread for thread in threads if display_cell(thread["name"]) == target]
@@ -1052,8 +1061,8 @@ def run_state(run: dict) -> str:
                 task_exit = event
             elif event.get("event") == "notification":
                 if not isinstance(event.get("outcome"), str) or event["outcome"] not in {
-                        "started", "queued_behind_active", "skipped_active", "queue_failed",
-                        "failed", "unknown", "queued", "inbox_queued", "no_listener"}:
+                        "started", "accepted", "queued_behind_active", "skipped_active", "queue_failed",
+                        "failed", "unknown", "queued", "inbox_queued", "no_listener", "role_moved"}:
                     raise ValueError("invalid notification outcome")
                 notification = event
         if task_exit is None:
@@ -1062,10 +1071,12 @@ def run_state(run: dict) -> str:
             return "running" if alive else "lost"
         if notification is not None:
             # no_listener: the wake waits in the Claude Code session's inbox, but nothing was there to read it.
-            if notification["outcome"] in {"queue_failed", "failed", "unknown", "queued", "no_listener"}:
+            if notification["outcome"] in {"unknown", "queued", "accepted"}:
+                return "notify_unknown"
+            if notification["outcome"] in {"queue_failed", "failed", "no_listener"}:
                 return "notify_failed"
         elif not alive:
-            return "notify_failed"
+            return "notify_unknown"
         return f"exited({task_exit['exit_code']})"
     except (OSError, ValueError, UnicodeError) as exc:
         print(f"ding: run evidence unavailable ({run['record']}): {exc}", file=sys.stderr)
@@ -1653,15 +1664,52 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
         print("\t".join(display_cell(cell) for cell in cells))
 
 
+def daemon_socket() -> str | None:
+    """Older Codex CLIs have no daemon version command."""
+    try:
+        result = subprocess.run(["codex", "app-server", "daemon", "version"], timeout=3,
+                                stdin=subprocess.DEVNULL, capture_output=True, check=True)
+        info = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(info, dict) or info.get("status") != "running":
+        return None
+    path = info.get("socketPath")
+    if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
+        return None
+    # The control socket is often a symlink to one of the scanned endpoints.
+    return os.path.realpath(path)
+
+
 def socket_path(explicit: str | None) -> str:
-    return explicit or discover_socket(Path(f"/tmp/codex-daemon-{os.getuid()}"))
+    return explicit or daemon_socket() or discover_socket(SOCKET_DIRECTORY)
 
 
 def socket_candidates(explicit: str | None) -> list[str]:
+    return routing_sockets(explicit)[1]
+
+
+def routing_sockets(explicit: str | None) -> tuple[str | None, list[str]]:
+    if explicit:
+        return None, [explicit]
+    primary = daemon_socket()
+    if primary:
+        # Other daemons can share the same session store. Keep them for ownership checks.
+        paths = [primary]
+        for peer in sorted(SOCKET_DIRECTORY.glob("*")):
+            path = os.path.realpath(peer)
+            if path not in paths and peer.is_socket() and _socket_alive(peer):
+                paths.append(path)
+        return primary, paths
     try:
-        return [socket_path(explicit)]
+        return None, [discover_socket(SOCKET_DIRECTORY)]
     except MultipleSocketsError as exc:
-        return list(exc.sockets)
+        return None, exc.sockets
+
+
+def _private_desktop_socket(path: str, primary: str | None, error: Exception) -> bool:
+    return (primary is not None and path != primary and Path(path).match("desktop-*.sock")
+            and isinstance(error, AppServerUnauthorized))
 
 
 def _format_socket_thread(sock: str, thread: dict) -> str:
@@ -1696,7 +1744,7 @@ def _unique_socket_match(matches: list[tuple[str, dict]]) -> tuple[str, dict] | 
     return None
 
 
-def _resolve_target_across_sockets(target: str | None, sockets: list[str]) -> str:
+def _resolve_target_across_sockets(target: str | None, sockets: list[str], primary: str | None) -> str:
     socket_matches: list[tuple[str, dict]] = []
     all_threads: list[tuple[str, dict]] = []
     errors: list[tuple[str, str]] = []
@@ -1705,7 +1753,8 @@ def _resolve_target_across_sockets(target: str | None, sockets: list[str]) -> st
             with app_server(sock) as call:
                 threads = list_threads(call)
         except (OSError, ValueError) as exc:
-            errors.append((sock, str(exc) or type(exc).__name__))
+            if not _private_desktop_socket(sock, primary, exc):
+                errors.append((sock, str(exc) or type(exc).__name__))
             continue
         for thread in threads:
             all_threads.append((sock, thread))
@@ -1745,7 +1794,7 @@ def _resolve_target_across_sockets(target: str | None, sockets: list[str]) -> st
 
 
 def socket_for_thread(thread_id: str, explicit: str | None) -> str:
-    sockets = socket_candidates(explicit)
+    primary, sockets = routing_sockets(explicit)
     if len(sockets) == 1:
         return sockets[0]
     matches: list[tuple[str, dict]] = []
@@ -1761,7 +1810,8 @@ def socket_for_thread(thread_id: str, explicit: str | None) -> str:
                 if thread["id"] == thread_id:
                     matches.append((sock, thread))
         except (OSError, ValueError) as exc:
-            errors.append((sock, str(exc) or type(exc).__name__))
+            if not _private_desktop_socket(sock, primary, exc):
+                errors.append((sock, str(exc) or type(exc).__name__))
     if errors:
         probed = _format_probed_sockets(sockets, errors)
         detail = ("\nMatches found on reachable sockets:\n"
@@ -1835,13 +1885,17 @@ def started_message(call, thread_id: str, client_id: str, message: str,
         seen.add(cursor)
 
 
-def delivery_status(call, thread_id: str, *, resume: bool = False) -> dict:
+def delivery_thread(call, thread_id: str, *, resume: bool = False) -> dict:
     params = {"threadId": thread_id, **({"excludeTurns": True} if resume else {"includeTurns": False})}
     result = call("thread/resume" if resume else "thread/read", params)
     thread = result.get("thread")
     if not isinstance(thread, dict) or thread.get("id") != thread_id:
         raise ValueError("App Server returned a different thread ID.")
-    status = thread.get("status")
+    return thread
+
+
+def delivery_status(call, thread_id: str, *, resume: bool = False) -> dict:
+    status = delivery_thread(call, thread_id, resume=resume).get("status")
     if (not isinstance(status, dict) or not isinstance(status.get("type"), str)
             or status["type"] not in {"notLoaded", "idle", "active"}):
         raise ValueError("App Server session is not in a deliverable state.")
@@ -1875,6 +1929,18 @@ def deliver_message(thread_id: str, message: str, path: str, client_id: str,
     mutation = None
     baseline = None
     inputs = [{"type": "text", "text": message}]
+
+    def reconcile(call):
+        # Auto-start can remove the submission before its turn is visible.
+        found = started_message(call, thread_id, client_id, message, after_turn_id=baseline)
+        for delay in (0.05, 0.2):
+            if found or not result["queued_submission_id"]:
+                break
+            if deadline - time.monotonic() <= delay:
+                break
+            time.sleep(delay)
+            found = started_message(call, thread_id, client_id, message, after_turn_id=baseline)
+        return found
 
     def confirm(turn):
         result.update(outcome="steered" if mutation == "steer" else "started",
@@ -1942,7 +2008,14 @@ def deliver_message(thread_id: str, message: str, path: str, client_id: str,
                     return confirm(found)
                 result["status"] = delivery_status(call, thread_id)
                 if result["status"]["type"] == "active" and mutation == "add":
-                    result["outcome"] = "queued_behind_active"
+                    # Our own submission may have made the idle thread active.
+                    if message_queued(call, thread_id, client_id, message):
+                        result["outcome"] = "queued_behind_active"
+                        return result
+                    found = reconcile(call)
+                    if found is not None:
+                        return confirm(found)
+                    result["outcome"] = "accepted"
                     return result
                 if result["status"]["type"] == "idle" and mutation == "add":
                     mutation = "start"
@@ -1964,7 +2037,7 @@ def deliver_message(thread_id: str, message: str, path: str, client_id: str,
             try:
                 # A lost acknowledgement cannot be retried safely on the same connection.
                 with app_server(path, deadline=deadline) as call:
-                    found = started_message(call, thread_id, client_id, message, after_turn_id=baseline)
+                    found = reconcile(call)
                     if found is not None:
                         return confirm(found)
             except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
@@ -2130,26 +2203,79 @@ def queued_sends(record: Path, thread_id: str, sender: str) -> dict[str, str]:
     return found
 
 
+def queue_items(call, thread_id: str) -> list[dict]:
+    cursor, seen, queued = None, set(), []
+    while True:
+        page = call("thread/queue/list", {"threadId": thread_id, **({"cursor": cursor} if cursor else {})})
+        if not isinstance(page.get("data"), list):
+            raise ValueError("Malformed App Server queue page.")
+        queued += page["data"]
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            break
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError("Malformed App Server pagination cursor.")
+        seen.add(cursor)
+    for submission in queued:
+        if not isinstance(submission, dict) or not isinstance(submission.get("id"), str):
+            raise ValueError("Malformed App Server queued submission.")
+    return queued
+
+
+def message_queued(call, thread_id: str, client_id: str, message: str) -> bool:
+    for item in queue_items(call, thread_id):
+        if item.get("clientUserMessageId") == client_id:
+            if not same_message(item.get("input"), message):
+                raise ValueError("App Server returned different queued message content.")
+            return True
+    return False
+
+
+def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
+    """Read one Codex delivery without loading the thread or modifying the receipt."""
+    receipt = {}
+    with record.open(encoding="utf-8") as lines:
+        for line in lines:
+            if client_id not in line:
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                continue
+            if (event.get("event") == "superseded" and receipt
+                    and event.get("thread_id") == receipt.get("thread_id")
+                    and any(isinstance(item, dict) and item.get("deleted") is True
+                            and item.get("client_message_id") == client_id for item in event.get("removed", []))):
+                return {"state": "superseded"}
+            if (event.get("client_message_id") == client_id
+                    and event.get("event") in {"send_intent", "send_result", "task_exit", "notification"}):
+                receipt.update(event)
+    if not receipt:
+        raise ValueError(f"No message {client_id} in {record}")
+    thread_id = receipt.get("thread_id")
+    if thread_id and inbox.is_target(thread_id):
+        raise ValueError("delivery supports Codex threads only")
+    if receipt.get("outcome") in ("failed", "role_moved"):
+        return {"state": receipt["outcome"]}
+    message = receipt.get("message")
+    if not isinstance(thread_id, str) or not thread_id or not isinstance(message, str):
+        raise ValueError("Incomplete message receipt")
+    path = socket_for_thread(thread_id, explicit)
+    with app_server(path) as call:
+        turn = started_message(call, thread_id, client_id, message)
+        if turn:
+            state = "in_progress" if turn["status"] == "inProgress" else turn["status"]
+            return {"state": state, "turn_id": turn["id"]}
+        if message_queued(call, thread_id, client_id, message):
+            return {"state": "queued"}
+    return {"state": "unknown"}
+
+
 def supersede_queued(thread_id: str, path: str, sent: dict[str, str]) -> list[dict]:
     """Delete the session's still-queued submissions among `sent`; return what was found and deleted."""
     clients = {client: submission for submission, client in sent.items() if client}
     removed = []
     with app_server(path) as call:
-        cursor, seen, queued = None, set(), []
-        while True:
-            page = call("thread/queue/list", {"threadId": thread_id, **({"cursor": cursor} if cursor else {})})
-            if not isinstance(page.get("data"), list):
-                raise ValueError("Malformed App Server queue page.")
-            queued += page["data"]
-            cursor = page.get("nextCursor")
-            if cursor is None:
-                break
-            if not isinstance(cursor, str) or not cursor or cursor in seen:
-                raise ValueError("Malformed App Server pagination cursor.")
-            seen.add(cursor)
-        for submission in queued:
-            if not isinstance(submission, dict) or not isinstance(submission.get("id"), str):
-                raise ValueError("Malformed App Server queued submission.")
+        for submission in queue_items(call, thread_id):
             if submission["id"] not in sent and submission.get("clientUserMessageId") not in clients:
                 continue
             deleted = call("thread/queue/delete", {"threadId": thread_id, "queuedSubmissionId": submission["id"]})
@@ -2160,8 +2286,7 @@ def supersede_queued(thread_id: str, path: str, sent: dict[str, str]) -> list[di
 
 
 def send_task(args) -> int:
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    record = state / "ding/sent.jsonl"
+    record = run_registry().with_name("sent.jsonl")
     record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with writer(record, blocking=True):
         record.chmod(0o600)
@@ -2227,10 +2352,10 @@ def send_task(args) -> int:
         return 1
     warning = "; do not blindly resend" if event["outcome"] in {"queued", "unknown"} else ""
     detail = f"; {event['error']}" if event["error"] else ""
-    print(f"ding: {event['outcome']}{warning}{detail}; record: {record}", file=sys.stderr)
+    print(f"ding: {event['outcome']}{warning}{detail}; id: {event['client_message_id']}; record: {record}", file=sys.stderr)
     if event["outcome"] == "queued_behind_active" and not modes.get("steer") and not modes.get("interrupt"):
         print("ding: hint: session is active; pass --steer to insert into the current turn", file=sys.stderr)
-    return 0 if event["outcome"] in {"started", "steered", "queued_behind_active"} else (
+    return 0 if event["outcome"] in {"started", "steered", "accepted", "queued_behind_active"} else (
         130 if event["error"] == "KeyboardInterrupt" else 1)
 
 
@@ -2292,6 +2417,20 @@ def task_exit_code(command: list[str], *, env: dict | None = None) -> tuple[int,
     return (128 - code if code < 0 else code), None
 
 
+def wake_socket(thread_id: str, explicit: str | None, hint: str | None) -> str:
+    # Only retry discovery before submitting anything. A lost acknowledgement is ambiguous.
+    if hint and not explicit:
+        try:
+            with app_server(hint) as call:
+                if delivery_status(call, thread_id)["type"] in {"active", "idle"}:
+                    return hint
+        except AppServerUnauthorized:
+            raise
+        except (OSError, ValueError):
+            pass
+    return socket_for_thread(thread_id, explicit)
+
+
 def run_task(args, command: list[str]) -> int:
     record = Path(args.record)
     progress = Path(args.progress) if getattr(args, "progress", None) else None
@@ -2299,7 +2438,15 @@ def run_task(args, command: list[str]) -> int:
     with writer(record), registered_run(args.thread_id, record, progress, expect) as run_id:
         child_env = os.environ.copy()
         child_env["DING_RUN_ID"] = run_id
+        watch_log = getattr(args, "watch_log", None)
+        if watch_log:
+            from dkitchen import watch
+            command = [sys.executable, str(Path(__file__).resolve()), "watch", "--watch-worker", *command]
         code, error = task_exit_code(command, env=child_env)
+        if watch_log:
+            status = "batch ready" if code == 0 else f"failed (exit {code})"
+            args.message = ("ding watch stopped after role handoff" if code == watch.ROLE_MOVED else
+                            f"ding watch {status}. Read {watch_log} and handle the batch or failure before rearming.")
         client_id = str(uuid4())
         append_jsonl(record, {
             "event": "task_exit", "run_id": run_id, "thread_id": args.thread_id,
@@ -2311,10 +2458,12 @@ def run_task(args, command: list[str]) -> int:
             "client_message_id": client_id, "outcome": "failed", "error": None,
         }
         try:
-            if inbox.is_target(args.thread_id):
+            if watch_log and code == watch.ROLE_MOVED:
+                notification["outcome"] = "role_moved"
+            elif inbox.is_target(args.thread_id):
                 notification.update(inbox.deliver(args.thread_id, args.message, "ding run", message_id=client_id))
             else:
-                path = socket_for_thread(args.thread_id, args.socket)
+                path = wake_socket(args.thread_id, args.socket, getattr(args, "launch_socket", None))
                 notification.update(deliver_message(args.thread_id, args.message, path, client_id))
         except (OSError, ValueError, KeyboardInterrupt) as exc:
             notification["error"] = str(exc) or type(exc).__name__
@@ -2326,7 +2475,7 @@ def run_task(args, command: list[str]) -> int:
             return code
         warning = "; do not blindly resend" if notification["outcome"] in {"queued", "unknown"} else ""
         detail = f"; {notification['error']}" if notification["error"] else ""
-        print(f"ding: {notification['outcome']}{warning}{detail}; record: {record}", file=sys.stderr)
+        print(f"ding: {notification['outcome']}{warning}{detail}; id: {client_id}; record: {record}", file=sys.stderr)
         return code
 
 
@@ -2434,7 +2583,63 @@ def prune_launch_logs(directory: Path, keep_days: float, tmux: str) -> None:
             print(f"ding: launch log not pruned ({path}): {exc}", file=sys.stderr)
 
 
-def launch_task(args, command: list[str]) -> int:
+def codex_launch_socket(thread_id: str, explicit: str | None) -> str | None:
+    """Identify the caller without resuming it. Older servers may omit the source."""
+    try:
+        origin = socket_for_thread(thread_id, explicit)
+        with app_server(origin) as call:
+            thread = delivery_thread(call, thread_id)
+    except (OSError, ValueError) as exc:
+        print(f"ding: cannot verify Codex launch caller: {exc}", file=sys.stderr)
+        return None
+
+    match thread.get("source"):
+        case {"subAgent": {"thread_spawn": {"parent_thread_id": str(parent)}}} if parent.strip():
+            raise ValueError("Codex subagents cannot receive ding launch exit notifications. "
+                             "Return the command and run requirements to the parent session to launch it. "
+                             "Nothing was started.")
+    if isinstance(thread.get("status"), dict) and thread["status"].get("type") in ("active", "idle"):
+        return origin
+    return None
+
+
+def background_watch(args, settings, options: list[str]) -> int:
+    from dkitchen import watch
+    caller = inbox.current_session()
+    if not caller or caller[0] != "codex":
+        raise ValueError("watch --background requires a Codex session; use plain ding watch on Claude Code or agy")
+    repo = settings.repository()
+    role, path = watch.target(args, settings, repo)
+    moved = watch.holder_check(settings, repo, role)
+    lock = path.with_suffix(".lock").resolve()
+    name = "watch-" + hashlib.sha256(os.fsencode(lock)).hexdigest()[:24]
+    key = [caller[1], repo, role]
+    # Serialize discovery and creation across concurrent callers. The watch itself still owns the state lock.
+    with writer(lock.with_suffix(".start"), blocking=True):
+        deadline = time.monotonic() + 8
+        while True:
+            if reason := moved():
+                raise ValueError(reason)
+            result = subprocess.run(["tmux", "show-environment", "-t", f"=ding-{name}", "DING_WATCH"],
+                                    text=True, capture_output=True, timeout=5)
+            if result.returncode:
+                break
+            owner, record = json.loads(result.stdout.removeprefix("DING_WATCH="))
+            # A completed poll may still be delivering its wake. It cannot cover the next round.
+            if owner == key and Path(record).is_file() and not Path(record).stat().st_size:
+                print(f"ding: already watching in ding-{name}; record: {record}")
+                return 0
+            if time.monotonic() >= deadline:
+                raise ValueError(f"ding-{name} still belongs to another watch or is exiting; retry after it stops")
+            time.sleep(0.1)
+        # A foreground watch or another tmux server can own this lock.
+        with writer(lock):
+            pass
+        args.name = name
+        return launch_task(args, options, watch_key=key)
+
+
+def launch_task(args, command: list[str], *, watch_key: list[str | None] | None = None) -> int:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.name):
         raise ValueError("launch name must be 1-64 letters, digits, underscores or hyphens, starting with a letter or digit")
     caller = inbox.current_session()
@@ -2449,7 +2654,9 @@ def launch_task(args, command: list[str]) -> int:
         raise ValueError("tmux executable not found in the caller's PATH")
     from dkitchen import config
     settings = config.load().launch
-    launch_requirements(args, settings)
+    if not watch_key:
+        launch_requirements(args, settings)
+    origin = codex_launch_socket(thread_id, args.socket) if kind == "codex" else None
     launch_id = str(uuid4())
     launch_records = (run_registry().parent / "launch-records").resolve()
     record = (Path(args.record) if args.record else launch_records / f"{launch_id}.jsonl").resolve()
@@ -2465,9 +2672,13 @@ def launch_task(args, command: list[str]) -> int:
     launch_records.mkdir(parents=True, exist_ok=True, mode=0o700)
     launch_records.chmod(0o700)
     prune_launch_logs(launch_records, settings.keep_days, tmux)
-    record_no_progress(args, record, launch_id)
-    if not launch_preflight(args, command, record, launch_id, settings):
-        return 1
+    if watch_key:
+        record.touch(mode=0o600, exist_ok=False)
+        inner.extend(["--watch-log", str(log)])
+    else:
+        record_no_progress(args, record, launch_id)
+        if not launch_preflight(args, command, record, launch_id, settings):
+            return 1
     message_path = launch_records / f"{launch_id}.message.txt"
     with os.fdopen(os.open(message_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
                    "w", encoding="utf-8", newline="") as handle:
@@ -2479,6 +2690,8 @@ def launch_task(args, command: list[str]) -> int:
     inner.extend(["--message-file", str(message_path)])
     if args.socket is not None:
         inner.extend(["--socket", str(Path(args.socket).resolve())])
+    elif origin:
+        inner.extend(["--launch-socket", origin])
     inner.extend(["--", *command])
     environment = {
         **({"CODEX_THREAD_ID": thread_id} if kind == "codex" else {}), "PATH": os.environ.get("PATH", os.defpath),
@@ -2486,14 +2699,21 @@ def launch_task(args, command: list[str]) -> int:
         "XDG_STATE_HOME": str(run_registry().parent.parent.resolve()),
         "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
     }
+    if kind == "codex" and "CODEX_HOME" in os.environ:
+        environment["CODEX_HOME"] = os.environ["CODEX_HOME"]
+    if watch_key:
+        environment["DING_WATCH"] = json.dumps([watch_key, str(record)])
     arguments = [str(Path(tmux).absolute()), "new-session", "-d", "-s", f"ding-{args.name}",
                  "-n", args.name, "-c", str(Path.cwd())]
     for key, value in environment.items():
         arguments.extend(["-e", f"{key}={value}"])
-    # The pane closes when the job exits, however it exits; its output stays in the log.
-    pipe = shlex.quote(f"cat >> {shlex.quote(str(log))}")
-    prelude = (f'{shlex.quote(str(Path(tmux).absolute()))} pipe-pane -o -t "$TMUX_PANE" {pipe} '
-               f'&& exec {shlex.join(inner)}')
+    if watch_key:
+        # Finish writing the batch before sending its log path to the session.
+        prelude = f"exec {shlex.join(inner)} >> {shlex.quote(str(log))} 2>&1"
+    else:
+        pipe = shlex.quote(f"cat >> {shlex.quote(str(log))}")
+        prelude = (f'{shlex.quote(str(Path(tmux).absolute()))} pipe-pane -o -t "$TMUX_PANE" {pipe} '
+                   f'&& exec {shlex.join(inner)}')
     arguments.extend(["-P", "-F", "#{session_name}\t#{window_name}", "/bin/sh", "-c", prelude])
     # tmux treats a trailing semicolon as a command separator even in argv values.
     arguments = [value[:-1] + r"\;" if value.endswith(";") else value for value in arguments]
@@ -2690,6 +2910,10 @@ def main(argv=None) -> int:
         installed = "unknown"
     parser.add_argument("--version", action="version", version=f"ding {installed}")
     commands = parser.add_subparsers(dest="action", required=True)
+    sub = commands.add_parser("delivery", help="Check one Codex message by client ID without resending")
+    sub.add_argument("message_id", type=UUID)
+    sub.add_argument("--record", type=Path, help="Job exit record (default: the send log)")
+    sub.add_argument("--socket", help="Existing local App Server Unix socket path")
     sub = commands.add_parser("new", help="Dispatch an executor: create a Codex or Antigravity (agy) session with "
                                           "its first message, or print the first message for a Claude Code session")
     sub.add_argument("--cwd", help="Existing working directory for the session (required for Codex and agy tmux)")
@@ -2783,6 +3007,9 @@ def main(argv=None) -> int:
                              help="First stop the session's current turn; only when that work is known to be obsolete")
             sub.add_argument("--allow-no-listener", action="store_true",
                              help="Exit 0 with inbox_queued when an inbox-backed session has no live listener (default: exit 3)")
+        if action == "run":
+            sub.add_argument("--watch-log", help=argparse.SUPPRESS)
+            sub.add_argument("--launch-socket", help=argparse.SUPPRESS)
         if action in {"run", "launch"}:
             sub.add_argument("--record", required=action == "run", help="Append-only local exit/notification JSONL")
             sub.add_argument("--progress", help="The task's progress.json (progress-v1), shown by `ding board`")
@@ -2937,6 +3164,10 @@ def main(argv=None) -> int:
                                             "Read-only; calls no model.")
     sub.add_argument("--for", dest="role", type=str.strip, metavar="NAME",
                      help="Wake on requests, explicit mentions or review:<NAME> labels, even for an unconfigured NAME; skip issue labels, newly opened PR events and stale/idle checks")
+    sub.add_argument("--background", action="store_true", help="Codex only: start or reuse a tmux watch and wake this thread")
+    sub.add_argument("--socket", help="Codex App Server Unix socket for --background")
+    sub.add_argument("--watch-worker", action="store_true", help=argparse.SUPPRESS)
+    sub.set_defaults(record=None, message=None, message_file=None, sender=None)
     sub.add_argument("--state", type=Path, help="JSON file holding the last reported time "
                                                   "(default: ~/.local/state/ding/watch/OWNER-REPO[.for-NAME].json)")
     sub.add_argument("--since", help="Start time for the first run (ISO, UTC; default: now)")
@@ -3254,8 +3485,19 @@ def main(argv=None) -> int:
         if args.action in {"relay", "merge", "review", "log", "watch", "waits"}:
             from dkitchen import config, orchestrate, watch
             settings = config.load()
+            if args.action == "watch" and not args.watch_worker:
+                if args.background:
+                    return background_watch(args, settings, argv[1:])
+                if args.socket:
+                    raise ValueError("watch --socket requires --background")
             handler = getattr(watch, args.action) if args.action in {"watch", "waits"} else getattr(orchestrate, args.action)
             return handler(args, settings)
+        if args.action == "delivery":
+            client_id = str(args.message_id)
+            record = args.record or run_registry().with_name("sent.jsonl")
+            result = check_delivery(client_id, record, args.socket)
+            print(json.dumps({"client_message_id": client_id, **result}))
+            return 0
         if args.action == "board":
             fields = args.status_fields
             if args.status and fields is None:
