@@ -4565,3 +4565,71 @@ def test_recent_open_issues_uses_github_rest_get(monkeypatch, capsys):
         github.RateLimitError("core", now + 600)))
     ding.print_recent_open_issues("example/project")
     assert "could not list recent open issues in example/project" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["claude", "agy", None])
+def test_background_watch_requires_codex(monkeypatch, fake_tmux, kind):
+    monkeypatch.setattr(ding.inbox, "current_session", lambda: (kind, THREAD_ID) if kind else None)
+    assert ding.main(["watch", "--background"]) == 1
+    assert not fake_tmux
+
+
+def test_background_watch_reuses_only_its_live_target(tmp_path, monkeypatch, fake_tmux, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    monkeypatch.setattr(ding, "codex_launch_socket", lambda *a: "/local")
+    sessions = {}
+    created = []
+
+    def tmux(argv, **kwargs):
+        if argv[1] == "show-environment":
+            marker = sessions.get(argv[3].removeprefix("="))
+            return SimpleNamespace(returncode=int(not marker), stdout=marker)
+        assert argv[1] == "new-session"
+        created.append(argv)
+        name = argv[argv.index("-s") + 1]
+        assert name not in sessions
+        sessions[name] = next(value for value in argv if value.startswith("DING_WATCH="))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ding.subprocess, "run", tmux)
+    (tmp_path / ".dkitchen.toml").write_text('repo="a/b"\n[roles.aliases]\nDesigner=["D"]\n')
+    cmd = ["watch", "--background"]
+    assert ding.main(cmd + ["--for", "Designer"]) == 0
+    assert "--watch-log" in created[0][-1]
+    assert ding.main(cmd + ["--for", "D"]) == 0
+    assert "already watching" in capsys.readouterr().out
+    assert len(created) == 1
+    assert ding.main(cmd) == 0
+    assert ding.main(cmd + ["--for", "Orchestrator"]) == 0
+    (tmp_path / ".dkitchen.toml").write_text('repo="a/c"\n')
+    assert ding.main(cmd) == 0
+    assert len(created) == 3
+    (tmp_path / ".dkitchen.toml").write_text('repo="a/b"\n')
+    monkeypatch.setenv("CODEX_THREAD_ID", OTHER_ID)
+    clock = iter([0, 9])
+    monkeypatch.setattr(ding.time, "monotonic", lambda: next(clock))
+    assert ding.main(cmd) == 1
+    assert len(created) == 3
+
+
+@pytest.mark.parametrize("code,background,expected", [
+    (79, True, "role_moved"), (79, False, "started"), (3, True, "started"),
+    (2, True, "started"), (0, True, "started"),
+])
+def test_only_watch_handoff_skips_delivery(tmp_path, monkeypatch, code, background, expected):
+    record = tmp_path / "exit.jsonl"
+    sent = []
+    monkeypatch.setattr(ding, "wake_socket", lambda *a: "/local")
+    monkeypatch.setattr(ding, "deliver_message", lambda *a: sent.append(a) or {"outcome": "started"})
+    monkeypatch.setattr(ding, "task_exit_code", lambda *a, **kw: (code, None))
+    options = ["--watch-log", "/batch.log"] if background else []
+    assert ding.main(["run", THREAD_ID, "--message", "done", "--record", str(record), *options,
+                      "--", "--background" if background else "task"]) == code
+    exit_event, receipt = records(record)
+    assert receipt["outcome"] == expected
+    assert len(sent) == int(expected == "started")
+    if expected == "role_moved":
+        assert ding.check_delivery(receipt["client_message_id"], record, None) == {"state": "role_moved"}
+    elif background:
+        assert "/batch.log" in exit_event["message"]

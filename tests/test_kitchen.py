@@ -7815,3 +7815,29 @@ def test_tmux_issues_propagates_rate_limit_error(launched_job, kitchen, monkeypa
     with pytest.raises(github.RateLimitError) as post_lookup:
         watch.tmux_issues(pane, config.Config(root=kitchen), "o/r")
     assert post_lookup.value.resource == "core" and post_lookup.value.reset_at == reset_at
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_codex_watch_drops_in_flight_batch_on_handoff(tmp_path, monkeypatch, first):
+    from dkitchen import roles
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(config, "load", lambda: config.Config(root=tmp_path, repo="o/r"))
+    monkeypatch.setattr(watch, "pr_wakes", lambda *a: ([], {}))
+    monkeypatch.setattr(watch.inbox, "current_session", lambda: ("codex", FIRST))
+    current = {"kind": "codex", "id": FIRST}
+    monkeypatch.setattr(roles, "holder", lambda *a: current)
+
+    def transfer(*args, **kwargs):
+        current["id"] = SECOND
+        return [(watch.now(), "pending", True)]
+
+    monkeypatch.setattr(watch, "collect", transfer)
+    state = tmp_path / "watch.json"
+    since = "2026-01-01T00:00:00Z"
+    if not first:
+        state.write_text(json.dumps({"since": since, "seen": [], "stale": []}))
+        previous = state.read_bytes()
+    assert ding.main(["watch", "--background", "--watch-worker", "--for", "Designer",
+                      "--state", str(state), "--since", since, "--settle", "0"]) == watch.ROLE_MOVED
+    assert json.loads(state.read_text()) == ({"since": since, "labels_since": since, "seen": [], "stale": []}
+                                             if first else json.loads(previous))
