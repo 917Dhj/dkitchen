@@ -26,7 +26,7 @@ You need:
 
 - Linux or another POSIX system (`ding` uses Unix sockets and file locks), with `tmux` for `launch`
 - Python 3.10 or later
-- A Codex App Server running under your user. `ding` uses its experimental queue API, tested with `codex-cli 0.162.0`; other Codex versions may behave differently.
+- A Codex App Server running under your user. `ding` uses its experimental queue API, tested with `codex-cli 0.162.0` and `0.177.4`; other Codex versions may behave differently.
 - The `gh` CLI, logged in, if you want to address sessions by GitHub issue
 
 Install with pipx:
@@ -43,7 +43,13 @@ python3 -m venv ~/.venvs/dkitchen
 export PATH="$HOME/.venvs/dkitchen/bin:$PATH"
 ```
 
-`ding` finds the App Server under `/tmp/codex-daemon-<your uid>`, ignoring dead/stale sockets that refuse connections. When multiple live daemons exist, commands targeting an existing session (`send`, `run`, `read`, `status`, `info`, `rename`) probe every live socket and route only when all live sockets probe cleanly and yield a unique target: either a single matching daemon, or the same session UUID loaded (`idle`/`active`) on exactly one daemon and `notLoaded` on peers sharing the Codex session store. If any live socket fails to probe, or if zero daemons, distinct UUIDs, or multiple loaded/unloaded daemons match, `ding` refuses and lists the probed sockets and matches; pass `--socket PATH` to pick one explicitly (and for `new` or `board`; for `run` and `launch`, put it before the `--`). For sessions on another machine, SSH there and run `ding` on that machine.
+Use `--socket PATH` to select one local App Server explicitly. For `run` and `launch`, put it before the `--`. For a session on another machine, SSH there and run `ding` on that machine.
+
+Without an override, `ding` asks `codex app-server daemon version` for the running daemon's socket. `new` and `board` use that daemon. If the CLI cannot report a running daemon, `ding` falls back to scanning `/tmp/codex-daemon-<your uid>`.
+
+For an existing session, `ding` also checks other live sockets in that directory. It counts symlinks to the same socket once. When Codex reports a running daemon, a separate `desktop-*.sock` that rejects the WebSocket handshake with HTTP 401 does not block routing. A 401 from the default daemon or any other probe failure still blocks automatic routing.
+
+A name must identify one session UUID. If several daemons share the same session store, exactly one must have that UUID loaded (`idle` or `active`) and the others must report `notLoaded`. To resolve an ambiguity, specify the UUID or select the daemon with `--socket PATH`.
 
 ## A quick tour
 
@@ -367,12 +373,14 @@ Options:
 - `--expect-hours H` records how long you expect the task to take, in the run registry. The orchestrator's `ding watch` wakes once when the task has run longer than `[watch] overrun_factor` (default 1.5) times H, so a job far past its estimate is not left unnoticed. `run` takes the same option.
 - `--no-progress REASON` says the task has no progress file (a download, a one-shot copy). It exempts the `--progress` requirement of `[launch] require` (below) and records the reason in the launch record; it needs a nonempty reason and excludes `--progress`. `launch` only.
 - `--record PATH` writes the job's record somewhere you choose.
-- `--socket PATH` picks the App Server.
+- `--socket PATH` pins the exit notification to that App Server.
+
+With automatic routing, `launch` saves the socket when it can verify that the caller's thread is loaded there. On exit, `run` checks the same thread ID again. If the socket disappeared or the thread is no longer loaded, it repeats discovery before sending. A failed acknowledgement never triggers a second send.
 
 Things to know:
 
 - **Names** are 1 to 64 letters, digits, `_`, or `-`, starting with a letter or digit. A name in use by a running job is an error; `ding` never reuses or replaces a tmux session. Once the job exits, its name is free again.
-- **The environment** inside tmux carries only `PATH`, `HOME`, `XDG_STATE_HOME`, `PYTHONPATH`, and the session ID from your shell. Anything else may come from tmux's own environment, so pass what the job needs explicitly:
+- **The environment** inside tmux carries `PATH`, `HOME`, `XDG_STATE_HOME`, `PYTHONPATH`, the session ID, and (for Codex) `CODEX_HOME` when set. Anything else may come from tmux's own environment, so pass what the job needs explicitly:
 
   ```bash
   ding launch train -- env CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 python train.py
