@@ -51,6 +51,16 @@ For an existing session, `ding` also checks other live sockets in that directory
 
 A name must identify one session UUID. If several daemons share the same session store, exactly one must have that UUID loaded (`idle` or `active`) and the others must report `notLoaded`. To resolve an ambiguity, specify the UUID or select the daemon with `--socket PATH`.
 
+### Check a Codex upgrade
+
+From a dkitchen checkout with the development dependencies installed, run:
+
+```bash
+DKITCHEN_CODEX_COMPAT=1 python -m pytest -q tests/test_codex_compat.py
+```
+
+The suite uses `codex` on PATH or the executable specified by `CODEX_BIN`. It needs tmux. The tests start a private App Server with a temporary home, a loopback model stub, and isolated tmux sessions. They exercise queueing, steering, cancellation, a Desktop peer returning HTTP 401, notification receipts, and restart recovery. The watch test drives repeated batches with simulated GitHub activity and overlapping direct messages. The test harness rearms the watch after each batch. It does not test whether a model remembers to rearm it.
+
 ## A quick tour
 
 ```bash
