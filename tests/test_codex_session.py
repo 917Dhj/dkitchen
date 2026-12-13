@@ -3058,6 +3058,51 @@ def fake_tmux(monkeypatch):
     return calls
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("status", ["active", "notLoaded"])
+def test_launch_rejects_codex_subagent_before_preflight(monkeypatch, fake_tmux, capsys, explicit, status):
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    monkeypatch.setattr(ding, "daemon_socket", lambda: "/default")
+    monkeypatch.setattr(ding, "launch_preflight", lambda *a: pytest.fail("must not run preflight"))
+    calls = []
+
+    def server(path):
+        def call(method, params):
+            calls.append((path, method, params))
+            return {"thread": {**thread(status=status), "agentPath": None,
+                               "source": {"subAgent": {"thread_spawn": {"parent_thread_id": OTHER_ID}}}}}
+        return server_calls(call)
+
+    monkeypatch.setattr(ding, "app_server", server)
+    options = ["--socket", "/custom"] if explicit else []
+    assert ding.main(["launch", "job", *options, "--", "task"]) == 1
+    assert calls == [("/custom" if explicit else "/default", "thread/read",
+                      {"threadId": THREAD_ID, "includeTurns": False})]
+    assert not fake_tmux and not launch_records_dir().exists()
+    assert "parent session" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("source", [
+    "vscode", None, {"subAgent": "review"}, {"subAgent": {"thread_spawn": {"depth": 1}}},
+    {"subAgent": {"thread_spawn": {"parent_thread_id": " "}}},
+    {"subAgent": {"thread_spawn": {"parent_thread_id": 42}}},
+])
+def test_launch_needs_positive_subagent_identity(monkeypatch, fake_tmux, source):
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    data = {**thread(), "source": source, "agentPath": "/root/example"}
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(lambda *a: {"thread": data}))
+    assert ding.main(["launch", "job", "--socket", "/custom", "--", "task"]) == 0
+    assert "--socket /custom" in fake_tmux[0][0][-1]
+
+
+@pytest.mark.parametrize("identity", ["CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"])
+def test_inbox_launch_skips_codex_identity_check(monkeypatch, fake_tmux, identity):
+    monkeypatch.setenv(identity, THREAD_ID)
+    monkeypatch.setattr(ding, "codex_launch_socket", lambda *a: pytest.fail("unexpected Codex lookup"))
+    assert ding.main(["launch", "job", "--", "task"]) == 0
+    assert len(fake_tmux) == 1
+
+
 @pytest.mark.parametrize("change", ["new-peer", "restart", "unloaded", "lost-ack"])
 def test_launch_rechecks_original_thread_before_waking(tmp_path, monkeypatch, fake_tmux, change):
     monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)

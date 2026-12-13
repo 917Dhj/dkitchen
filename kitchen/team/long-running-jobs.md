@@ -1,5 +1,7 @@
 # Long-running jobs
 
+When delegating to Codex subagents, give them work they can finish within the current turn. The parent session starts jobs that need an exit notification. Subagents return the command, working directory, and run requirements to the parent because Codex rejects direct exit notifications to subagents.
+
 Start every CPU, GPU, or API job that runs in tmux with `ding launch`, however short you expect it to be. It opens tmux session `ding-NAME`, reads the session's `CODEX_THREAD_ID`, and wraps the job with `ding run`; when the job exits, it wakes the session that launched it.
 
 ```bash
