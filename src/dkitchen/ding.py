@@ -1062,7 +1062,7 @@ def run_state(run: dict) -> str:
             elif event.get("event") == "notification":
                 if not isinstance(event.get("outcome"), str) or event["outcome"] not in {
                         "started", "accepted", "queued_behind_active", "skipped_active", "queue_failed",
-                        "failed", "unknown", "queued", "inbox_queued", "no_listener"}:
+                        "failed", "unknown", "queued", "inbox_queued", "no_listener", "role_moved"}:
                     raise ValueError("invalid notification outcome")
                 notification = event
         if task_exit is None:
@@ -2254,8 +2254,8 @@ def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
     thread_id = receipt.get("thread_id")
     if thread_id and inbox.is_target(thread_id):
         raise ValueError("delivery supports Codex threads only")
-    if receipt.get("outcome") == "failed":
-        return {"state": "failed"}
+    if receipt.get("outcome") in ("failed", "role_moved"):
+        return {"state": receipt["outcome"]}
     message = receipt.get("message")
     if not isinstance(thread_id, str) or not thread_id or not isinstance(message, str):
         raise ValueError("Incomplete message receipt")
@@ -2438,7 +2438,15 @@ def run_task(args, command: list[str]) -> int:
     with writer(record), registered_run(args.thread_id, record, progress, expect) as run_id:
         child_env = os.environ.copy()
         child_env["DING_RUN_ID"] = run_id
+        watch_log = getattr(args, "watch_log", None)
+        if watch_log:
+            from dkitchen import watch
+            command = [sys.executable, str(Path(__file__).resolve()), "watch", "--watch-worker", *command]
         code, error = task_exit_code(command, env=child_env)
+        if watch_log:
+            status = "batch ready" if code == 0 else f"failed (exit {code})"
+            args.message = ("ding watch stopped after role handoff" if code == watch.ROLE_MOVED else
+                            f"ding watch {status}. Read {watch_log} and handle the batch or failure before rearming.")
         client_id = str(uuid4())
         append_jsonl(record, {
             "event": "task_exit", "run_id": run_id, "thread_id": args.thread_id,
@@ -2450,7 +2458,9 @@ def run_task(args, command: list[str]) -> int:
             "client_message_id": client_id, "outcome": "failed", "error": None,
         }
         try:
-            if inbox.is_target(args.thread_id):
+            if watch_log and code == watch.ROLE_MOVED:
+                notification["outcome"] = "role_moved"
+            elif inbox.is_target(args.thread_id):
                 notification.update(inbox.deliver(args.thread_id, args.message, "ding run", message_id=client_id))
             else:
                 path = wake_socket(args.thread_id, args.socket, getattr(args, "launch_socket", None))
@@ -2593,7 +2603,43 @@ def codex_launch_socket(thread_id: str, explicit: str | None) -> str | None:
     return None
 
 
-def launch_task(args, command: list[str]) -> int:
+def background_watch(args, settings, options: list[str]) -> int:
+    from dkitchen import watch
+    caller = inbox.current_session()
+    if not caller or caller[0] != "codex":
+        raise ValueError("watch --background requires a Codex session; use plain ding watch on Claude Code or agy")
+    repo = settings.repository()
+    role, path = watch.target(args, settings, repo)
+    moved = watch.holder_check(settings, repo, role)
+    lock = path.with_suffix(".lock").resolve()
+    name = "watch-" + hashlib.sha256(os.fsencode(lock)).hexdigest()[:24]
+    key = [caller[1], repo, role]
+    # Serialize discovery and creation across concurrent callers. The watch itself still owns the state lock.
+    with writer(lock.with_suffix(".start"), blocking=True):
+        deadline = time.monotonic() + 8
+        while True:
+            if reason := moved():
+                raise ValueError(reason)
+            result = subprocess.run(["tmux", "show-environment", "-t", f"=ding-{name}", "DING_WATCH"],
+                                    text=True, capture_output=True, timeout=5)
+            if result.returncode:
+                break
+            owner, record = json.loads(result.stdout.removeprefix("DING_WATCH="))
+            # A completed poll may still be delivering its wake. It cannot cover the next round.
+            if owner == key and Path(record).is_file() and not Path(record).stat().st_size:
+                print(f"ding: already watching in ding-{name}; record: {record}")
+                return 0
+            if time.monotonic() >= deadline:
+                raise ValueError(f"ding-{name} still belongs to another watch or is exiting; retry after it stops")
+            time.sleep(0.1)
+        # A foreground watch or another tmux server can own this lock.
+        with writer(lock):
+            pass
+        args.name = name
+        return launch_task(args, options, watch_key=key)
+
+
+def launch_task(args, command: list[str], *, watch_key: list[str | None] | None = None) -> int:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.name):
         raise ValueError("launch name must be 1-64 letters, digits, underscores or hyphens, starting with a letter or digit")
     caller = inbox.current_session()
@@ -2608,7 +2654,8 @@ def launch_task(args, command: list[str]) -> int:
         raise ValueError("tmux executable not found in the caller's PATH")
     from dkitchen import config
     settings = config.load().launch
-    launch_requirements(args, settings)
+    if not watch_key:
+        launch_requirements(args, settings)
     origin = codex_launch_socket(thread_id, args.socket) if kind == "codex" else None
     launch_id = str(uuid4())
     launch_records = (run_registry().parent / "launch-records").resolve()
@@ -2625,9 +2672,13 @@ def launch_task(args, command: list[str]) -> int:
     launch_records.mkdir(parents=True, exist_ok=True, mode=0o700)
     launch_records.chmod(0o700)
     prune_launch_logs(launch_records, settings.keep_days, tmux)
-    record_no_progress(args, record, launch_id)
-    if not launch_preflight(args, command, record, launch_id, settings):
-        return 1
+    if watch_key:
+        record.touch(mode=0o600, exist_ok=False)
+        inner.extend(["--watch-log", str(log)])
+    else:
+        record_no_progress(args, record, launch_id)
+        if not launch_preflight(args, command, record, launch_id, settings):
+            return 1
     message_path = launch_records / f"{launch_id}.message.txt"
     with os.fdopen(os.open(message_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
                    "w", encoding="utf-8", newline="") as handle:
@@ -2650,14 +2701,19 @@ def launch_task(args, command: list[str]) -> int:
     }
     if kind == "codex" and "CODEX_HOME" in os.environ:
         environment["CODEX_HOME"] = os.environ["CODEX_HOME"]
+    if watch_key:
+        environment["DING_WATCH"] = json.dumps([watch_key, str(record)])
     arguments = [str(Path(tmux).absolute()), "new-session", "-d", "-s", f"ding-{args.name}",
                  "-n", args.name, "-c", str(Path.cwd())]
     for key, value in environment.items():
         arguments.extend(["-e", f"{key}={value}"])
-    # The pane closes when the job exits, however it exits; its output stays in the log.
-    pipe = shlex.quote(f"cat >> {shlex.quote(str(log))}")
-    prelude = (f'{shlex.quote(str(Path(tmux).absolute()))} pipe-pane -o -t "$TMUX_PANE" {pipe} '
-               f'&& exec {shlex.join(inner)}')
+    if watch_key:
+        # Finish writing the batch before sending its log path to the session.
+        prelude = f"exec {shlex.join(inner)} >> {shlex.quote(str(log))} 2>&1"
+    else:
+        pipe = shlex.quote(f"cat >> {shlex.quote(str(log))}")
+        prelude = (f'{shlex.quote(str(Path(tmux).absolute()))} pipe-pane -o -t "$TMUX_PANE" {pipe} '
+                   f'&& exec {shlex.join(inner)}')
     arguments.extend(["-P", "-F", "#{session_name}\t#{window_name}", "/bin/sh", "-c", prelude])
     # tmux treats a trailing semicolon as a command separator even in argv values.
     arguments = [value[:-1] + r"\;" if value.endswith(";") else value for value in arguments]
@@ -2952,6 +3008,7 @@ def main(argv=None) -> int:
             sub.add_argument("--allow-no-listener", action="store_true",
                              help="Exit 0 with inbox_queued when an inbox-backed session has no live listener (default: exit 3)")
         if action == "run":
+            sub.add_argument("--watch-log", help=argparse.SUPPRESS)
             sub.add_argument("--launch-socket", help=argparse.SUPPRESS)
         if action in {"run", "launch"}:
             sub.add_argument("--record", required=action == "run", help="Append-only local exit/notification JSONL")
@@ -3107,6 +3164,10 @@ def main(argv=None) -> int:
                                             "Read-only; calls no model.")
     sub.add_argument("--for", dest="role", type=str.strip, metavar="NAME",
                      help="Wake on requests, explicit mentions or review:<NAME> labels, even for an unconfigured NAME; skip issue labels, newly opened PR events and stale/idle checks")
+    sub.add_argument("--background", action="store_true", help="Codex only: start or reuse a tmux watch and wake this thread")
+    sub.add_argument("--socket", help="Codex App Server Unix socket for --background")
+    sub.add_argument("--watch-worker", action="store_true", help=argparse.SUPPRESS)
+    sub.set_defaults(record=None, message=None, message_file=None, sender=None)
     sub.add_argument("--state", type=Path, help="JSON file holding the last reported time "
                                                   "(default: ~/.local/state/ding/watch/OWNER-REPO[.for-NAME].json)")
     sub.add_argument("--since", help="Start time for the first run (ISO, UTC; default: now)")
@@ -3424,6 +3485,11 @@ def main(argv=None) -> int:
         if args.action in {"relay", "merge", "review", "log", "watch", "waits"}:
             from dkitchen import config, orchestrate, watch
             settings = config.load()
+            if args.action == "watch" and not args.watch_worker:
+                if args.background:
+                    return background_watch(args, settings, argv[1:])
+                if args.socket:
+                    raise ValueError("watch --socket requires --background")
             handler = getattr(watch, args.action) if args.action in {"watch", "waits"} else getattr(orchestrate, args.action)
             return handler(args, settings)
         if args.action == "delivery":
