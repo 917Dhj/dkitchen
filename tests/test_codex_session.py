@@ -2445,12 +2445,60 @@ def test_known_rejection_preserves_acknowledged_queue(monkeypatch, reject):
     assert calls.count("thread/queue/start") <= 1
 
 
-@pytest.mark.parametrize("observed", [False, True])
-def test_idle_send_becomes_active_accepts_queue_without_start_or_wait(monkeypatch, observed):
+@pytest.mark.parametrize("turn_status,expected", [
+    ("completed", "completed"), ("inProgress", "in_progress"), ("interrupted", "interrupted"),
+    ("failed", "failed"), (None, "queued"), (None, "unknown"),
+])
+def test_delivery_cli_only_reads_exact_message(monkeypatch, tmp_path, capsys, turn_status, expected):
+    record = tmp_path / "exit.jsonl"
+    ding.append_jsonl(record, {"event": "task_exit", "thread_id": THREAD_ID, "message": "message",
+                               "client_message_id": MESSAGE_ID, "exit_code": 0})
+    ding.append_jsonl(record, {"event": "notification", "thread_id": THREAD_ID,
+                               "client_message_id": MESSAGE_ID, "outcome": "unknown"})
+    original = record.read_bytes()
+
+    def call(method, params):
+        assert params["threadId"] == THREAD_ID
+        if method == "thread/turns/list":
+            if "cursor" not in params:
+                return {"data": [started_turn(OTHER_ID)], "nextCursor": "older"}
+            return {"data": [started_turn(status=turn_status)] if turn_status else []}
+        assert method == "thread/queue/list" and not turn_status
+        if "cursor" not in params:
+            return {"data": [], "nextCursor": "more"}
+        return {"data": [{"id": "q", "clientUserMessageId": MESSAGE_ID if expected == "queued" else OTHER_ID,
+                          "input": [{"type": "text", "text": "message"}]}]}
+
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(call))
+    assert ding.main(["delivery", MESSAGE_ID, "--record", str(record), "--socket", "/mock"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == expected and result["client_message_id"] == MESSAGE_ID
+    assert result.get("turn_id") == ("turn-1" if turn_status else None)
+    assert record.read_bytes() == original
+
+
+@pytest.mark.parametrize("state", ["failed", "superseded"])
+def test_delivery_local_evidence(monkeypatch, capsys, state):
+    record = ding.run_registry().with_name("sent.jsonl")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    ding.append_jsonl(record, {"event": "send_result", "thread_id": THREAD_ID, "message": "message",
+                               "client_message_id": MESSAGE_ID, "outcome": "failed" if state == "failed" else "unknown"})
+    if state == "superseded":
+        ding.append_jsonl(record, {"event": "superseded", "thread_id": THREAD_ID,
+                                   "removed": [{"deleted": True, "client_message_id": MESSAGE_ID}]})
+    monkeypatch.setattr(ding, "socket_for_thread", lambda *a: pytest.fail("unexpected network lookup"))
+    assert ding.main(["delivery", MESSAGE_ID]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == state
+    assert ding.main(["delivery", OTHER_ID]) == 1
+
+
+@pytest.mark.parametrize("observed", ["early", "late", "queued", "missing"])
+def test_idle_send_becomes_active_checks_exact_message_without_start(monkeypatch, observed):
     calls = []
     reads = ["idle", "active"]
     submitted = [False]
-    monkeypatch.setattr(ding.time, "sleep", lambda seconds: pytest.fail("active send must not wait"))
+    delays = []
+    monkeypatch.setattr(ding.time, "sleep", delays.append)
 
     def call(method, params):
         calls.append((method, params))
@@ -2461,14 +2509,20 @@ def test_idle_send_becomes_active_accepts_queue_without_start_or_wait(monkeypatc
             return {"queuedSubmission": {"id": "own-q", "clientUserMessageId": MESSAGE_ID,
                                          "input": params["input"]}}
         if method == "thread/turns/list":
-            return {"data": [started_turn()] if observed and submitted[0] else []}
+            visible = observed == "early" or (observed == "late" and delays)
+            return {"data": [started_turn()] if visible and submitted[0] else []}
+        if method == "thread/queue/list":
+            item = {"id": "own-q", "clientUserMessageId": MESSAGE_ID, "input": [{"type": "text", "text": "message"}]}
+            return {"data": [item] if observed == "queued" else []}
         pytest.fail(method)
 
     monkeypatch.setattr(ding, "app_server", lambda path, **kwargs: server_calls(call))
-    result = ding.deliver_message(THREAD_ID, "message", "/test.sock", MESSAGE_ID, timeout=0.1)
-    assert result["outcome"] == ("started" if observed else "queued_behind_active")
+    result = ding.deliver_message(THREAD_ID, "message", "/test.sock", MESSAGE_ID, timeout=1)
+    assert result["outcome"] == {"queued": "queued_behind_active", "missing": "accepted"}.get(observed, "started")
+    if observed in ("early", "queued"):
+        assert not delays
     assert result["error"] is None
-    assert result["turn_id"] == ("turn-1" if observed else None)
+    assert result["turn_id"] == ("turn-1" if observed in ("early", "late") else None)
     assert sum(method == "thread/queue/add" for method, _ in calls) == 1
     assert not any(method == "thread/queue/start" for method, _ in calls)
 

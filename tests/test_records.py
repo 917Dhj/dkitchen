@@ -171,9 +171,9 @@ def test_run_lock_distinguishes_exact_invocation_and_releases_on_death(tmp_path)
 
 
 @pytest.mark.parametrize("outcome,expected", [
-    ("started", "exited(7)"), ("queued_behind_active", "exited(7)"),
+    ("started", "exited(7)"), ("queued_behind_active", "exited(7)"), ("accepted", "notify_unknown"),
     ("skipped_active", "exited(7)"), ("queue_failed", "notify_failed"),
-    ("failed", "notify_failed"), ("queued", "notify_failed"), ("unknown", "notify_failed"),
+    ("failed", "notify_failed"), ("queued", "notify_unknown"), ("unknown", "notify_unknown"),
 ])
 def test_run_state_matches_receipts_by_invocation(tmp_path, outcome, expected):
     thread_id = "00000000-0000-4000-8000-000000000001"
@@ -191,7 +191,7 @@ def test_run_state_matches_receipts_by_invocation(tmp_path, outcome, expected):
     assert ding.run_state(run) == expected
 
 
-def test_dead_run_without_notification_is_failed_and_missing_token_is_dead(tmp_path):
+def test_dead_run_without_notification_is_unconfirmed_and_missing_token_is_dead(tmp_path):
     thread_id = "00000000-0000-4000-8000-000000000001"
     record = tmp_path / "exit.jsonl"
     with ding.registered_run(thread_id, record) as run_id:
@@ -199,9 +199,9 @@ def test_dead_run_without_notification_is_failed_and_missing_token_is_dead(tmp_p
         ding.append_jsonl(record, {"event": "task_exit", "run_id": run_id,
                                   "thread_id": thread_id, "exit_code": 0})
         assert ding.run_state(run) == "exited(0)"
-    assert ding.run_state(run) == "notify_failed"
+    assert ding.run_state(run) == "notify_unknown"
     (ding.run_registry().parent / "run-locks" / f"{run_id}.lock").unlink()
-    assert ding.run_state(run) == "notify_failed"
+    assert ding.run_state(run) == "notify_unknown"
     record.unlink()
     assert ding.run_state(run) == "lost"
     assert not (ding.run_registry().parent / "run-locks" / f"{run_id}.lock").exists()

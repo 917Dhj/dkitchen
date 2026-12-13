@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Check a Codex message with `ding delivery MESSAGE_ID`.** For job notifications, add `--record PATH`. When a session becomes active during submission, `ding` checks the message ID before reporting a queued or started turn. `board` distinguishes unconfirmed notifications (`notify_unknown`) from failures.
+
 - **`ding launch` asks Codex subagents to hand jobs back to their parent.** Codex rejects direct exit notifications to spawned subagents. When the App Server identifies such a caller, `ding` stops before preflight or tmux. Missing identity data leaves launch behavior unchanged.
 
 - **Codex Desktop sockets no longer block messages and job notifications when a separate Desktop endpoint requires authentication.** `ding` discovers the running App Server through the Codex CLI and checks other daemons for ambiguous targets. `ding launch` remembers the caller's socket and checks the thread again when the job exits. Explicit `--socket` selections still take precedence.

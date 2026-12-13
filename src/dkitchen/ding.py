@@ -1061,7 +1061,7 @@ def run_state(run: dict) -> str:
                 task_exit = event
             elif event.get("event") == "notification":
                 if not isinstance(event.get("outcome"), str) or event["outcome"] not in {
-                        "started", "queued_behind_active", "skipped_active", "queue_failed",
+                        "started", "accepted", "queued_behind_active", "skipped_active", "queue_failed",
                         "failed", "unknown", "queued", "inbox_queued", "no_listener"}:
                     raise ValueError("invalid notification outcome")
                 notification = event
@@ -1071,10 +1071,12 @@ def run_state(run: dict) -> str:
             return "running" if alive else "lost"
         if notification is not None:
             # no_listener: the wake waits in the Claude Code session's inbox, but nothing was there to read it.
-            if notification["outcome"] in {"queue_failed", "failed", "unknown", "queued", "no_listener"}:
+            if notification["outcome"] in {"unknown", "queued", "accepted"}:
+                return "notify_unknown"
+            if notification["outcome"] in {"queue_failed", "failed", "no_listener"}:
                 return "notify_failed"
         elif not alive:
-            return "notify_failed"
+            return "notify_unknown"
         return f"exited({task_exit['exit_code']})"
     except (OSError, ValueError, UnicodeError) as exc:
         print(f"ding: run evidence unavailable ({run['record']}): {exc}", file=sys.stderr)
@@ -1928,6 +1930,18 @@ def deliver_message(thread_id: str, message: str, path: str, client_id: str,
     baseline = None
     inputs = [{"type": "text", "text": message}]
 
+    def reconcile(call):
+        # Auto-start can remove the submission before its turn is visible.
+        found = started_message(call, thread_id, client_id, message, after_turn_id=baseline)
+        for delay in (0.05, 0.2):
+            if found or not result["queued_submission_id"]:
+                break
+            if deadline - time.monotonic() <= delay:
+                break
+            time.sleep(delay)
+            found = started_message(call, thread_id, client_id, message, after_turn_id=baseline)
+        return found
+
     def confirm(turn):
         result.update(outcome="steered" if mutation == "steer" else "started",
                       turn_id=turn["id"], turn_status=turn["status"])
@@ -1994,7 +2008,14 @@ def deliver_message(thread_id: str, message: str, path: str, client_id: str,
                     return confirm(found)
                 result["status"] = delivery_status(call, thread_id)
                 if result["status"]["type"] == "active" and mutation == "add":
-                    result["outcome"] = "queued_behind_active"
+                    # Our own submission may have made the idle thread active.
+                    if message_queued(call, thread_id, client_id, message):
+                        result["outcome"] = "queued_behind_active"
+                        return result
+                    found = reconcile(call)
+                    if found is not None:
+                        return confirm(found)
+                    result["outcome"] = "accepted"
                     return result
                 if result["status"]["type"] == "idle" and mutation == "add":
                     mutation = "start"
@@ -2016,7 +2037,7 @@ def deliver_message(thread_id: str, message: str, path: str, client_id: str,
             try:
                 # A lost acknowledgement cannot be retried safely on the same connection.
                 with app_server(path, deadline=deadline) as call:
-                    found = started_message(call, thread_id, client_id, message, after_turn_id=baseline)
+                    found = reconcile(call)
                     if found is not None:
                         return confirm(found)
             except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
@@ -2182,26 +2203,79 @@ def queued_sends(record: Path, thread_id: str, sender: str) -> dict[str, str]:
     return found
 
 
+def queue_items(call, thread_id: str) -> list[dict]:
+    cursor, seen, queued = None, set(), []
+    while True:
+        page = call("thread/queue/list", {"threadId": thread_id, **({"cursor": cursor} if cursor else {})})
+        if not isinstance(page.get("data"), list):
+            raise ValueError("Malformed App Server queue page.")
+        queued += page["data"]
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            break
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError("Malformed App Server pagination cursor.")
+        seen.add(cursor)
+    for submission in queued:
+        if not isinstance(submission, dict) or not isinstance(submission.get("id"), str):
+            raise ValueError("Malformed App Server queued submission.")
+    return queued
+
+
+def message_queued(call, thread_id: str, client_id: str, message: str) -> bool:
+    for item in queue_items(call, thread_id):
+        if item.get("clientUserMessageId") == client_id:
+            if not same_message(item.get("input"), message):
+                raise ValueError("App Server returned different queued message content.")
+            return True
+    return False
+
+
+def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
+    """Read one Codex delivery without loading the thread or modifying the receipt."""
+    receipt = {}
+    with record.open(encoding="utf-8") as lines:
+        for line in lines:
+            if client_id not in line:
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                continue
+            if (event.get("event") == "superseded" and receipt
+                    and event.get("thread_id") == receipt.get("thread_id")
+                    and any(isinstance(item, dict) and item.get("deleted") is True
+                            and item.get("client_message_id") == client_id for item in event.get("removed", []))):
+                return {"state": "superseded"}
+            if (event.get("client_message_id") == client_id
+                    and event.get("event") in {"send_intent", "send_result", "task_exit", "notification"}):
+                receipt.update(event)
+    if not receipt:
+        raise ValueError(f"No message {client_id} in {record}")
+    thread_id = receipt.get("thread_id")
+    if thread_id and inbox.is_target(thread_id):
+        raise ValueError("delivery supports Codex threads only")
+    if receipt.get("outcome") == "failed":
+        return {"state": "failed"}
+    message = receipt.get("message")
+    if not isinstance(thread_id, str) or not thread_id or not isinstance(message, str):
+        raise ValueError("Incomplete message receipt")
+    path = socket_for_thread(thread_id, explicit)
+    with app_server(path) as call:
+        turn = started_message(call, thread_id, client_id, message)
+        if turn:
+            state = "in_progress" if turn["status"] == "inProgress" else turn["status"]
+            return {"state": state, "turn_id": turn["id"]}
+        if message_queued(call, thread_id, client_id, message):
+            return {"state": "queued"}
+    return {"state": "unknown"}
+
+
 def supersede_queued(thread_id: str, path: str, sent: dict[str, str]) -> list[dict]:
     """Delete the session's still-queued submissions among `sent`; return what was found and deleted."""
     clients = {client: submission for submission, client in sent.items() if client}
     removed = []
     with app_server(path) as call:
-        cursor, seen, queued = None, set(), []
-        while True:
-            page = call("thread/queue/list", {"threadId": thread_id, **({"cursor": cursor} if cursor else {})})
-            if not isinstance(page.get("data"), list):
-                raise ValueError("Malformed App Server queue page.")
-            queued += page["data"]
-            cursor = page.get("nextCursor")
-            if cursor is None:
-                break
-            if not isinstance(cursor, str) or not cursor or cursor in seen:
-                raise ValueError("Malformed App Server pagination cursor.")
-            seen.add(cursor)
-        for submission in queued:
-            if not isinstance(submission, dict) or not isinstance(submission.get("id"), str):
-                raise ValueError("Malformed App Server queued submission.")
+        for submission in queue_items(call, thread_id):
             if submission["id"] not in sent and submission.get("clientUserMessageId") not in clients:
                 continue
             deleted = call("thread/queue/delete", {"threadId": thread_id, "queuedSubmissionId": submission["id"]})
@@ -2212,8 +2286,7 @@ def supersede_queued(thread_id: str, path: str, sent: dict[str, str]) -> list[di
 
 
 def send_task(args) -> int:
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    record = state / "ding/sent.jsonl"
+    record = run_registry().with_name("sent.jsonl")
     record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with writer(record, blocking=True):
         record.chmod(0o600)
@@ -2279,10 +2352,10 @@ def send_task(args) -> int:
         return 1
     warning = "; do not blindly resend" if event["outcome"] in {"queued", "unknown"} else ""
     detail = f"; {event['error']}" if event["error"] else ""
-    print(f"ding: {event['outcome']}{warning}{detail}; record: {record}", file=sys.stderr)
+    print(f"ding: {event['outcome']}{warning}{detail}; id: {event['client_message_id']}; record: {record}", file=sys.stderr)
     if event["outcome"] == "queued_behind_active" and not modes.get("steer") and not modes.get("interrupt"):
         print("ding: hint: session is active; pass --steer to insert into the current turn", file=sys.stderr)
-    return 0 if event["outcome"] in {"started", "steered", "queued_behind_active"} else (
+    return 0 if event["outcome"] in {"started", "steered", "accepted", "queued_behind_active"} else (
         130 if event["error"] == "KeyboardInterrupt" else 1)
 
 
@@ -2392,7 +2465,7 @@ def run_task(args, command: list[str]) -> int:
             return code
         warning = "; do not blindly resend" if notification["outcome"] in {"queued", "unknown"} else ""
         detail = f"; {notification['error']}" if notification["error"] else ""
-        print(f"ding: {notification['outcome']}{warning}{detail}; record: {record}", file=sys.stderr)
+        print(f"ding: {notification['outcome']}{warning}{detail}; id: {client_id}; record: {record}", file=sys.stderr)
         return code
 
 
@@ -2781,6 +2854,10 @@ def main(argv=None) -> int:
         installed = "unknown"
     parser.add_argument("--version", action="version", version=f"ding {installed}")
     commands = parser.add_subparsers(dest="action", required=True)
+    sub = commands.add_parser("delivery", help="Check one Codex message by client ID without resending")
+    sub.add_argument("message_id", type=UUID)
+    sub.add_argument("--record", type=Path, help="Job exit record (default: the send log)")
+    sub.add_argument("--socket", help="Existing local App Server Unix socket path")
     sub = commands.add_parser("new", help="Dispatch an executor: create a Codex or Antigravity (agy) session with "
                                           "its first message, or print the first message for a Claude Code session")
     sub.add_argument("--cwd", help="Existing working directory for the session (required for Codex and agy tmux)")
@@ -3349,6 +3426,12 @@ def main(argv=None) -> int:
             settings = config.load()
             handler = getattr(watch, args.action) if args.action in {"watch", "waits"} else getattr(orchestrate, args.action)
             return handler(args, settings)
+        if args.action == "delivery":
+            client_id = str(args.message_id)
+            record = args.record or run_registry().with_name("sent.jsonl")
+            result = check_delivery(client_id, record, args.socket)
+            print(json.dumps({"client_message_id": client_id, **result}))
+            return 0
         if args.action == "board":
             fields = args.status_fields
             if args.status and fields is None:

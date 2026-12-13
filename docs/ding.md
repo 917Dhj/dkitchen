@@ -328,11 +328,12 @@ What happens depends on what the receiver is doing:
 | Receiver | Result | Exit code | Meaning |
 | --- | --- | --- | --- |
 | Idle (or not loaded) | `started` | 0 | `ding` restored the session if needed, and the message began running within 60 seconds. |
-| Busy | `queued_behind_active` | 0 | The message waits in the session's queue and runs after the current turn ends normally. |
+| Busy | `queued_behind_active` | 0 | The queue accepted the message behind active work. Its position may already have changed. |
+| Became active during submission | `accepted` | 0 | Codex accepted the message. Its queue entry is gone and the matching turn is still unconfirmed. |
 | Unclear | `queued` or `unknown` | non-zero | Delivery could not be confirmed. **Do not resend yet.** |
 | Error | `failed` | non-zero | Nothing was delivered. |
 
-Neither `started` nor `queued_behind_active` means the work is done. Look for the receiver's reply on the ticket.
+A successful send confirms acceptance. Look for the receiver's reply on the ticket.
 
 When a new decision replaces what the receiver is busy with, three options change how a busy receiver gets it:
 
@@ -345,6 +346,19 @@ A queued message only runs after a normal turn end. If the receiver is waiting f
 **Before resending,** check the send log and the receiver's history. Each `send` gets a new message ID, so a blind resend can make the receiver do the work twice. `ding` itself never retries a delivery.
 
 Every send is written to `~/.local/state/ding/sent.jsonl` before delivery, with its ID, time, sender, target, and full text. The result is appended when known. Issue targets are logged as `OWNER/REPO#42`.
+
+## Check one Codex message with `ding delivery`
+
+Use the client message ID printed by `ding send`. For a job notification, take `client_message_id` from the job's exit record and pass that file too.
+
+```bash
+ding delivery "$message_id"
+ding delivery "$message_id" --record "$exit_record"
+```
+
+The command reads the local receipt and, when needed, the thread history and queue. It never resumes a thread, updates a receipt, or sends a message. Use `--socket PATH` to select an App Server.
+
+The JSON result includes `state` and, for a matching turn, `turn_id`. Turn states are `in_progress`, `completed`, `interrupted`, or `failed`. A completed turn can still leave work outstanding. Other results are `queued` (still in the queue), `superseded` (confirmed deletion), `failed` without a turn ID (delivery failed), and `unknown` (insufficient evidence). Check before resending. Exit code 0 means the query succeeded.
 
 ## Run a long job: `launch`
 
@@ -475,7 +489,8 @@ It never reruns the job. The wrapped job and everything it starts see `DING_RUN_
 | --- | --- |
 | `running` | The wrapper is alive and the job has not exited. |
 | `exited(CODE)` | The job exited with `CODE`, and the wake-up started, was queued behind active work, or is still being sent. |
-| `notify_failed` | The job exited, but the wake-up failed or could not be confirmed. Tell the session yourself. |
+| `notify_failed` | The job exited and the notification failed or had no inbox listener. |
+| `notify_unknown` | The job exited without a conclusive wake-up receipt. Check Codex notifications with `ding delivery` before taking action. |
 | `lost` | The wrapper died before the job exited, for example after a reboot or `kill -9`. |
 | `unknown` | The record could not be read. `board` prints a warning. |
 
