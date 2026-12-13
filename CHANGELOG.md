@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.7.0
+
+- **Codex can now watch a standing role.** Run `ding role take Orchestrator` and then `ding watch --background` in the Codex thread that owns the role. For designers and verifiers, add `--for NAME` with the configured role name. Repeat the watch command at the end of each round. A direct message can start a round while the watch is still running. Repeating the command reuses that watch without another notification. A batch or polling failure wakes the thread with a log path. On handoff, the old watch stops quietly and the new holder starts its own watch. Claude Code and Antigravity keep their existing background tasks.
+
+- **Upgrading an existing kitchen.** Upgrade `ding` and your plugin, then rerun `build-team` to refresh role and watch instructions. Codex watches need tmux and an App Server running under the same user. Maintainers can run the [opt-in compatibility tests](tests/test_codex_compat.py) with an isolated App Server and a local model stub.
+
 - **Check a Codex message with `ding delivery MESSAGE_ID`.** For job notifications, add `--record PATH`. When a session becomes active during submission, `ding` checks the message ID before reporting a queued or started turn. `board` distinguishes unconfirmed notifications (`notify_unknown`) from failures.
 
 - **`ding launch` asks Codex subagents to hand jobs back to their parent.** Codex rejects direct exit notifications to spawned subagents. When the App Server identifies such a caller, `ding` stops before preflight or tmux. Missing identity data leaves launch behavior unchanged.
