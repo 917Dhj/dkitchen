@@ -348,6 +348,10 @@ Every send is written to `~/.local/state/ding/sent.jsonl` before delivery, with 
 
 ## Run a long job: `launch`
 
+Codex subagents should return the command, working directory, and run requirements to their parent session. The parent runs `ding launch` and receives the exit notification. Codex rejects direct notifications to spawned subagents.
+
+Before preflight, `launch` checks the caller with a read-only `thread/read`, including when you pass `--socket`. It refuses a Codex launch only on a confirmed `source.subAgent.thread_spawn.parent_thread_id`. If the lookup fails or the field is missing, launch proceeds as usual.
+
 From inside a Codex or Claude Code session:
 
 ```bash

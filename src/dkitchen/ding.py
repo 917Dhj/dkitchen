@@ -1883,13 +1883,17 @@ def started_message(call, thread_id: str, client_id: str, message: str,
         seen.add(cursor)
 
 
-def delivery_status(call, thread_id: str, *, resume: bool = False) -> dict:
+def delivery_thread(call, thread_id: str, *, resume: bool = False) -> dict:
     params = {"threadId": thread_id, **({"excludeTurns": True} if resume else {"includeTurns": False})}
     result = call("thread/resume" if resume else "thread/read", params)
     thread = result.get("thread")
     if not isinstance(thread, dict) or thread.get("id") != thread_id:
         raise ValueError("App Server returned a different thread ID.")
-    status = thread.get("status")
+    return thread
+
+
+def delivery_status(call, thread_id: str, *, resume: bool = False) -> dict:
+    status = delivery_thread(call, thread_id, resume=resume).get("status")
     if (not isinstance(status, dict) or not isinstance(status.get("type"), str)
             or status["type"] not in {"notLoaded", "idle", "active"}):
         raise ValueError("App Server session is not in a deliverable state.")
@@ -2496,6 +2500,26 @@ def prune_launch_logs(directory: Path, keep_days: float, tmux: str) -> None:
             print(f"ding: launch log not pruned ({path}): {exc}", file=sys.stderr)
 
 
+def codex_launch_socket(thread_id: str, explicit: str | None) -> str | None:
+    """Identify the caller without resuming it. Older servers may omit the source."""
+    try:
+        origin = socket_for_thread(thread_id, explicit)
+        with app_server(origin) as call:
+            thread = delivery_thread(call, thread_id)
+    except (OSError, ValueError) as exc:
+        print(f"ding: cannot verify Codex launch caller: {exc}", file=sys.stderr)
+        return None
+
+    match thread.get("source"):
+        case {"subAgent": {"thread_spawn": {"parent_thread_id": str(parent)}}} if parent.strip():
+            raise ValueError("Codex subagents cannot receive ding launch exit notifications. "
+                             "Return the command and run requirements to the parent session to launch it. "
+                             "Nothing was started.")
+    if isinstance(thread.get("status"), dict) and thread["status"].get("type") in ("active", "idle"):
+        return origin
+    return None
+
+
 def launch_task(args, command: list[str]) -> int:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.name):
         raise ValueError("launch name must be 1-64 letters, digits, underscores or hyphens, starting with a letter or digit")
@@ -2512,6 +2536,7 @@ def launch_task(args, command: list[str]) -> int:
     from dkitchen import config
     settings = config.load().launch
     launch_requirements(args, settings)
+    origin = codex_launch_socket(thread_id, args.socket) if kind == "codex" else None
     launch_id = str(uuid4())
     launch_records = (run_registry().parent / "launch-records").resolve()
     record = (Path(args.record) if args.record else launch_records / f"{launch_id}.jsonl").resolve()
@@ -2541,14 +2566,8 @@ def launch_task(args, command: list[str]) -> int:
     inner.extend(["--message-file", str(message_path)])
     if args.socket is not None:
         inner.extend(["--socket", str(Path(args.socket).resolve())])
-    elif kind == "codex":
-        try:
-            origin = socket_for_thread(thread_id, None)
-            with app_server(origin) as call:
-                if delivery_status(call, thread_id)["type"] in {"active", "idle"}:
-                    inner.extend(["--launch-socket", origin])
-        except (OSError, ValueError) as exc:
-            print(f"ding: cannot confirm launch socket; will discover at exit: {exc}", file=sys.stderr)
+    elif origin:
+        inner.extend(["--launch-socket", origin])
     inner.extend(["--", *command])
     environment = {
         **({"CODEX_THREAD_ID": thread_id} if kind == "codex" else {}), "PATH": os.environ.get("PATH", os.defpath),
