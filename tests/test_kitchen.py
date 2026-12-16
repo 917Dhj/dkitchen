@@ -2283,6 +2283,7 @@ def idle_ticket(tmp_path, monkeypatch):
     monkeypatch.setattr(watch, "gh", gh)
     monkeypatch.setattr(watch, "finished_waits", lambda *args: [])
     state.board_reader = watch.board_output
+    state.tmux_reader = watch.tmux_panes
     monkeypatch.setattr(watch, "board_output", lambda checkout: state.board)
     monkeypatch.setattr(watch, "tmux_panes", lambda: state.panes)
     state.calls = calls
@@ -2537,7 +2538,7 @@ def test_idle_and_stale_use_template_names_with_an_empty_issue_column(idle_ticke
 def test_watch_board_skips_lookup_and_checks_exit_code(tmp_path, monkeypatch, code):
     output = "NAME\tCWD\tSTATUS\tISSUE\tHEAD\tRUN\nworker\t/r\tidle\t\thead\t\n"
     def board(argv, **kwargs):
-        assert argv[-2:] == ["board", "--no-issue-lookup"]
+        assert argv[-3:] == ["board", "--no-issue-lookup", "--no-head"]
         return SimpleNamespace(returncode=code, stdout=output, stderr="board failed" if code else "")
     monkeypatch.setattr(watch.subprocess, "run", board)
     if code:
@@ -7917,3 +7918,149 @@ def test_codex_watch_drops_in_flight_batch_on_handoff(tmp_path, monkeypatch, fir
                       "--state", str(state), "--since", since, "--settle", "0"]) == watch.ROLE_MOVED
     assert json.loads(state.read_text()) == ({"since": since, "labels_since": since, "seen": [], "stale": []}
                                              if first else json.loads(previous))
+
+
+def test_live_runs_skips_dead_pids_before_main_checkout_and_caches_within_poll(tmp_path, monkeypatch):
+    kitchen = tmp_path / "kitchen"
+    worktree = tmp_path / "wt"
+    kitchen.mkdir()
+    worktree.mkdir()
+    cfg = config.Config(root=kitchen, repo="o/r")
+
+    checked: list[Path] = []
+    monkeypatch.setattr(watch.kitchens, "main_checkout", lambda path: checked.append(path) or kitchen)
+    monkeypatch.setattr(ding, "run_state", lambda run: "running")
+
+    def fake_kill(pid, sig):
+        if pid == 1001:
+            raise ProcessLookupError
+        if pid == 1003:
+            raise PermissionError
+
+    monkeypatch.setattr(watch.os, "kill", fake_kill)
+    runs = [
+        {"run_id": "dead", "pid": 1001, "cwd": str(tmp_path / "dead-wt")},
+        {"run_id": "alive-1", "pid": 1002, "cwd": str(worktree)},
+        {"run_id": "alive-perm", "pid": 1003, "cwd": str(worktree)},
+    ]
+
+    with watch.poll_scope():
+        alive = watch.live_runs(runs, cfg)
+        assert [run["run_id"] for run in alive] == ["alive-1", "alive-perm"]
+        assert tmp_path / "dead-wt" not in checked
+        assert checked == [worktree, kitchen]
+
+    with watch.poll_scope():
+        assert len(watch.live_runs(runs, cfg)) == 2
+        assert checked == [worktree, kitchen, worktree, kitchen]
+
+
+def test_board_output_and_tmux_panes_cache_within_poll_scope_and_pass_no_head(idle_ticket, monkeypatch):
+    ticket = idle_ticket
+    ticket.issues[0]["updated_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["created_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["updated_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["body"] = executor("Status: in progress\nWaiting on: UnknownTeam\nKey numbers: 1\nNext: wait")
+
+    board_calls: list[list[str]] = []
+    tmux_calls: list[list[str]] = []
+    monkeypatch.setattr(watch, "board_output", ticket.board_reader)
+    monkeypatch.setattr(watch, "tmux_panes", ticket.tmux_reader)
+
+    def fake_run(argv, **kwargs):
+        if "board" in argv:
+            board_calls.append(list(argv))
+            assert "--no-head" in argv and "--no-issue-lookup" in argv
+            return SimpleNamespace(returncode=0, stdout=ticket.board, stderr="")
+        if argv[0] == "tmux":
+            tmux_calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout=ticket.panes, stderr="")
+        raise AssertionError(f"unexpected subprocess: {argv}")
+
+    monkeypatch.setattr(watch.subprocess, "run", fake_run)
+
+    # Outside poll_scope, direct calls do not cache across invocations.
+    assert watch.board_output(ticket.config.root) == ticket.board
+    assert watch.board_output(ticket.config.root) == ticket.board
+    assert watch.tmux_panes() == ticket.panes
+    assert watch.tmux_panes() == ticket.panes
+    assert len(board_calls) == 2 and len(tmux_calls) == 2
+
+    board_calls.clear()
+    tmux_calls.clear()
+    with watch.poll_scope():
+        watch.stale(ticket.config, "o/r", ticket.config.root, 6, set(), set())
+        watch.stalled(ticket.config, "o/r", ticket.config.root, 48, set())
+        watch.idle(ticket.config, "o/r", ticket.config.root, {}, set(), set())
+        watch.unrouted_waits(ticket.config, "o/r", ticket.config.root, set(), set())
+    assert len(board_calls) == 1 and len(tmux_calls) == 1
+
+
+def test_collect_and_stale_prefetch_populate_recent_and_preserve_order(tmp_path, monkeypatch):
+    import threading
+    cfg = config.Config(root=tmp_path, repo="o/r")
+    collect_barrier = threading.Barrier(2, timeout=2.0)
+    stale_barrier = threading.Barrier(2, timeout=2.0)
+
+    def fake_gh(path):
+        if "/issues/comments?" in path or "/issues/events?" in path:
+            collect_barrier.wait()
+        if "/issues/2/comments?" in path or "/issues/3/comments?" in path:
+            stale_barrier.wait()
+        if "/issues?state=open&labels=" in path:
+            return []
+        if "/issues/comments?" in path:
+            return [{
+                "id": 10, "issue_url": "https://api.github.com/repos/o/r/issues/2",
+                "html_url": "https://github.com/o/r/issues/2#issuecomment-10",
+                "created_at": "2026-10-28T11:00:00Z", "updated_at": "2026-10-28T11:00:00Z",
+                "body": "User: please check",
+            }]
+        if "/issues/events?" in path:
+            return []
+        if "/pulls?state=all" in path:
+            return []
+        if "/issues?state=open&per_page=100" in path:
+            return [
+                {"number": 2, "comments": 1, "updated_at": "2026-10-27T00:00:00Z", "labels": []},
+                {"number": 3, "comments": 1, "updated_at": "2026-10-27T00:00:00Z", "labels": []},
+            ]
+        if "/issues/2/comments?" in path:
+            return [{"id": 21, "created_at": "2026-10-27T00:00:00Z", "html_url": "https://github.com/o/r/issues/2#c21",
+                     "body": executor("Status: in progress\nWaiting on: none\nKey numbers: 1\nNext: run")}]
+        if "/issues/3/comments?" in path:
+            return [{"id": 31, "created_at": "2026-10-27T00:00:00Z", "html_url": "https://github.com/o/r/issues/3#c31",
+                     "body": executor("Status: in progress\nWaiting on: none\nKey numbers: 2\nNext: run")}]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(watch, "gh", fake_gh)
+    monkeypatch.setattr(watch, "board_output", lambda checkout: "")
+    monkeypatch.setattr(watch, "tmux_panes", lambda: "")
+
+    with watch.poll_scope():
+        found = watch.collect(cfg, "o/r", "2026-10-28T10:00:00Z", "2026-10-28T10:00:00Z", set(), set())
+        stale_found = watch.stale(cfg, "o/r", tmp_path, 6, set(), set())
+        assert ("gh", "repos/o/r/issues/2/comments?per_page=100&page=1") in watch.RECENT.get()
+        assert ("gh", "repos/o/r/issues/3/comments?per_page=100&page=1") in watch.RECENT.get()
+
+    assert len(found) == 1 and "#2 User comment" in found[0][1]
+    assert [item[2] for item in stale_found] == [21, 31]
+
+
+def test_prefetch_prioritizes_rate_limit_error_over_generic_error(monkeypatch):
+    from dkitchen import github
+
+    def fake_gh(path):
+        if path.endswith("p1") or "/issues/1/" in path:
+            raise RuntimeError("generic failure")
+        raise github.RateLimitError("core", 9999999999.0, 0, 5000, "rate limited")
+
+    monkeypatch.setattr(watch, "gh", fake_gh)
+    monkeypatch.setattr(github, "cached_issue_comments_page", lambda *a: None)
+
+    with watch.poll_scope():
+        with pytest.raises(github.RateLimitError):
+            watch._prefetch_gh_paths(["repos/o/r/p1", "repos/o/r/p2"])
+    with watch.poll_scope():
+        with pytest.raises(github.RateLimitError):
+            watch._prefetch_comment_pages("o/r", [({"number": 1, "updated_at": ""}, 1), ({"number": 2, "updated_at": ""}, 1)])

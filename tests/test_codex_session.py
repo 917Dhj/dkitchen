@@ -4674,3 +4674,181 @@ def test_only_watch_handoff_skips_delivery(tmp_path, monkeypatch, code, backgrou
         assert ding.check_delivery(receipt["client_message_id"], record, None) == {"state": "role_moved"}
     elif background:
         assert "/batch.log" in exit_event["message"]
+
+
+def test_version_flag_prints_installed_version_lazily(monkeypatch, capsys):
+    from importlib import metadata
+    monkeypatch.setattr(metadata, "version", lambda name: "9.8.7" if name == "dkitchen" else "0.0.0")
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out == "ding 9.8.7\n"
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "version", missing)
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out == "ding unknown\n"
+
+    import os
+    import sys
+    env = {**os.environ, "PYTHONPATH": str(Path(ding.__file__).resolve().parents[1])}
+    probe = (
+        "import contextlib, io, sys, dkitchen.ding as d; "
+        "buf = io.StringIO(); "
+        "exit_code = None\n"
+        "try:\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        d.main(['--help'])\n"
+        "except SystemExit as exc:\n"
+        "    exit_code = exc.code\n"
+        "assert exit_code == 0, exit_code\n"
+        "print(','.join(m for m in ('importlib.metadata', 'hashlib', 'concurrent.futures') if m in sys.modules))"
+    )
+    result = subprocess.run([sys.executable, "-c", probe],
+                            capture_output=True, text=True, env=env, check=True, timeout=10)
+    assert result.stdout.strip() == ""
+
+
+def test_board_no_head_skips_turns_and_transcript_reads(monkeypatch, tmp_path, capsys):
+    import time
+    from dkitchen import agy, inbox
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    codex_thread = thread(THREAD_ID, "【#12】Codex task", str(repo), "active")
+    calls = []
+
+    def server_call(method, params):
+        calls.append(method)
+        if method == "thread/loaded/list":
+            return {"data": [THREAD_ID]}
+        if method == "thread/read":
+            return {"thread": codex_thread}
+        if method == "thread/list":
+            return {"data": [codex_thread]}
+        if method == "thread/turns/list":
+            return {"data": [{"items": [final("Codex final reply")]}]}
+        raise AssertionError(f"unexpected RPC {method}")
+
+    sessions = [
+        {"id": "claude-1", "kind": "claude", "cwd": str(repo), "title": "#13 Claude task",
+         "listening": True, "last_activity_ns": time.time_ns(), "ticket": "o/r#13"},
+        {"id": "agy-1", "kind": "agy", "cwd": str(repo), "title": "raw-agy",
+         "listening": True, "last_activity_ns": time.time_ns(), "ticket": "o/r#14"},
+    ]
+    reply_reads = []
+    agy_lookups = []
+    monkeypatch.setattr(ding, "repository_roots", lambda: [repo.resolve()])
+    monkeypatch.setattr(ding, "latest_runs", lambda: {})
+    monkeypatch.setattr(ding, "standing_holder_ids", lambda: set())
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(server_call))
+    monkeypatch.setattr(inbox, "sessions", lambda: sessions)
+    monkeypatch.setattr(inbox, "entry_last_reply", lambda entry: reply_reads.append(entry["id"]) or "Transcript reply")
+    monkeypatch.setattr(agy, "get_conversation", lambda target: agy_lookups.append(target) or {
+        "annotations": {"title": "Agy Task", "archived": False},
+        "state": {"runState": "RUN_STATE_RUNNING"},
+    })
+
+    assert ding.main(["board", "--socket", "/test.sock", "--no-issue-lookup", "--no-head"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "NAME\tCWD\tSTATUS\tISSUE\tHEAD\tRUN"
+    rows = [line.split("\t") for line in lines[1:]]
+    assert rows == [
+        ["【#12】Codex task", str(repo), "active", "#12", "", ""],
+        ["#13 Claude task", str(repo), "waiting", "#13", "", ""],
+        ["Agy Task", str(repo), "active", "#14", "", ""],
+    ]
+    assert "thread/turns/list" not in calls
+    assert reply_reads == []
+    assert agy_lookups == ["agy:agy-1"]
+
+    calls.clear()
+    assert ding.main(["board", "--socket", "/test.sock", "--no-issue-lookup"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    rows = [line.split("\t") for line in lines[1:]]
+    assert [row[4] for row in rows] == ["Codex final reply", "Transcript reply", "Transcript reply"]
+    assert "thread/turns/list" in calls
+    assert reply_reads == ["claude-1", "agy-1"]
+
+
+def test_show_board_and_repository_roots_avoid_duplicate_git_calls(monkeypatch, tmp_path, capsys):
+    from dkitchen import config, kitchens
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    def init_repo(path: Path, remote: str) -> Path:
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+        subprocess.run(["git", "-C", str(path), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "--allow-empty", "-qm", "init"], check=True)
+        subprocess.run(["git", "-C", str(path), "remote", "add", "origin", remote], check=True)
+        return path.resolve()
+
+    repo = init_repo(tmp_path / "single", "https://github.com/org/single.git")
+    (repo / config.FILE).write_text('repo = "org/single"\n', encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(ding, "latest_runs", lambda: {})
+    monkeypatch.setattr(ding, "claude_rows", lambda *a, **kw: [])
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(lambda method, params: {"data": []}))
+
+    real_run = subprocess.run
+    git_calls = []
+
+    def spy_run(argv, *args, **kwargs):
+        if argv and argv[0] == "git":
+            git_calls.append((list(argv), kwargs.get("cwd")))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    assert ding.main(["board", "--socket", "/test.sock", "--no-issue-lookup", "--no-head"]) == 0
+    capsys.readouterr()
+    assert len(git_calls) == 1
+    assert "worktree" in git_calls[0][0]
+
+    kitchen = init_repo(tmp_path / "kitchen", "https://github.com/org/kitchen.git")
+    code = init_repo(tmp_path / "code", "https://github.com/org/code.git")
+    wt = (tmp_path / "code-wt").resolve()
+    real_run(["git", "-C", str(code), "worktree", "add", "-q", str(wt), "-b", "t1"], check=True)
+    (kitchen / config.FILE).write_text('repo = "org/kitchen"\ncode = "org/code"\n', encoding="utf-8")
+    kitchens.write({"org/code": kitchens.Entry(kitchen=kitchen, code=code)})
+
+    for where in (kitchen, wt):
+        git_calls.clear()
+        monkeypatch.chdir(where)
+        assert set(ding.repository_roots()) == {kitchen, code, wt}
+        worktree_calls = [cmd for cmd, _ in git_calls if "worktree" in cmd]
+        rev_parse_calls = [cmd for cmd, _ in git_calls if "rev-parse" in cmd]
+        assert len(worktree_calls) == 2
+        assert rev_parse_calls == []
+
+
+def test_worktrees_skips_bare_stanzas_and_propagates_timeout(monkeypatch, tmp_path):
+    bare = (tmp_path / "repo.git").resolve()
+    wt = (tmp_path / "linked").resolve()
+    porcelain = f"worktree {bare}\nbare\n\nworktree {wt}\nHEAD abcdef\nbranch refs/heads/main\n"
+    monkeypatch.setattr(
+        ding.subprocess, "run",
+        lambda argv, **kw: SimpleNamespace(returncode=0, stdout=porcelain, stderr=""),
+    )
+    assert ding.worktrees(None) == [wt]
+
+    monkeypatch.chdir(tmp_path)
+    def raise_timeout(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 10)
+    monkeypatch.setattr(ding.subprocess, "run", raise_timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        ding.repository_roots()
+
+    def raise_dubious(argv, **kw):
+        raise subprocess.CalledProcessError(128, argv, stderr="fatal: detected dubious ownership in repository")
+    monkeypatch.setattr(ding.subprocess, "run", raise_dubious)
+    with pytest.raises(subprocess.CalledProcessError):
+        ding.repository_roots()
+
+    def raise_outside(argv, **kw):
+        raise subprocess.CalledProcessError(128, argv, stderr="fatal: not a git repository (or any of the parent directories): .git")
+    monkeypatch.setattr(ding.subprocess, "run", raise_outside)
+    assert ding.repository_roots() == [tmp_path.resolve()]
+
