@@ -6626,6 +6626,82 @@ def test_live_pids_using_reports_unreadable_proc_count_instead_of_zero(copies_ki
     assert copies.live_pids_using(target, proc_root=fake_proc).unreadable_count == 1
 
 
+def test_live_pids_using_macos_lsof_fallback(tmp_path, monkeypatch):
+    from dkitchen import copies
+
+    target = (tmp_path / "ScratchDir").resolve()
+    target.mkdir()
+    other = (tmp_path / "other").resolve()
+    other.mkdir()
+    real_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self: False if self == Path("/proc") else real_is_dir(self))
+    monkeypatch.setattr(copies.sys, "platform", "darwin")
+    monkeypatch.setattr(copies.shutil, "which", lambda name: "/usr/sbin/lsof" if name == "lsof" else None)
+
+    me = os.getpid()
+    p1, p2, p3, p9 = me + 1, me + 2, me + 3, me + 9
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        stdout = "\n".join([
+            f"p{me}", "fcwd", f"n{target}",
+            f"p{p1}", "fcwd", f"n{target}", "f3", f"n{target / 'a.bin'}",
+            f"p{p2}", "fcwd", f"n{other}", "f4", f"n{target / 'sub' / 'b.bin'}",
+            f"p{p3}", "fcwd", f"n{other}", "f5", "n->0x1234", "f6", "n127.0.0.1:8080", "f7", f"n{str(target) + '2'}",
+        ]) + "\n"
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(copies.subprocess, "run", fake_run)
+    assert copies.live_pids_using(target) == copies.ProcScan([p1, p2], 0)
+    assert calls[0][0] == ["/usr/sbin/lsof", "-n", "-P", "-d", "cwd,0-2147483647", "-F", "pfn"]
+    assert calls[0][1]["cwd"] == "/"
+
+    # On case-insensitive APFS, a configured path with different casing still matches lsof's vnode casing.
+    wrong_case = tmp_path.resolve() / "scratchdir"
+    with monkeypatch.context() as m:
+        m.setattr(copies, "_vnode_path", lambda path: str(target))
+        assert copies.live_pids_using(wrong_case) == copies.ProcScan([p1, p2], 0)
+    if hasattr(copies.fcntl, "F_GETPATH"):
+        assert copies._vnode_path(wrong_case) == str(target)
+
+    # rc == 1 with empty stderr and stdout means 0 matching processes, not unreadable.
+    monkeypatch.setattr(copies.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stdout="", stderr=""))
+    assert copies.live_pids_using(target) == copies.ProcScan([], 0)
+
+    # rc == 1 with non-empty stdout and empty stderr is a partial/error exit: fail closed while keeping matched PIDs.
+    monkeypatch.setattr(copies.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(
+                            argv, 1, stdout=f"p{p9}\nfcwd\nn{target}\n", stderr=""))
+    assert copies.live_pids_using(target) == copies.ProcScan([p9], 1)
+
+    # Unexpected error, stderr output, timeout, or missing lsof fail closed with unreadable_count == 1.
+    monkeypatch.setattr(copies.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stdout="", stderr="lsof: warning\n"))
+    assert copies.live_pids_using(target) == copies.ProcScan([], 1)
+
+    monkeypatch.setattr(copies.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 2, stdout="", stderr=""))
+    assert copies.live_pids_using(target) == copies.ProcScan([], 1)
+
+    def raise_timeout(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 15)
+
+    monkeypatch.setattr(copies.subprocess, "run", raise_timeout)
+    assert copies.live_pids_using(target) == copies.ProcScan([], 1)
+
+    monkeypatch.setattr(copies.shutil, "which", lambda name: None)
+    assert copies.live_pids_using(target) == copies.ProcScan([], 1)
+
+    # Non-Darwin or custom nonexistent proc_root never invokes lsof and preserves ProcScan([], 0).
+    monkeypatch.setattr(copies.subprocess, "run", lambda *a, **kw: pytest.fail("lsof must not run"))
+    monkeypatch.setattr(copies.shutil, "which", lambda name: "/usr/sbin/lsof")
+    assert copies.live_pids_using(target, proc_root=tmp_path / "missing-proc") == copies.ProcScan([], 0)
+    monkeypatch.setattr(copies.sys, "platform", "linux")
+    assert copies.live_pids_using(target) == copies.ProcScan([], 0)
+
+
 def _http_response(status: str, headers: dict[str, str], body: str = "") -> str:
     head = "\r\n".join(f"{name}: {value}" for name, value in headers.items())
     return f"HTTP/2.0 {status}\n{head}\r\n\r\n{body}"

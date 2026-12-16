@@ -8,6 +8,7 @@ Only registered paths are ever removed.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -244,6 +245,65 @@ class ScratchManifest:
     unreadable_procs: int = 0
 
 
+def _vnode_path(path: Path) -> str | None:
+    """Canonical on-disk casing for `path` on macOS (case-insensitive APFS), or None."""
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is None:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        raw = fcntl.fcntl(fd, getpath, b"\0" * 1024)
+        return raw.split(b"\0", 1)[0].decode("utf-8", errors="replace") or None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _live_pids_using_lsof(target: Path) -> ProcScan:
+    """macOS fallback when `/proc` is absent: inspect open cwd/fd paths via `lsof`."""
+    lsof = shutil.which("lsof")
+    if lsof is None:
+        return ProcScan([], 1)
+    try:
+        result = subprocess.run(
+            [lsof, "-n", "-P", "-d", "cwd,0-2147483647", "-F", "pfn"],
+            cwd="/",
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ProcScan([], 1)
+    stderr = (result.stderr or "").strip()
+    if result.returncode == 1 and not stderr and not (result.stdout or "").strip():
+        return ProcScan([], 0)
+    unreadable = 1 if (result.returncode != 0 or stderr) else 0
+    resolved = target.resolve()
+    vnode = _vnode_path(resolved)
+    raw_prefixes = (str(resolved), os.path.normpath(str(target)), *((os.path.normpath(vnode),) if vnode else ()))
+    prefixes = tuple(dict.fromkeys(p.rstrip("/") for p in raw_prefixes if p))
+    me = os.getpid()
+    found: set[int] = set()
+    current_pid: int | None = None
+    for line in (result.stdout or "").splitlines():
+        if not line:
+            continue
+        tag, value = line[0], line[1:]
+        if tag == "p":
+            current_pid = int(value) if value.isdigit() else None
+        elif tag == "n" and current_pid is not None and current_pid != me and value.startswith("/"):
+            norm = os.path.normpath(value)
+            if any(norm == prefix or norm.startswith(prefix + "/") for prefix in prefixes):
+                found.add(current_pid)
+    return ProcScan(sorted(found), unreadable)
+
+
 def live_pids_using(target: Path, proc_root: Path = Path("/proc")) -> ProcScan:
     """Return `(live_pids, unreadable_count)` for processes whose cwd or open fds resolve inside `target`.
 
@@ -251,6 +311,8 @@ def live_pids_using(target: Path, proc_root: Path = Path("/proc")) -> ProcScan:
     restrictions) are counted in `unreadable_count` rather than silently treated as not using `target`.
     """
     if not proc_root.is_dir():
+        if sys.platform == "darwin" and proc_root == Path("/proc"):
+            return _live_pids_using_lsof(target)
         return ProcScan([], 0)
     resolved = target.resolve()
     me = os.getpid()
@@ -462,8 +524,9 @@ def _report_scratch_manifest(
     print(f"  bytes: {manifest.bytes}")
     print(f"  manifest_sha256: {manifest.manifest_sha256}")
     if manifest.unreadable_procs > 0:
+        source = "these /proc processes" if Path("/proc").is_dir() else "running processes"
         print(f"  unreadable_procs: {manifest.unreadable_procs} "
-              "(could not inspect these /proc processes; do not assume idle, verify before cleanup)")
+              f"(could not inspect {source}; do not assume idle, verify before cleanup)")
         print(f"ding: scratch {manifest.path}: unreadable_procs: {manifest.unreadable_procs}; "
               "cannot confirm no process is using this directory", file=sys.stderr)
     print(f"  approval: 批准清理 / 清单 SHA-256: {manifest.manifest_sha256} / 目录: {manifest.path}")

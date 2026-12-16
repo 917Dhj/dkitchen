@@ -8,6 +8,7 @@ import shlex
 from pathlib import Path
 import subprocess
 from contextlib import contextmanager
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,20 @@ from dkitchen import ding
 
 THREAD_ID = "00000000-0000-4000-8000-000000000001"
 OTHER_ID = "00000000-0000-4000-8000-000000000002"
+_ALLOWED_SOCKET_ROOTS: set[Path] = set()
+
+
+@pytest.fixture
+def sock_dir():
+    """Short `/tmp`-rooted directory so AF_UNIX socket paths stay under macOS's 104-byte sun_path limit."""
+    with TemporaryDirectory(prefix="dk-", dir="/tmp") as directory:
+        root = Path(directory)
+        resolved = root.resolve()
+        _ALLOWED_SOCKET_ROOTS.add(resolved)
+        try:
+            yield root
+        finally:
+            _ALLOWED_SOCKET_ROOTS.discard(resolved)
 
 
 @pytest.fixture(autouse=True)
@@ -43,8 +58,10 @@ def isolated_state_and_no_real_queue(tmp_path, monkeypatch):
     connect = socket.socket.connect
 
     def guarded_connect(sock, address):
-        if sock.family == socket.AF_UNIX and not Path(address).resolve().is_relative_to(tmp_path):
-            pytest.fail("tests must not connect to real App Server sockets")
+        if sock.family == socket.AF_UNIX:
+            resolved = Path(address).resolve()
+            if not any(resolved.is_relative_to(root) for root in (tmp_path, *_ALLOWED_SOCKET_ROOTS)):
+                pytest.fail("tests must not connect to real App Server sockets")
         return connect(sock, address)
 
     monkeypatch.setattr(socket.socket, "connect", guarded_connect)
@@ -157,33 +174,34 @@ def test_rpc_deadline_restarts_for_each_call(monkeypatch):
     assert call("thread/read", {"threadId": OTHER_ID}) == {}
 
 
-def test_socket_discovery(tmp_path):
-    (tmp_path / "ordinary-file").touch()
+def test_socket_discovery(sock_dir):
+    (sock_dir / "ordinary-file").touch()
     with pytest.raises(ValueError, match="Found 0"):
-        ding.discover_socket(tmp_path)
+        ding.discover_socket(sock_dir)
     with socket.socket(socket.AF_UNIX) as first, socket.socket(socket.AF_UNIX) as second:
-        first.bind(str(tmp_path / "first"))
-        assert ding.discover_socket(tmp_path) == str(tmp_path / "first")
-        second.bind(str(tmp_path / "second"))
+        first.bind(str(sock_dir / "first"))
+        assert ding.discover_socket(sock_dir) == str(sock_dir / "first")
+        second.bind(str(sock_dir / "second"))
         with pytest.raises(ValueError, match="Found 2"):
-            ding.discover_socket(tmp_path)
+            ding.discover_socket(sock_dir)
         # One live socket + one stale socket: picks the sole live socket cleanly.
-        second.listen(1)
-        assert ding.discover_socket(tmp_path) == str(tmp_path / "second")
+        second.listen(5)
+        assert ding.discover_socket(sock_dir) == str(sock_dir / "second")
         # Two live sockets: never guesses by mtime; raises MultipleSocketsError with both sockets.
-        first.listen(1)
-        ding.os.utime(tmp_path / "first", (1000, 1000))
-        ding.os.utime(tmp_path / "second", (2000, 2000))
+        first.listen(5)
+        ding.os.utime(sock_dir / "first", (1000, 1000))
+        ding.os.utime(sock_dir / "second", (2000, 2000))
         with pytest.raises(ding.MultipleSocketsError, match="Found 2 live") as exc:
-            ding.discover_socket(tmp_path)
-        assert exc.value.sockets == [str(tmp_path / "first"), str(tmp_path / "second")]
-        assert str(tmp_path / "first") in str(exc.value) and str(tmp_path / "second") in str(exc.value)
+            ding.discover_socket(sock_dir)
+        assert exc.value.sockets == [str(sock_dir / "first"), str(sock_dir / "second")]
+        assert str(sock_dir / "first") in str(exc.value) and str(sock_dir / "second") in str(exc.value)
 
 
-def test_managed_daemon_alias_and_stale_peer(tmp_path, monkeypatch, isolated_codex_daemon):
-    directory = ding.SOCKET_DIRECTORY
+def test_managed_daemon_alias_and_stale_peer(sock_dir, monkeypatch, isolated_codex_daemon):
+    directory = sock_dir / "s"
     directory.mkdir()
-    control = tmp_path / "control.sock"
+    monkeypatch.setattr(ding, "SOCKET_DIRECTORY", directory)
+    control = sock_dir / "control.sock"
     control.symlink_to(directory / "primary")
 
     def version(argv, **options):
@@ -248,14 +266,14 @@ def test_desktop_401_does_not_hide_managed_thread_or_ambiguity(monkeypatch):
 
 
 @pytest.mark.parametrize("code", [401, 403])
-def test_only_websocket_401_is_unauthorized(tmp_path, monkeypatch, code):
+def test_only_websocket_401_is_unauthorized(sock_dir, monkeypatch, code):
     import websocket
 
     def reject(*args, **kwargs):
         raise websocket.WebSocketBadStatusException("handshake", code, "rejected")
 
     monkeypatch.setattr(websocket, "create_connection", reject)
-    path = str(tmp_path / "desktop-test.sock")
+    path = str(sock_dir / "desktop-test.sock")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen()
@@ -432,7 +450,7 @@ def test_help_and_missing_dependency(capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("reply, status", [(page([final("answer")]), 0), (page([]), 1)])
-def test_cli_explicit_socket_output_and_cleanup(tmp_path, monkeypatch, capsys, reply, status):
+def test_cli_explicit_socket_output_and_cleanup(sock_dir, monkeypatch, capsys, reply, status):
     websocket = pytest.importorskip("websocket")
 
     ws = Connection([{"result": {}}, reply])
@@ -449,7 +467,7 @@ def test_cli_explicit_socket_output_and_cleanup(tmp_path, monkeypatch, capsys, r
 
     monkeypatch.setattr(websocket, "create_connection", connect)
     monkeypatch.setattr(ding, "discover_socket", unexpected_discovery)
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen(1)
@@ -2226,7 +2244,7 @@ def test_gh_failure_leaves_issue_map_empty_with_warning(monkeypatch, capsys, tmp
 
 
 @pytest.mark.parametrize("case", ["text", "fragmented", "invalid-text", "invalid-close"])
-def test_app_server_utf8_validation_and_fragments(tmp_path, monkeypatch, case):
+def test_app_server_utf8_validation_and_fragments(sock_dir, monkeypatch, case):
     websocket = pytest.importorskip("websocket")
     frames = websocket.ABNF
     response = json.dumps({"id": 2, "result": {"answer": "中文"}}, ensure_ascii=False).encode("utf-8")
@@ -2244,7 +2262,7 @@ def test_app_server_utf8_validation_and_fragments(tmp_path, monkeypatch, case):
     else:
         payload = frame(response)
     payload = frame(b'{"id":1,"result":{}}') + payload + frame(b'\x03\xe8', frames.OPCODE_CLOSE)
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     peers = []
     connections = []
     with socket.socket(socket.AF_UNIX) as server:
@@ -2718,11 +2736,18 @@ def test_run_registration_precedes_child_and_registration_failure_prevents_launc
 def test_run_lock_is_not_inherited_by_wrapped_process(tmp_path):
     with ding.registered_run(THREAD_ID, tmp_path / "record.jsonl") as run_id:
         script = (
-            "import os, sys\n"
-            "for fd in os.listdir('/proc/self/fd'):\n"
-            "    try: target = os.readlink('/proc/self/fd/' + fd)\n"
-            "    except OSError: continue\n"
-            "    assert sys.argv[1] not in target, target\n"
+            "import fcntl, os, sys\n"
+            "if os.path.isdir('/proc/self/fd'):\n"
+            "    for fd in os.listdir('/proc/self/fd'):\n"
+            "        try: target = os.readlink('/proc/self/fd/' + fd)\n"
+            "        except OSError: continue\n"
+            "        assert sys.argv[1] not in target, target\n"
+            "else:\n"
+            "    for fd in os.listdir('/dev/fd'):\n"
+            "        try: raw = fcntl.fcntl(int(fd), fcntl.F_GETPATH, b'\\0' * 1024)\n"
+            "        except OSError: continue\n"
+            "        target = raw.split(b'\\0', 1)[0].decode('utf-8', 'replace')\n"
+            "        assert sys.argv[1] not in target, target\n"
         )
         result = subprocess.run([ding.sys.executable, "-c", script, run_id],
                                 capture_output=True, text=True, close_fds=False, timeout=5)
@@ -2835,13 +2860,13 @@ def test_board_initial_listing_transport_failure_uses_registered_runs(tmp_path, 
 
 
 @pytest.mark.parametrize("reply", [{"result": None}, {"error": "bad"}, "not JSON"])
-def test_board_registry_does_not_hide_malformed_initialize(tmp_path, monkeypatch, capsys, reply):
+def test_board_registry_does_not_hide_malformed_initialize(tmp_path, sock_dir, monkeypatch, capsys, reply):
     websocket = pytest.importorskip("websocket")
     with ding.registered_run(THREAD_ID, tmp_path / "missing.jsonl"):
         pass
     ws = Connection([reply])
     monkeypatch.setattr(websocket, "create_connection", lambda *args, **kwargs: ws)
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen(1)
@@ -2856,7 +2881,7 @@ def test_board_registry_does_not_hide_malformed_initialize(tmp_path, monkeypatch
 @pytest.mark.parametrize("stage", ["connect", "listing"])
 @pytest.mark.parametrize("all_threads", [False, True])
 @pytest.mark.parametrize("failure", ["exception", "empty"])
-def test_board_websocket_transport_failure_uses_registered_runs(tmp_path, monkeypatch, capsys, stage, all_threads, failure):
+def test_board_websocket_transport_failure_uses_registered_runs(tmp_path, sock_dir, monkeypatch, capsys, stage, all_threads, failure):
     websocket = pytest.importorskip("websocket")
     with ding.registered_run(THREAD_ID, tmp_path / "missing.jsonl"):
         pass
@@ -2879,7 +2904,7 @@ def test_board_websocket_transport_failure_uses_registered_runs(tmp_path, monkey
     monkeypatch.setattr(websocket, "create_connection", connect)
     monkeypatch.setattr(ding, "repository_roots", lambda: [Path.cwd()])
     monkeypatch.setattr(ding, "issue_map", lambda: {})
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen(1)
@@ -3530,6 +3555,13 @@ def test_unavailable_process_audit_warns(tmp_path, capsys, uptime):
     assert "local process audit unavailable" in capsys.readouterr().err
 
 
+def test_process_snapshot_quiet_when_default_proc_absent(monkeypatch, capsys):
+    real_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self: False if self == Path("/proc") else real_is_dir(self))
+    assert ding.process_snapshot() == {}
+    assert capsys.readouterr().err == ""
+
+
 def test_tmux_panes_uses_one_readonly_tab_delimited_query(monkeypatch, fake_tmux):
     calls = []
     def run(argv, **kwargs):
@@ -3880,12 +3912,12 @@ def test_rename_delegates_target_resolution(monkeypatch, capsys, target, issue):
     ("", 1, "closed the connection"),
     ({"result": None}, 1, "Malformed App Server result"),
 ])
-def test_rename_rpc_acknowledgement_and_failure(tmp_path, monkeypatch, capsys, reply, status, error):
+def test_rename_rpc_acknowledgement_and_failure(sock_dir, monkeypatch, capsys, reply, status, error):
     websocket = pytest.importorskip("websocket")
     ws = Connection([{"result": {}}, reply])
     monkeypatch.setattr(websocket, "create_connection", lambda *a, **kw: ws)
     name = '  评测 "quoted" $(not-shell)\nnext  '
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen(1)
@@ -4572,6 +4604,15 @@ def test_background_watch_requires_codex(monkeypatch, fake_tmux, kind):
     monkeypatch.setattr(ding.inbox, "current_session", lambda: (kind, THREAD_ID) if kind else None)
     assert ding.main(["watch", "--background"]) == 1
     assert not fake_tmux
+
+
+def test_background_watch_missing_tmux_reports_clear_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".dkitchen.toml").write_text('repo="a/b"\n')
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    monkeypatch.setattr(ding.shutil, "which", lambda name: None)
+    assert ding.main(["watch", "--background"]) == 1
+    assert "tmux executable not found" in capsys.readouterr().err
 
 
 def test_background_watch_reuses_only_its_live_target(tmp_path, monkeypatch, fake_tmux, capsys):

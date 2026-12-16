@@ -20,6 +20,7 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -66,10 +67,51 @@ def _process_kind(argv: list[str]) -> str | None:
     return None
 
 
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh"})
+
+
+def _ancestor_kind_ps(candidates: set[str], pid: int) -> str | None:
+    """macOS/BSD fallback when `/proc` is absent: walk parent processes via `ps`."""
+    current = pid
+    seen: set[int] = set()
+    while current > 1 and current not in seen:
+        seen.add(current)
+        try:
+            result = subprocess.run(
+                ["ps", "-ww", "-o", "ppid=,args=", "-p", str(current)],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            break
+        line = result.stdout.strip()
+        if result.returncode != 0 or not line:
+            break
+        parts = line.split(None, 1)
+        if not parts[0].isdigit():
+            break
+        argv = parts[1].split() if len(parts) > 1 else []
+        is_shell_cmd = (
+            bool(argv)
+            and Path(argv[0]).name.lstrip("-") in _SHELLS
+            and any(tok.startswith("-") and not tok.startswith("--") and "c" in tok for tok in argv[1:4])
+        )
+        kind = None if is_shell_cmd else _process_kind(argv)
+        if kind in candidates:
+            return kind
+        current = int(parts[0])
+    return None
+
+
 def _ancestor_kind(candidates: set[str], *, pid: int | None = None, proc: Path | None = None) -> str | None:
     """Nearest ancestor process matching one of `candidates`, to break ties when a shell inherits stale env vars."""
     proc = PROC if proc is None else proc
     current = os.getpid() if pid is None else pid
+    if not proc.is_dir():
+        return _ancestor_kind_ps(candidates, current) if proc == Path("/proc") else None
     seen: set[int] = set()
     while current > 1 and current not in seen:
         seen.add(current)

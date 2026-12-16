@@ -24,7 +24,7 @@ Done when you can name, with evidence, each prerequisite's state, which build sk
 
 ## 2. Present the findings
 
-Summarize what is present and what is missing in a short list. Missing prerequisites come first, each with the command that fixes it. When neither Claude Code nor Antigravity (`agy`) is available, or when Codex is unavailable, say plainly what this version of dkitchen needs, and ask whether to stop or to install the rules anyway.
+Summarize what is present and what is missing in a short list. Missing prerequisites come first, each with the command that fixes it (on macOS: `brew install tmux gh`, `pipx install dkitchen` or `python3 -m pip install dkitchen`, and `codex app-server daemon start` when using Codex). When neither Claude Code nor Antigravity (`agy`) is available, or when Codex is unavailable, say plainly what this version of dkitchen needs, and ask whether to stop or to install the rules anyway.
 
 Then lay out the road ahead, so the user knows what each later question is for: the steps below in one line each, and for each build skill in step 3's table, one line on what it installs and what the user gets from it. Mark the ones exploration found already installed.
 

@@ -55,7 +55,7 @@ dkitchen 就这样组织你的 agent。你是主厨。
 
 ## 🚀 快速开始
 
-**环境要求：** Linux 或其他 POSIX 系统（装有 `tmux`）· Python 3.10+ · 一个 GitHub 仓库与已登录的 `gh` 命令行 · **Claude Code** 或 **Antigravity（`agy`）**（若使用 Codex，需在同一用户下运行 Codex App Server）。
+**环境要求：** Linux 或 macOS（装有 `tmux`；见 [macOS 说明](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md#macos-notes)）· Python 3.10+ · 一个 GitHub 仓库与已登录的 `gh` 命令行 · **Claude Code** 或 **Antigravity（`agy`）**（若使用 Codex，需在同一用户下运行 Codex App Server）。
 
 ### 1. 安装 `ding`
 
