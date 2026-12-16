@@ -1276,11 +1276,19 @@ def process_snapshot(proc: Path = Path("/proc")) -> dict[int, dict]:
         print(f"ding: local process audit unavailable ({proc}): {exc}", file=sys.stderr)
         return {}
     processes = {}
+    my_uid = os.geteuid()
     for directory in directories:
         if not directory.name.isdecimal():
             continue
         try:
+            uid = directory.stat().st_uid
             fields = (directory / "stat").read_text().rsplit(")", 1)[1].split()
+            if uid != my_uid:
+                processes[int(directory.name)] = {
+                    "pid": int(directory.name), "ppid": int(fields[1]), "state": fields[0],
+                    "age": 0, "cpu": 0, "argv": [], "uid": uid,
+                }
+                continue
             age = uptime - int(fields[19]) / ticks
             cpu = (int(fields[11]) + int(fields[12])) / ticks / age * 100 if age > 0 else 0
             raw = (directory / "cmdline").read_bytes()
@@ -1288,7 +1296,6 @@ def process_snapshot(proc: Path = Path("/proc")) -> dict[int, dict]:
             if parts and parts[-1] == b"":
                 parts.pop()
             argv = [part.decode("utf-8", errors="replace") for part in parts]
-            uid = directory.stat().st_uid
             current = (directory / "stat").read_text().rsplit(")", 1)[1].split()
             if int(current[19]) != int(fields[19]):
                 continue
@@ -1579,7 +1586,8 @@ def claude_rows(roots: list[Path], *, all_threads: bool, include_head: bool = Tr
     rows = []
     cutoff = time.time_ns() - CLAUDE_BOARD_HOURS * 3600e9
     standing_ids = standing_holder_ids()
-    for entry in inbox.sessions():
+    cwds = None if all_threads else {str(root) for root in roots}
+    for entry in inbox.sessions(cwds=cwds, since=cutoff / 1e9):
         cwd = entry.get("cwd")
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
             continue
@@ -2236,6 +2244,8 @@ def queued_sends(record: Path, thread_id: str, sender: str) -> dict[str, str]:
     except FileNotFoundError:
         return found
     for line in lines:
+        if '"send_result"' not in line or thread_id not in line or '"queued_submission_id"' not in line:
+            continue
         try:
             event = json.loads(line)
         except ValueError:

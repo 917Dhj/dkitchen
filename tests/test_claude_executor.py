@@ -1269,3 +1269,95 @@ def test_executor_agy_config_validation(tmp_path):
     (tmp_path / ".dkitchen.toml").write_text('[executor]\nagy_model = "a\\nb"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="agy_model"):
         config.load(tmp_path)
+
+
+def test_last_read_scans_backwards_across_large_inbox(tmp_path, monkeypatch):
+    root = tmp_path / "inbox"
+    root.mkdir()
+    inbox_file, _, _ = inbox.paths("large-session", root)
+    lines = [json.dumps({"event": "read", "ids": ["m0"], "time_ns": 100})]
+    lines += [json.dumps({"event": "message", "id": f"m{i}", "text": "x" * 200}) for i in range(600)]
+    lines.append(json.dumps({"event": "read", "ids": ["m1"], "time_ns": 999}))
+    lines.append(json.dumps({"event": "message", "id": "m_tail", "text": "after"}))
+    inbox_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    parsed = []
+    real_loads = inbox.json.loads
+    monkeypatch.setattr(inbox.json, "loads", lambda s, *a, **kw: parsed.append(s) or real_loads(s, *a, **kw))
+    assert inbox.last_read("large-session", root) == 999
+    assert len(parsed) == 1
+
+
+def test_sessions_prefilter_skips_old_and_unrelated_but_keeps_live_lock_waiter(tmp_path, monkeypatch):
+    import fcntl
+    import os
+    root = tmp_path / "inbox"
+    root.mkdir()
+    repo = (tmp_path / "repo").resolve()
+    sub = repo / "sub"
+    other = (tmp_path / "other").resolve()
+    sub.mkdir(parents=True)
+    other.mkdir()
+
+    now_ns = time.time_ns()
+    old_ns = now_ns - int(48 * 3600e9)
+    cutoff_s = (now_ns - int(24 * 3600e9)) / 1e9
+
+    def write_waiter(sid: str, data: dict):
+        _, _, info = inbox.paths(sid, root)
+        info.write_text(json.dumps(data) + "\n", encoding="utf-8")
+
+    write_waiter("recent-same", {"cwd": str(sub), "started_ns": now_ns})
+    write_waiter("old-same", {"cwd": str(repo), "stopped_ns": old_ns})
+    old_jsonl, stale_lock, _ = inbox.paths("old-same", root)
+    old_jsonl.write_text(json.dumps({"event": "read", "ids": ["1"], "time_ns": old_ns}) + "\n", encoding="utf-8")
+    stale_lock.write_text("", encoding="utf-8")
+    os.utime(old_jsonl, (old_ns / 1e9, old_ns / 1e9))
+
+    write_waiter("unrelated-repo", {"cwd": str(other), "started_ns": now_ns})
+    _, unrelated_lock, _ = inbox.paths("unrelated-repo", root)
+    unrelated_lock.write_text("", encoding="utf-8")
+
+    write_waiter("locked-old", {"cwd": str(repo), "stopped_ns": 0})
+    _, live_lock, _ = inbox.paths("locked-old", root)
+    live_lock.write_text("", encoding="utf-8")
+
+    write_waiter("recent-jsonl", {"cwd": str(repo), "stopped_ns": old_ns})
+    fresh_jsonl, _, _ = inbox.paths("recent-jsonl", root)
+    fresh_jsonl.write_text(json.dumps({"event": "read", "ids": ["2"], "time_ns": now_ns}) + "\n", encoding="utf-8")
+
+    read_checked, lock_checked = [], []
+    real_last_read = inbox.last_read
+    real_listener = inbox.listener
+    monkeypatch.setattr(inbox, "last_read", lambda sid, r=None: read_checked.append(sid) or real_last_read(sid, r))
+    monkeypatch.setattr(inbox, "listener", lambda sid, r=None: lock_checked.append(sid) or real_listener(sid, r))
+
+    with live_lock.open("r+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            found = inbox.sessions(root, cwds={str(repo)}, since=cutoff_s)
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    by_id = {entry["id"]: entry for entry in found}
+    assert set(by_id) == {"recent-same", "locked-old", "recent-jsonl"}
+    assert by_id["locked-old"]["listening"] is True
+    assert "old-same" not in read_checked
+    assert lock_checked.count("locked-old") == 1
+    assert lock_checked.count("recent-jsonl") == 1
+    assert "unrelated-repo" not in read_checked and "unrelated-repo" not in lock_checked
+
+
+def test_by_transcript_prechecks_before_json_parse(tmp_path, monkeypatch):
+    root = tmp_path / "inbox"
+    root.mkdir()
+    for sid, tid, started in [("s1", "t-other-1", 10), ("s2", "t-other-2", 20), ("s3", "t-target", 30)]:
+        _, _, info = inbox.paths(sid, root)
+        info.write_text(json.dumps({"transcript_id": tid, "started_ns": started}) + "\n", encoding="utf-8")
+
+    parsed = []
+    real_loads = inbox.json.loads
+    monkeypatch.setattr(inbox.json, "loads", lambda s, *a, **kw: parsed.append(s) or real_loads(s, *a, **kw))
+    assert inbox.by_transcript("t-target", root) == "s3"
+    assert len(parsed) == 1
+

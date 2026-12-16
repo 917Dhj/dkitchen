@@ -10,9 +10,6 @@ import pytest
 
 from dkitchen import check, config
 
-pytestmark = pytest.mark.skipif(not (shutil.which("ruff") and shutil.which("lint-imports")),
-                                reason="needs ruff and import-linter (pip install -e '.[dev]')")
-
 KITCHEN = """\
 [check]
 library = ["pkg"]
@@ -75,6 +72,8 @@ def write(root, files):
 
 @pytest.fixture
 def repo(tmp_path):
+    if not (shutil.which("ruff") and shutil.which("lint-imports")):
+        pytest.skip("needs ruff and import-linter (pip install -e '.[dev]')")
     root = tmp_path / "repo"
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
@@ -495,3 +494,77 @@ def test_raising_a_rule_cap_is_a_guard_change(repo, capsys):
     change(repo, {".dkitchen.toml": KITCHEN + "rule_bytes_total = 200\n"})
     code, result = run(repo, capsys)
     assert (code, rules(result), result["added_guards"]) == (1, ["guard-change"], [])
+
+
+@pytest.mark.parametrize("source", [
+    "",
+    "   \n# comment\n",
+    '"""Hello world."""\nx = 1\n',
+    '# comment\n\n"""\n  First line.\n  Second.\n"""\n',
+    '"""doc"""; x = 1\n',
+    '"a" "b"\n',
+    '"a" \\\n"b"\n',
+    '("paren " "doc")\n',
+    '"a" + "b"\n',
+    '"a".strip()\n',
+    '"a", "b"\n',
+    'b"bytes"\n',
+    'f"fstring"\n',
+    'r"raw\\nline"\n',
+    'u"unicode"\n',
+    '   """indented"""\n',
+    '"""unclosed\n',
+    'def f():\n    """not module"""\n',
+    '"""   \n  """\n',
+])
+def test_docstring_line_matches_ast_parse(source):
+    assert check.docstring_line(source) == check._docstring_line_ast(source)
+
+
+def test_docstring_line_avoids_ast_parse_for_standard_docstrings(monkeypatch):
+    monkeypatch.setattr(check, "_docstring_line_ast", lambda *a, **kw: pytest.fail("must not fall back to ast.parse"))
+    assert check.docstring_line('# header\n"""Fast docstring.\n\nMore.\n"""\ndef f():\n    return 1\n') == "Fast docstring."
+    assert check.docstring_line("import os\nx = 1\n") is None
+
+
+def test_check_deduplicates_git_calls_and_runs_tools_concurrently_in_order(tmp_path, monkeypatch, capsys):
+    import threading
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.email", "test@example.com")
+    git(root, "config", "user.name", "Test")
+    write(root, {
+        ".dkitchen.toml": KITCHEN + 'ruff = false\nimports = false\ncommands = [["tool-a"], ["tool-b"]]\n',
+        "pkg/__init__.py": '"""Pkg."""\n',
+        "pkg/core.py": '"""Core."""\n',
+    })
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "Init")
+    base = git(root, "rev-parse", "HEAD")
+    write(root, {"pkg/core.py": '"""Core updated."""\n', "pkg/new_mod.py": '"""New."""\n'})
+    git(root, "add", "pkg/new_mod.py")
+    write(root, {"pkg/untracked_mod.py": '"""Untracked."""\n'})
+
+    git_calls = []
+    real_git = check.git
+    monkeypatch.setattr(check, "git", lambda r, *a: git_calls.append(a) or real_git(r, *a))
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def fake_run_tool(r, rule, argv, table="[check]"):
+        barrier.wait()
+        return check.finding(".", rule, f"ran {argv[0]}")
+
+    monkeypatch.setattr(check, "run_tool", fake_run_tool)
+
+    code = check.check(SimpleNamespace(base=base, json=True), config.load(root))
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert [item["message"] for item in result["findings"]] == ["ran tool-a", "ran tool-b"]
+    assert sum(1 for args in git_calls if args[:2] == ("ls-files", "--others")) == 1
+    assert sum(1 for args in git_calls if args[:1] == ("diff",)) == 1
+    assert sum(1 for args in git_calls if args[:1] == ("ls-tree",)) == 0
+    assert sum(1 for args in git_calls if args == ("ls-files", "-z")) == 0
+
