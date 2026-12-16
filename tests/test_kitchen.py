@@ -7,6 +7,7 @@ import re
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -184,11 +185,19 @@ def test_log_entry_is_signed_with_utc_time_and_pending_line(tmp_path):
 
 
 def fake_call(responses, calls):
+    lock = threading.Lock()
     def call(settings, *args):
         if args == ("gh", "api", f"repos/{settings.repository()}"):
             return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
-        calls.append(args)
-        returncode, stdout = responses.pop(0)
+        with lock:
+            calls.append(args)
+            if (args[:4] == ("gh", "api", "--paginate", "--slurp")
+                    and "/status?" in args[-1]
+                    and len(responses) >= 2
+                    and ('"check_runs"' in responses[0][1] or '"statuses"' in responses[1][1])):
+                returncode, stdout = responses.pop(1)
+            else:
+                returncode, stdout = responses.pop(0)
         return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="boom" if returncode else "")
     return call
 
@@ -307,9 +316,10 @@ def test_merge_requires_success_on_reviewed_head(tmp_path, monkeypatch, capsys, 
         responses += [(0, ""), view("MERGED")]
     monkeypatch.setattr(orchestrate, "call", fake_call(responses, calls))
     assert orchestrate.merge(SimpleNamespace(pr=7, sha="abc"), loaded) == (0 if state == "success" else 1)
-    assert calls[1] == ("gh", "api", "--paginate", "--slurp",
-                        "repos/o/r/commits/abc123/check-runs?filter=latest&per_page=100")
-    assert calls[2] == ("gh", "api", "--paginate", "--slurp", "repos/o/r/commits/abc123/status?per_page=100")
+    assert set(calls[1:3]) == {
+        ("gh", "api", "--paginate", "--slurp", "repos/o/r/commits/abc123/check-runs?filter=latest&per_page=100"),
+        ("gh", "api", "--paginate", "--slurp", "repos/o/r/commits/abc123/status?per_page=100"),
+    }
     if state == "success":
         assert calls[3][-2:] == ("--match-head-commit", "abc123")
     else:
@@ -365,8 +375,10 @@ def test_merge_reports_every_failed_required_check_and_duplicate(tmp_path, monke
 
 
 @pytest.mark.parametrize("responses", [
-    [(1, "")], [(0, "not json")], [(0, "[{}]")],
-    [(0, '{"check_runs": []}')],
+    [(1, ""), (0, '[{"sha":"abc123","statuses":[]}]')],
+    [(0, "not json"), (0, '[{"sha":"abc123","statuses":[]}]')],
+    [(0, "[{}]"), (0, '[{"sha":"abc123","statuses":[]}]')],
+    [(0, '{"check_runs": []}'), (0, '[{"sha":"abc123","statuses":[]}]')],
     [(0, '[{"check_runs": []}]'), (1, "")],
 ])
 def test_merge_refuses_unreadable_check_data(tmp_path, monkeypatch, capsys, responses):
@@ -431,7 +443,7 @@ def test_merge_refresh_success_substitutes_pr_and_sha_and_rereads_checks(tmp_pat
     monkeypatch.setattr(orchestrate, "call", fake_call(responses, calls))
     assert orchestrate.merge(SimpleNamespace(pr=7, sha="abc"), loaded) == 0
     assert refresh_calls(calls) == [("refresh-checks", "7", "--head", "abc123", "--base", "t1", "a b")]
-    assert calls[5][-1].endswith("commits/abc123/check-runs?filter=latest&per_page=100")
+    assert any(c[-1].endswith("commits/abc123/check-runs?filter=latest&per_page=100") for c in calls[5:7])
     assert calls[-2][:3] == ("gh", "pr", "merge") and calls[-2][-2:] == ("--match-head-commit", "abc123")
     captured = capsys.readouterr()
     assert "ding: refresh against main t1: refresh-checks 7 --head abc123 --base t1 'a b'" in captured.err
@@ -763,6 +775,8 @@ def test_merge_ignores_prose_ticket_mentions_and_blocks_explicit_links_including
             return SimpleNamespace(returncode=0, stdout='{"default_branch":"main"}', stderr="")
         if args == ("gh", "api", "repos/o/other/issues/132"):
             return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        if args == ("gh", "api", "repos/o/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
         pytest.fail(f"unexpected call: {args}")
 
     monkeypatch.setattr(orchestrate, "call", fake_cross_hold_other)
@@ -1058,6 +1072,8 @@ def test_merge_split_kitchen_binds_ticket_lines_to_kitchen_repo_and_directives_t
             return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
         if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
             return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        if args == ("gh", "api", "repos/owner/code/issues/99"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
         pytest.fail(f"unexpected call: {args}")
 
     monkeypatch.setattr(orchestrate, "call", fake_kitchen_hold)
@@ -1112,6 +1128,8 @@ def test_merge_split_kitchen_binds_ticket_lines_to_kitchen_repo_and_directives_t
             return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
         if "repos/owner/kitchen/issues/42/comments" in joined:
             return SimpleNamespace(returncode=0, stdout=json.dumps([[ruling]]), stderr="")
+        if "repos/owner/code/issues/99/comments" in joined:
+            return SimpleNamespace(returncode=0, stdout="[[]]", stderr="")
         pytest.fail(f"unexpected call: {args}")
 
     monkeypatch.setattr(orchestrate, "call", fake_kitchen_ruling)
@@ -1136,6 +1154,8 @@ def test_merge_split_kitchen_binds_ticket_lines_to_kitchen_repo_and_directives_t
             return SimpleNamespace(returncode=0, stdout=status_payload, stderr="")
         if args == ("gh", "api", "repos/owner/other/issues/132"):
             return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        if args == ("gh", "api", "repos/owner/kitchen/issues/42"):
+            return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
         pytest.fail(f"unexpected call: {args}")
 
     monkeypatch.setattr(orchestrate, "call", fake_cross_other)
@@ -2283,6 +2303,7 @@ def idle_ticket(tmp_path, monkeypatch):
     monkeypatch.setattr(watch, "gh", gh)
     monkeypatch.setattr(watch, "finished_waits", lambda *args: [])
     state.board_reader = watch.board_output
+    state.tmux_reader = watch.tmux_panes
     monkeypatch.setattr(watch, "board_output", lambda checkout: state.board)
     monkeypatch.setattr(watch, "tmux_panes", lambda: state.panes)
     state.calls = calls
@@ -2537,7 +2558,7 @@ def test_idle_and_stale_use_template_names_with_an_empty_issue_column(idle_ticke
 def test_watch_board_skips_lookup_and_checks_exit_code(tmp_path, monkeypatch, code):
     output = "NAME\tCWD\tSTATUS\tISSUE\tHEAD\tRUN\nworker\t/r\tidle\t\thead\t\n"
     def board(argv, **kwargs):
-        assert argv[-2:] == ["board", "--no-issue-lookup"]
+        assert argv[-3:] == ["board", "--no-issue-lookup", "--no-head"]
         return SimpleNamespace(returncode=code, stdout=output, stderr="board failed" if code else "")
     monkeypatch.setattr(watch.subprocess, "run", board)
     if code:
@@ -6626,6 +6647,82 @@ def test_live_pids_using_reports_unreadable_proc_count_instead_of_zero(copies_ki
     assert copies.live_pids_using(target, proc_root=fake_proc).unreadable_count == 1
 
 
+def test_live_pids_using_macos_lsof_fallback(tmp_path, monkeypatch):
+    from dkitchen import copies
+
+    target = (tmp_path / "ScratchDir").resolve()
+    target.mkdir()
+    other = (tmp_path / "other").resolve()
+    other.mkdir()
+    real_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self: False if self == Path("/proc") else real_is_dir(self))
+    monkeypatch.setattr(copies.sys, "platform", "darwin")
+    monkeypatch.setattr(copies.shutil, "which", lambda name: "/usr/sbin/lsof" if name == "lsof" else None)
+
+    me = os.getpid()
+    p1, p2, p3, p9 = me + 1, me + 2, me + 3, me + 9
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        stdout = "\n".join([
+            f"p{me}", "fcwd", f"n{target}",
+            f"p{p1}", "fcwd", f"n{target}", "f3", f"n{target / 'a.bin'}",
+            f"p{p2}", "fcwd", f"n{other}", "f4", f"n{target / 'sub' / 'b.bin'}",
+            f"p{p3}", "fcwd", f"n{other}", "f5", "n->0x1234", "f6", "n127.0.0.1:8080", "f7", f"n{str(target) + '2'}",
+        ]) + "\n"
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(copies.subprocess, "run", fake_run)
+    assert copies.live_pids_using(target) == copies.ProcScan([p1, p2], 0)
+    assert calls[0][0] == ["/usr/sbin/lsof", "-n", "-P", "-d", "cwd,0-2147483647", "-F", "pfn"]
+    assert calls[0][1]["cwd"] == "/"
+
+    # On case-insensitive APFS, a configured path with different casing still matches lsof's vnode casing.
+    wrong_case = tmp_path.resolve() / "scratchdir"
+    with monkeypatch.context() as m:
+        m.setattr(copies, "_vnode_path", lambda path: str(target))
+        assert copies.live_pids_using(wrong_case) == copies.ProcScan([p1, p2], 0)
+    if hasattr(copies.fcntl, "F_GETPATH"):
+        assert copies._vnode_path(wrong_case) == str(target)
+
+    # rc == 1 with empty stderr and stdout means 0 matching processes, not unreadable.
+    monkeypatch.setattr(copies.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stdout="", stderr=""))
+    assert copies.live_pids_using(target) == copies.ProcScan([], 0)
+
+    # rc == 1 with non-empty stdout and empty stderr is a partial/error exit: fail closed while keeping matched PIDs.
+    monkeypatch.setattr(copies.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(
+                            argv, 1, stdout=f"p{p9}\nfcwd\nn{target}\n", stderr=""))
+    assert copies.live_pids_using(target) == copies.ProcScan([p9], 1)
+
+    # Unexpected error, stderr output, timeout, or missing lsof fail closed with unreadable_count == 1.
+    monkeypatch.setattr(copies.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stdout="", stderr="lsof: warning\n"))
+    assert copies.live_pids_using(target) == copies.ProcScan([], 1)
+
+    monkeypatch.setattr(copies.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 2, stdout="", stderr=""))
+    assert copies.live_pids_using(target) == copies.ProcScan([], 1)
+
+    def raise_timeout(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 15)
+
+    monkeypatch.setattr(copies.subprocess, "run", raise_timeout)
+    assert copies.live_pids_using(target) == copies.ProcScan([], 1)
+
+    monkeypatch.setattr(copies.shutil, "which", lambda name: None)
+    assert copies.live_pids_using(target) == copies.ProcScan([], 1)
+
+    # Non-Darwin or custom nonexistent proc_root never invokes lsof and preserves ProcScan([], 0).
+    monkeypatch.setattr(copies.subprocess, "run", lambda *a, **kw: pytest.fail("lsof must not run"))
+    monkeypatch.setattr(copies.shutil, "which", lambda name: "/usr/sbin/lsof")
+    assert copies.live_pids_using(target, proc_root=tmp_path / "missing-proc") == copies.ProcScan([], 0)
+    monkeypatch.setattr(copies.sys, "platform", "linux")
+    assert copies.live_pids_using(target) == copies.ProcScan([], 0)
+
+
 def _http_response(status: str, headers: dict[str, str], body: str = "") -> str:
     head = "\r\n".join(f"{name}: {value}" for name, value in headers.items())
     return f"HTTP/2.0 {status}\n{head}\r\n\r\n{body}"
@@ -7841,3 +7938,465 @@ def test_codex_watch_drops_in_flight_batch_on_handoff(tmp_path, monkeypatch, fir
                       "--state", str(state), "--since", since, "--settle", "0"]) == watch.ROLE_MOVED
     assert json.loads(state.read_text()) == ({"since": since, "labels_since": since, "seen": [], "stale": []}
                                              if first else json.loads(previous))
+
+
+def test_live_runs_skips_dead_pids_before_main_checkout_and_caches_within_poll(tmp_path, monkeypatch):
+    kitchen = tmp_path / "kitchen"
+    worktree = tmp_path / "wt"
+    kitchen.mkdir()
+    worktree.mkdir()
+    cfg = config.Config(root=kitchen, repo="o/r")
+
+    checked: list[Path] = []
+    monkeypatch.setattr(watch.kitchens, "main_checkout", lambda path: checked.append(path) or kitchen)
+    monkeypatch.setattr(ding, "run_state", lambda run: "running")
+
+    def fake_kill(pid, sig):
+        if pid == 1001:
+            raise ProcessLookupError
+        if pid == 1003:
+            raise PermissionError
+
+    monkeypatch.setattr(watch.os, "kill", fake_kill)
+    runs = [
+        {"run_id": "dead", "pid": 1001, "cwd": str(tmp_path / "dead-wt")},
+        {"run_id": "alive-1", "pid": 1002, "cwd": str(worktree)},
+        {"run_id": "alive-perm", "pid": 1003, "cwd": str(worktree)},
+    ]
+
+    with watch.poll_scope():
+        alive = watch.live_runs(runs, cfg)
+        assert [run["run_id"] for run in alive] == ["alive-1", "alive-perm"]
+        assert tmp_path / "dead-wt" not in checked
+        assert checked == [worktree, kitchen]
+
+    with watch.poll_scope():
+        assert len(watch.live_runs(runs, cfg)) == 2
+        assert checked == [worktree, kitchen, worktree, kitchen]
+
+
+def test_board_output_and_tmux_panes_cache_within_poll_scope_and_pass_no_head(idle_ticket, monkeypatch):
+    ticket = idle_ticket
+    ticket.issues[0]["updated_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["created_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["updated_at"] = "2026-10-27T00:00:00Z"
+    ticket.last["body"] = executor("Status: in progress\nWaiting on: UnknownTeam\nKey numbers: 1\nNext: wait")
+
+    board_calls: list[list[str]] = []
+    tmux_calls: list[list[str]] = []
+    monkeypatch.setattr(watch, "board_output", ticket.board_reader)
+    monkeypatch.setattr(watch, "tmux_panes", ticket.tmux_reader)
+
+    def fake_run(argv, **kwargs):
+        if "board" in argv:
+            board_calls.append(list(argv))
+            assert "--no-head" in argv and "--no-issue-lookup" in argv
+            return SimpleNamespace(returncode=0, stdout=ticket.board, stderr="")
+        if argv[0] == "tmux":
+            tmux_calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout=ticket.panes, stderr="")
+        raise AssertionError(f"unexpected subprocess: {argv}")
+
+    monkeypatch.setattr(watch.subprocess, "run", fake_run)
+
+    # Outside poll_scope, direct calls do not cache across invocations.
+    assert watch.board_output(ticket.config.root) == ticket.board
+    assert watch.board_output(ticket.config.root) == ticket.board
+    assert watch.tmux_panes() == ticket.panes
+    assert watch.tmux_panes() == ticket.panes
+    assert len(board_calls) == 2 and len(tmux_calls) == 2
+
+    board_calls.clear()
+    tmux_calls.clear()
+    with watch.poll_scope():
+        watch.stale(ticket.config, "o/r", ticket.config.root, 6, set(), set())
+        watch.stalled(ticket.config, "o/r", ticket.config.root, 48, set())
+        watch.idle(ticket.config, "o/r", ticket.config.root, {}, set(), set())
+        watch.unrouted_waits(ticket.config, "o/r", ticket.config.root, set(), set())
+    assert len(board_calls) == 1 and len(tmux_calls) == 1
+
+
+def test_collect_and_stale_prefetch_populate_recent_and_preserve_order(tmp_path, monkeypatch):
+    import threading
+    cfg = config.Config(root=tmp_path, repo="o/r")
+    collect_barrier = threading.Barrier(2, timeout=2.0)
+    stale_barrier = threading.Barrier(2, timeout=2.0)
+
+    def fake_gh(path):
+        if "/issues/comments?" in path or "/issues/events?" in path:
+            collect_barrier.wait()
+        if "/issues/2/comments?" in path or "/issues/3/comments?" in path:
+            stale_barrier.wait()
+        if "/issues?state=open&labels=" in path:
+            return []
+        if "/issues/comments?" in path:
+            return [{
+                "id": 10, "issue_url": "https://api.github.com/repos/o/r/issues/2",
+                "html_url": "https://github.com/o/r/issues/2#issuecomment-10",
+                "created_at": "2026-10-28T11:00:00Z", "updated_at": "2026-10-28T11:00:00Z",
+                "body": "User: please check",
+            }]
+        if "/issues/events?" in path:
+            return []
+        if "/pulls?state=all" in path:
+            return []
+        if "/issues?state=open&per_page=100" in path:
+            return [
+                {"number": 2, "comments": 1, "updated_at": "2026-10-27T00:00:00Z", "labels": []},
+                {"number": 3, "comments": 1, "updated_at": "2026-10-27T00:00:00Z", "labels": []},
+            ]
+        if "/issues/2/comments?" in path:
+            return [{"id": 21, "created_at": "2026-10-27T00:00:00Z", "html_url": "https://github.com/o/r/issues/2#c21",
+                     "body": executor("Status: in progress\nWaiting on: none\nKey numbers: 1\nNext: run")}]
+        if "/issues/3/comments?" in path:
+            return [{"id": 31, "created_at": "2026-10-27T00:00:00Z", "html_url": "https://github.com/o/r/issues/3#c31",
+                     "body": executor("Status: in progress\nWaiting on: none\nKey numbers: 2\nNext: run")}]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(watch, "gh", fake_gh)
+    monkeypatch.setattr(watch, "board_output", lambda checkout: "")
+    monkeypatch.setattr(watch, "tmux_panes", lambda: "")
+
+    with watch.poll_scope():
+        found = watch.collect(cfg, "o/r", "2026-10-28T10:00:00Z", "2026-10-28T10:00:00Z", set(), set())
+        stale_found = watch.stale(cfg, "o/r", tmp_path, 6, set(), set())
+        assert ("gh", "repos/o/r/issues/2/comments?per_page=100&page=1") in watch.RECENT.get()
+        assert ("gh", "repos/o/r/issues/3/comments?per_page=100&page=1") in watch.RECENT.get()
+
+    assert len(found) == 1 and "#2 User comment" in found[0][1]
+    assert [item[2] for item in stale_found] == [21, 31]
+
+
+def test_prefetch_prioritizes_rate_limit_error_over_generic_error(monkeypatch):
+    from dkitchen import github
+
+    def fake_gh(path):
+        if path.endswith("p1") or "/issues/1/" in path:
+            raise RuntimeError("generic failure")
+        raise github.RateLimitError("core", 9999999999.0, 0, 5000, "rate limited")
+
+    monkeypatch.setattr(watch, "gh", fake_gh)
+    monkeypatch.setattr(github, "cached_issue_comments_page", lambda *a: None)
+
+    with watch.poll_scope():
+        with pytest.raises(github.RateLimitError):
+            watch._prefetch_gh_paths(["repos/o/r/p1", "repos/o/r/p2"])
+    with watch.poll_scope():
+        with pytest.raises(github.RateLimitError):
+            watch._prefetch_comment_pages("o/r", [({"number": 1, "updated_at": ""}, 1), ({"number": 2, "updated_at": ""}, 1)])
+
+
+def test_refs_source_caches_bytes_lines_and_batches_git_reads(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q")
+    run_git(repo, "config", "user.email", "a@b.c")
+    run_git(repo, "config", "user.name", "a")
+    (repo / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    (repo / "b.py").write_text("class Beta:\n    pass\n", encoding="utf-8")
+    run_git(repo, "add", "a.py", "b.py")
+    run_git(repo, "commit", "-q", "-m", "init")
+
+    digest_a = hashlib.sha256((repo / "a.py").read_bytes()).hexdigest()
+    digest_b = hashlib.sha256((repo / "b.py").read_bytes()).hexdigest()
+    draft = (
+        f"`a.py:1` defines `alpha`, `a.py:2` in `alpha`, `a.py` sha256 `{digest_a[:8]}…{digest_a[-4:]}`\n"
+        f"`b.py:1` defines `Beta`, `b.py:2` in `Beta`, `b.py` sha256 `{digest_b[:8]}…{digest_b[-4:]}`\n"
+    )
+
+    source = refs.Source("HEAD", None, repo)
+    popens: list[tuple[list[str], dict]] = []
+    runs: list[list[str]] = []
+    real_popen = refs.subprocess.Popen
+    real_run = refs.subprocess.run
+
+    def spy_popen(argv, *args, **kwargs):
+        popens.append((list(argv), dict(kwargs)))
+        return real_popen(argv, *args, **kwargs)
+
+    def spy_run(argv, *args, **kwargs):
+        runs.append(list(argv))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(refs.subprocess, "Popen", spy_popen)
+    monkeypatch.setattr(refs.subprocess, "run", spy_run)
+
+    findings, notes, checked = refs.check(draft, source, 0)
+    assert (findings, notes, checked) == ([], [], 6)
+    assert len(popens) == 1 and popens[0][0][-2:] == ["cat-file", "--batch"]
+    assert popens[0][1].get("stderr") == subprocess.DEVNULL
+    assert runs == []
+    assert source._batch is None
+
+    # Repeated reads hit cache without spawning git again.
+    assert source.read("a.py") == (repo / "a.py").read_bytes()
+    assert source.lines("b.py") == ["class Beta:", "    pass"]
+    assert len(popens) == 1 and runs == []
+
+    # Missing git path raises CalledProcessError cleanly.
+    with refs.Source("HEAD", None, repo) as missing_source:
+        with pytest.raises(subprocess.CalledProcessError):
+            missing_source.read("does_not_exist.py")
+
+    # Broken pipe / Popen failure on `git cat-file` falls back cleanly to `git show`.
+    def fail_cat_file(argv, *args, **kwargs):
+        if "cat-file" in argv:
+            raise OSError("pipe failed")
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(refs.subprocess, "Popen", fail_cat_file)
+    with refs.Source("HEAD", None, repo) as fallback_source:
+        assert fallback_source.read("a.py") == (repo / "a.py").read_bytes()
+    assert any("show" in argv for argv in runs)
+
+    # Directory-root mode caches bytes and lines across repeated reads.
+    fs_source = refs.Source("HEAD", repo)
+    first_lines = fs_source.lines("a.py")
+    (repo / "a.py").write_text("changed\n", encoding="utf-8")
+    assert fs_source.lines("a.py") is first_lines
+    assert fs_source.read("a.py") == b"def alpha():\n    return 1\n"
+
+
+def test_refs_github_rest_get_404_410_caching_and_prefetch(tree, monkeypatch):
+    seen_rest: list[tuple[str, float]] = []
+
+    def fake_rest_get(path, *, ttl=0.0, **kwargs):
+        seen_rest.append((path, ttl))
+        if path.endswith("/404"):
+            raise RuntimeError("gh: Not Found (HTTP 404)")
+        if path.endswith("/410"):
+            raise RuntimeError("gh: Gone (HTTP 410)")
+        if path.endswith("/500"):
+            raise RuntimeError("gh: Internal Server Error (HTTP 500)")
+        if path.endswith("/429"):
+            raise github.RateLimitError("core", 9999999999.0, 0, 5000, "rate limited")
+        return {"number": 1}
+
+    monkeypatch.setattr(github, "rest_get", fake_rest_get)
+    assert refs.github_api("repos/o/r/issues/1") == {"number": 1}
+    assert refs.github_api("repos/o/r/issues/404") is None
+    assert refs.github_api("repos/o/r/issues/410") is None
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        refs.github_api("repos/o/r/issues/500")
+    with pytest.raises(github.RateLimitError):
+        refs.github_api("repos/o/r/issues/429")
+    assert all(ttl == 0.0 for _, ttl in seen_rest)
+
+    # Prefetch fetches distinct refs concurrently, deduplicates, and preserves exact output order.
+    barrier = threading.Barrier(2, timeout=2.0)
+    calls: list[str] = []
+    lock = threading.Lock()
+    fail_30 = True
+
+    def concurrent_api(path):
+        with lock:
+            calls.append(path)
+        if path in {"repos/o/r/issues/10", "repos/o/r/issues/20"}:
+            barrier.wait()
+        if path == "repos/o/r/issues/10":
+            return {"number": 10}
+        if path == "repos/o/r/issues/20":
+            return None
+        if path == "repos/o/r/issues/30":
+            if fail_30:
+                raise RuntimeError("HTTP 502")
+            return {"number": 30}
+        raise AssertionError(f"unexpected path: {path}")
+
+    gh = refs.GitHub("o/r", api=concurrent_api)
+    draft = "First #20 then #10 then #30 then #20 again and #30 again"
+    findings, notes, checked = refs.check(draft, refs.Source("HEAD", tree), 0, gh)
+    assert findings == [
+        "line 1 ticket #20: o/r#20 does not exist",
+        "line 1 ticket #20: o/r#20 does not exist",
+    ]
+    assert notes == [
+        "line 1 ticket #30: not checked (HTTP 502)",
+        "line 1 ticket #30: not checked (HTTP 502)",
+    ]
+    assert checked == 3
+    assert sorted(calls) == ["repos/o/r/issues/10", "repos/o/r/issues/20", "repos/o/r/issues/30"]
+    assert gh._errors == {}
+
+    # A subsequent draft using the same GitHub helper retries previously transient errors.
+    fail_30 = False
+    findings2, notes2, checked2 = refs.check("Second draft cites #30 and #10", refs.Source("HEAD", tree), 0, gh)
+    assert (findings2, notes2, checked2) == ([], [], 2)
+    assert calls.count("repos/o/r/issues/30") == 2
+    assert calls.count("repos/o/r/issues/10") == 1
+
+
+def test_orchestrate_since_parallel_checks_multi_ticket_and_default_branch_cache(tmp_path, monkeypatch):
+    loaded = settings(tmp_path, 'repo = "o/r"\n[merge]\nrequired_checks = ["ci"]\nreview_check = "review"\n'
+                                '[rule]\nsignatures = ["Designer: "]\ntype_label = "Type"\n'
+                                'types = ["actionable", "record"]\n')
+
+    # 1. rule.comments_of includes encoded since= only when provided.
+    rule_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(rule, "call", lambda cfg, *args: (
+        rule_calls.append(args) or SimpleNamespace(returncode=0, stdout="[[]]", stderr="")
+    ))
+    assert rule.comments_of(loaded, "o/r", 42) == []
+    assert rule.comments_of(loaded, "o/r", 42, since="2026-12-07T21:31:31Z") == []
+    assert rule_calls[0][-1] == "repos/o/r/issues/42/comments?per_page=100"
+    assert rule_calls[1][-1] == "repos/o/r/issues/42/comments?since=2026-12-07T21%3A31%3A31Z&per_page=100"
+
+    # 2. head_checks runs check-runs and status concurrently on daemon threads without ThreadPoolExecutor.
+    check_barrier = threading.Barrier(2, timeout=2.0)
+    daemons: list[bool] = []
+
+    def parallel_checks(cfg, *args):
+        daemons.append(threading.current_thread().daemon)
+        check_barrier.wait()
+        if "check-runs" in args[-1]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"check_runs": [check_run()]}]), stderr="")
+        return SimpleNamespace(returncode=0, stdout=json.dumps([{"sha": "abc123", "statuses": [
+            {"context": "review", "state": "success", "target_url": "https://r", "updated_at": "2026-12-07T21:31:31Z"}
+        ]}]), stderr="")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(orchestrate, "call", parallel_checks)
+        scoped.setattr(orchestrate, "ThreadPoolExecutor", lambda *a, **kw: pytest.fail("must not use ThreadPoolExecutor"))
+        timestamps: dict[str, str] = {}
+        checks = orchestrate.head_checks(loaded, "o/r", "abc123", timestamps=timestamps)
+        assert checks["ci"] == [("success", "https://checks/1")]
+        assert checks["review"] == [("success", "https://r")]
+        assert timestamps == {"review": "2026-12-07T21:31:31Z"}
+        assert daemons == [True, True]
+
+        # Slot-0 exception wins deterministically over slot-1 exception in head_checks.
+        def slot_error_checks(cfg, *args):
+            if "check-runs" in args[-1]:
+                time.sleep(0.03)
+                raise OSError("slot-0 failure")
+            raise RuntimeError("slot-1 failure")
+
+        scoped.setattr(orchestrate, "call", slot_error_checks)
+        with pytest.raises(OSError, match="slot-0 failure"):
+            orchestrate.head_checks(loaded, "o/r", "abc123")
+
+    # 3. _check_hold_and_rulings parallelizes multi-ticket hold & ruling checks with deterministic order + since=.
+    hold_barrier = threading.Barrier(2, timeout=2.0)
+    ruling_barrier = threading.Barrier(2, timeout=2.0)
+    comment_queries: list[str] = []
+    lock = threading.Lock()
+    reviewed_at = "2026-12-07T21:31:31Z"
+    pr = {"labels": [], "body": "Closes #10, #20"}
+
+    def parallel_hold_fail(cfg, *args):
+        hold_barrier.wait()
+        if args[-1].endswith("/10"):
+            time.sleep(0.05)  # slower, but #10 must still win deterministically over #20
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"labels": [{"name": "hold-merge"}]}), stderr="")
+
+    monkeypatch.setattr(orchestrate, "call", parallel_hold_fail)
+    refusal = orchestrate._check_hold_and_rulings(loaded, "o/r", pr, reviewed_at)
+    assert refusal is not None and "linked ticket #10 carries hold label" in refusal
+
+    def parallel_ruling_fail(cfg, *args):
+        if "/comments" in args[-1]:
+            with lock:
+                comment_queries.append(args[-1])
+            ruling_barrier.wait()
+            if "/10/comments" in args[-1]:
+                time.sleep(0.05)
+                payload = [[{"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/10",
+                             "body": "Designer: fix 10\nType: actionable\nnow"}]]
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+            payload = [[{"created_at": "2026-12-07T21:32:00Z", "html_url": "https://r/20",
+                         "body": "Designer: fix 20\nType: actionable\nnow"}]]
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+        return SimpleNamespace(returncode=0, stdout='{"labels":[]}', stderr="")
+
+    monkeypatch.setattr(orchestrate, "call", parallel_ruling_fail)
+    monkeypatch.setattr(rule, "call", parallel_ruling_fail)
+    refusal = orchestrate._check_hold_and_rulings(loaded, "o/r", pr, reviewed_at)
+    assert refusal is not None and "linked ticket #10 has 1 post-review actionable ruling" in refusal
+    assert len(comment_queries) == 2
+    assert all("since=2026-12-07T21%3A31%3A31Z&per_page=100" in q for q in comment_queries)
+
+    # 4. default_branch routes through github.rest_get(ttl=0.0) when orchestrate.call is unpatched.
+    monkeypatch.setattr(orchestrate, "call", orchestrate._DEFAULT_CALL)
+    rest_calls: list[tuple[str, float]] = []
+    monkeypatch.setattr(github, "rest_get", lambda path, *, ttl=0.0, **kw: (
+        rest_calls.append((path, ttl)) or {"default_branch": "develop"}
+    ))
+    assert orchestrate.default_branch(loaded, "o/r") == "develop"
+    assert rest_calls == [("repos/o/r", 0.0)]
+
+
+def test_outbound_pushed_branch_single_rev_parse_and_ticket_texts_parallel(tmp_path, monkeypatch):
+    from dkitchen import outbound
+
+    # 1. pushed_branch uses a single `git rev-parse HEAD --abbrev-ref HEAD` call.
+    origin = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    origin.mkdir()
+    work.mkdir()
+    run_git(origin, "init", "--bare", "-q")
+    run_git(work, "init", "-q", "-b", "feat/fast")
+    run_git(work, "config", "user.email", "a@b.c")
+    run_git(work, "config", "user.name", "a")
+    (work / "f.txt").write_text("hi\n", encoding="utf-8")
+    run_git(work, "add", "f.txt")
+    run_git(work, "commit", "-q", "-m", "init")
+    run_git(work, "remote", "add", "origin", str(origin))
+    run_git(work, "push", "-q", "origin", "feat/fast")
+
+    monkeypatch.chdir(work)
+    git_cmds: list[list[str]] = []
+    real_run = outbound.subprocess.run
+
+    def spy_run(argv, *args, **kwargs):
+        git_cmds.append(list(argv))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(outbound.subprocess, "run", spy_run)
+    assert outbound.pushed_branch() == "feat/fast"
+    rev_parse_cmds = [cmd for cmd in git_cmds if cmd[:2] == ["git", "rev-parse"]]
+    assert rev_parse_cmds == [["git", "rev-parse", "HEAD", "--abbrev-ref", "HEAD"]]
+
+    # Detached HEAD raises ValueError.
+    run_git(work, "checkout", "-q", "--detach", "HEAD")
+    with pytest.raises(ValueError, match="HEAD is detached"):
+        outbound.pushed_branch()
+
+    # Outside git raises RuntimeError.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    with pytest.raises(RuntimeError):
+        outbound.pushed_branch()
+
+    # 2. ticket_texts parallelizes issue and comments fetches and preserves error semantics.
+    loaded = settings(tmp_path, SHARED)
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def parallel_ticket(cfg, *args):
+        barrier.wait()
+        if args[-1].endswith("/comments?per_page=100"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps([[{"body": "c1"}, {"body": "c2"}]]), stderr="")
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"body": "goal"}), stderr="")
+
+    monkeypatch.setattr(outbound, "call", parallel_ticket)
+    assert outbound.ticket_texts(loaded, 42) == ["goal", "c1", "c2"]
+
+    def pr_not_ticket(cfg, *args):
+        if args[-1].endswith("/comments?per_page=100"):
+            raise OSError("slot-1 comments failure")
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"body": "pr", "pull_request": {}}), stderr="")
+
+    monkeypatch.setattr(outbound, "call", pr_not_ticket)
+    with pytest.raises(ValueError, match="#42 is a PR, not a ticket"):
+        outbound.ticket_texts(loaded, 42)
+
+    def issue_exc_beats_comments_exc(cfg, *args):
+        if args[-1].endswith("/comments?per_page=100"):
+            raise RuntimeError("slot-1 failure")
+        time.sleep(0.03)
+        raise OSError("slot-0 issue failure")
+
+    monkeypatch.setattr(outbound, "call", issue_exc_beats_comments_exc)
+    with pytest.raises(OSError, match="slot-0 issue failure"):
+        outbound.ticket_texts(loaded, 42)

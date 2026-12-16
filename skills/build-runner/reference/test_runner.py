@@ -39,7 +39,7 @@ def start(spec: Path) -> subprocess.Popen:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env={"PYTHONPATH": str(HERE), "PATH": "/usr/bin:/bin"},
+        env={"PYTHONPATH": str(HERE), "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"},
     )
 
 

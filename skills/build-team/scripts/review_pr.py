@@ -26,7 +26,7 @@ import tempfile
 
 TEST_COMMAND = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider"]
 PROMPTS: str | None = "prompts"
-ABSOLUTE_PREFIXES = ("/data/", "/root/", "/home/", "/tmp/", "/opt/")
+ABSOLUTE_PREFIXES = ("/data/", "/root/", "/home/", "/Users/", "/tmp/", "/opt/", "/private/")
 
 STRING = re.compile(r'''\#.*|(?i:[rubf]{0,2})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')''')
 CLOSING = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:#|https://github\.com/[^\s/]+/[^\s/]+/issues/)(\d+)")

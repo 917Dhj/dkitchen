@@ -40,7 +40,7 @@ Ask the sections as rounds, as [Installing](../../kitchen/README.md#installing) 
 
 **C. Services.** When runs call models or services, propose one registry module in the library that holds every name, address, and client setting, and one way in for task functions, such as `ctx.client(name)`. Recommend the service-name check below. A repo that calls no services has neither.
 
-**D. Place and command.** The runner's module in the library, and its command, such as `python -m <package>.runner <spec>`.
+**D. Place and command.** The runner's module in the library, and its command, such as `python3 -m <package>.runner <spec>`.
 
 **E. Identity.** Recommend that only concurrency and the output folder stay outside the run identity. Anything else left out is the user's choice, with the reason.
 
@@ -111,7 +111,7 @@ A failure of one item never stops the run. Retry the same input a bounded number
 
 - Only an error that makes every item wrong stops the run: the task function raises `StopRun`, such as on an authentication error. Error rates, slow services, or quality fractions are logged and summarised, not stops.
 - An item cut off by a stop or a signal was never committed, so it is pending, not failed, and the next job does it with the rest.
-- Pitfall: when the runner is started as `python -m pkg.runner`, the module runs as `__main__`, and a task function's `from pkg.runner import StopRun` gets a second class that `except StopRun` never catches. Keep `StopRun` in a module that is never `__main__`, or have `__main__` call into the imported module, as the reference does.
+- Pitfall: when the runner is started as `python3 -m pkg.runner`, the module runs as `__main__`, and a task function's `from pkg.runner import StopRun` gets a second class that `except StopRun` never catches. Keep `StopRun` in a module that is never `__main__`, or have `__main__` call into the imported module, as the reference does.
 
 ### Progress and summary
 

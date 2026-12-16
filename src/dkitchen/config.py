@@ -708,16 +708,19 @@ def normalized_line(text: str) -> str:
 def repository_root(cwd: Path | None = None) -> Path:
     """The Git work tree holding cwd, or cwd itself outside Git."""
     cwd = cwd or Path.cwd()
-    result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        return cwd
     return Path(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip() else cwd
 
 
-def load(cwd: Path | None = None) -> Config:
+def load(cwd: Path | None = None, *, root: Path | None = None) -> Config:
     """The kitchen the directory belongs to.
 
     A code repo registered on this machine (`ding kitchen link`) uses its registered kitchen, so an executor's worktree
     finds the kitchen kept in its own repo. Otherwise the kitchen is the .dkitchen.toml at the checkout's root, if any."""
-    root = repository_root(cwd)
+    root = repository_root(cwd) if root is None else root
     registered = kitchens.lookup(root)
     if registered is not None:
         code, entry = registered

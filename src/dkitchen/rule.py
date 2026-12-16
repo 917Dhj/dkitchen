@@ -18,6 +18,7 @@ import json
 import re
 import sys
 from types import SimpleNamespace
+from urllib.parse import quote
 
 from dkitchen import ding, refs, truncate
 from dkitchen.config import Config
@@ -62,8 +63,9 @@ def notify_target(args, config: Config, ticket: int, draft: str, *, role_target:
     return f"#{ticket}" if ruling_type(draft, config) in config.rule.default_notify_types else None
 
 
-def comments_of(config: Config, repo: str, ticket: int) -> list[dict]:
-    result = call(config, "gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{ticket}/comments?per_page=100")
+def comments_of(config: Config, repo: str, ticket: int, *, since: str | None = None) -> list[dict]:
+    query = f"since={quote(since, safe='')}&per_page=100" if since else "per_page=100"
+    result = call(config, "gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{ticket}/comments?{query}")
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or "cannot read the ticket's comments")
     return [comment for page in json.loads(result.stdout) for comment in page]

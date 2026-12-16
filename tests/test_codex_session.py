@@ -8,6 +8,7 @@ import shlex
 from pathlib import Path
 import subprocess
 from contextlib import contextmanager
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,20 @@ from dkitchen import ding
 
 THREAD_ID = "00000000-0000-4000-8000-000000000001"
 OTHER_ID = "00000000-0000-4000-8000-000000000002"
+_ALLOWED_SOCKET_ROOTS: set[Path] = set()
+
+
+@pytest.fixture
+def sock_dir():
+    """Short `/tmp`-rooted directory so AF_UNIX socket paths stay under macOS's 104-byte sun_path limit."""
+    with TemporaryDirectory(prefix="dk-", dir="/tmp") as directory:
+        root = Path(directory)
+        resolved = root.resolve()
+        _ALLOWED_SOCKET_ROOTS.add(resolved)
+        try:
+            yield root
+        finally:
+            _ALLOWED_SOCKET_ROOTS.discard(resolved)
 
 
 @pytest.fixture(autouse=True)
@@ -43,8 +58,10 @@ def isolated_state_and_no_real_queue(tmp_path, monkeypatch):
     connect = socket.socket.connect
 
     def guarded_connect(sock, address):
-        if sock.family == socket.AF_UNIX and not Path(address).resolve().is_relative_to(tmp_path):
-            pytest.fail("tests must not connect to real App Server sockets")
+        if sock.family == socket.AF_UNIX:
+            resolved = Path(address).resolve()
+            if not any(resolved.is_relative_to(root) for root in (tmp_path, *_ALLOWED_SOCKET_ROOTS)):
+                pytest.fail("tests must not connect to real App Server sockets")
         return connect(sock, address)
 
     monkeypatch.setattr(socket.socket, "connect", guarded_connect)
@@ -157,33 +174,34 @@ def test_rpc_deadline_restarts_for_each_call(monkeypatch):
     assert call("thread/read", {"threadId": OTHER_ID}) == {}
 
 
-def test_socket_discovery(tmp_path):
-    (tmp_path / "ordinary-file").touch()
+def test_socket_discovery(sock_dir):
+    (sock_dir / "ordinary-file").touch()
     with pytest.raises(ValueError, match="Found 0"):
-        ding.discover_socket(tmp_path)
+        ding.discover_socket(sock_dir)
     with socket.socket(socket.AF_UNIX) as first, socket.socket(socket.AF_UNIX) as second:
-        first.bind(str(tmp_path / "first"))
-        assert ding.discover_socket(tmp_path) == str(tmp_path / "first")
-        second.bind(str(tmp_path / "second"))
+        first.bind(str(sock_dir / "first"))
+        assert ding.discover_socket(sock_dir) == str(sock_dir / "first")
+        second.bind(str(sock_dir / "second"))
         with pytest.raises(ValueError, match="Found 2"):
-            ding.discover_socket(tmp_path)
+            ding.discover_socket(sock_dir)
         # One live socket + one stale socket: picks the sole live socket cleanly.
-        second.listen(1)
-        assert ding.discover_socket(tmp_path) == str(tmp_path / "second")
+        second.listen(5)
+        assert ding.discover_socket(sock_dir) == str(sock_dir / "second")
         # Two live sockets: never guesses by mtime; raises MultipleSocketsError with both sockets.
-        first.listen(1)
-        ding.os.utime(tmp_path / "first", (1000, 1000))
-        ding.os.utime(tmp_path / "second", (2000, 2000))
+        first.listen(5)
+        ding.os.utime(sock_dir / "first", (1000, 1000))
+        ding.os.utime(sock_dir / "second", (2000, 2000))
         with pytest.raises(ding.MultipleSocketsError, match="Found 2 live") as exc:
-            ding.discover_socket(tmp_path)
-        assert exc.value.sockets == [str(tmp_path / "first"), str(tmp_path / "second")]
-        assert str(tmp_path / "first") in str(exc.value) and str(tmp_path / "second") in str(exc.value)
+            ding.discover_socket(sock_dir)
+        assert exc.value.sockets == [str(sock_dir / "first"), str(sock_dir / "second")]
+        assert str(sock_dir / "first") in str(exc.value) and str(sock_dir / "second") in str(exc.value)
 
 
-def test_managed_daemon_alias_and_stale_peer(tmp_path, monkeypatch, isolated_codex_daemon):
-    directory = ding.SOCKET_DIRECTORY
+def test_managed_daemon_alias_and_stale_peer(sock_dir, monkeypatch, isolated_codex_daemon):
+    directory = sock_dir / "s"
     directory.mkdir()
-    control = tmp_path / "control.sock"
+    monkeypatch.setattr(ding, "SOCKET_DIRECTORY", directory)
+    control = sock_dir / "control.sock"
     control.symlink_to(directory / "primary")
 
     def version(argv, **options):
@@ -248,14 +266,14 @@ def test_desktop_401_does_not_hide_managed_thread_or_ambiguity(monkeypatch):
 
 
 @pytest.mark.parametrize("code", [401, 403])
-def test_only_websocket_401_is_unauthorized(tmp_path, monkeypatch, code):
+def test_only_websocket_401_is_unauthorized(sock_dir, monkeypatch, code):
     import websocket
 
     def reject(*args, **kwargs):
         raise websocket.WebSocketBadStatusException("handshake", code, "rejected")
 
     monkeypatch.setattr(websocket, "create_connection", reject)
-    path = str(tmp_path / "desktop-test.sock")
+    path = str(sock_dir / "desktop-test.sock")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen()
@@ -432,7 +450,7 @@ def test_help_and_missing_dependency(capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("reply, status", [(page([final("answer")]), 0), (page([]), 1)])
-def test_cli_explicit_socket_output_and_cleanup(tmp_path, monkeypatch, capsys, reply, status):
+def test_cli_explicit_socket_output_and_cleanup(sock_dir, monkeypatch, capsys, reply, status):
     websocket = pytest.importorskip("websocket")
 
     ws = Connection([{"result": {}}, reply])
@@ -449,7 +467,7 @@ def test_cli_explicit_socket_output_and_cleanup(tmp_path, monkeypatch, capsys, r
 
     monkeypatch.setattr(websocket, "create_connection", connect)
     monkeypatch.setattr(ding, "discover_socket", unexpected_discovery)
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen(1)
@@ -2226,7 +2244,7 @@ def test_gh_failure_leaves_issue_map_empty_with_warning(monkeypatch, capsys, tmp
 
 
 @pytest.mark.parametrize("case", ["text", "fragmented", "invalid-text", "invalid-close"])
-def test_app_server_utf8_validation_and_fragments(tmp_path, monkeypatch, case):
+def test_app_server_utf8_validation_and_fragments(sock_dir, monkeypatch, case):
     websocket = pytest.importorskip("websocket")
     frames = websocket.ABNF
     response = json.dumps({"id": 2, "result": {"answer": "中文"}}, ensure_ascii=False).encode("utf-8")
@@ -2244,7 +2262,7 @@ def test_app_server_utf8_validation_and_fragments(tmp_path, monkeypatch, case):
     else:
         payload = frame(response)
     payload = frame(b'{"id":1,"result":{}}') + payload + frame(b'\x03\xe8', frames.OPCODE_CLOSE)
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     peers = []
     connections = []
     with socket.socket(socket.AF_UNIX) as server:
@@ -2718,11 +2736,18 @@ def test_run_registration_precedes_child_and_registration_failure_prevents_launc
 def test_run_lock_is_not_inherited_by_wrapped_process(tmp_path):
     with ding.registered_run(THREAD_ID, tmp_path / "record.jsonl") as run_id:
         script = (
-            "import os, sys\n"
-            "for fd in os.listdir('/proc/self/fd'):\n"
-            "    try: target = os.readlink('/proc/self/fd/' + fd)\n"
-            "    except OSError: continue\n"
-            "    assert sys.argv[1] not in target, target\n"
+            "import fcntl, os, sys\n"
+            "if os.path.isdir('/proc/self/fd'):\n"
+            "    for fd in os.listdir('/proc/self/fd'):\n"
+            "        try: target = os.readlink('/proc/self/fd/' + fd)\n"
+            "        except OSError: continue\n"
+            "        assert sys.argv[1] not in target, target\n"
+            "else:\n"
+            "    for fd in os.listdir('/dev/fd'):\n"
+            "        try: raw = fcntl.fcntl(int(fd), fcntl.F_GETPATH, b'\\0' * 1024)\n"
+            "        except OSError: continue\n"
+            "        target = raw.split(b'\\0', 1)[0].decode('utf-8', 'replace')\n"
+            "        assert sys.argv[1] not in target, target\n"
         )
         result = subprocess.run([ding.sys.executable, "-c", script, run_id],
                                 capture_output=True, text=True, close_fds=False, timeout=5)
@@ -2835,13 +2860,13 @@ def test_board_initial_listing_transport_failure_uses_registered_runs(tmp_path, 
 
 
 @pytest.mark.parametrize("reply", [{"result": None}, {"error": "bad"}, "not JSON"])
-def test_board_registry_does_not_hide_malformed_initialize(tmp_path, monkeypatch, capsys, reply):
+def test_board_registry_does_not_hide_malformed_initialize(tmp_path, sock_dir, monkeypatch, capsys, reply):
     websocket = pytest.importorskip("websocket")
     with ding.registered_run(THREAD_ID, tmp_path / "missing.jsonl"):
         pass
     ws = Connection([reply])
     monkeypatch.setattr(websocket, "create_connection", lambda *args, **kwargs: ws)
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen(1)
@@ -2856,7 +2881,7 @@ def test_board_registry_does_not_hide_malformed_initialize(tmp_path, monkeypatch
 @pytest.mark.parametrize("stage", ["connect", "listing"])
 @pytest.mark.parametrize("all_threads", [False, True])
 @pytest.mark.parametrize("failure", ["exception", "empty"])
-def test_board_websocket_transport_failure_uses_registered_runs(tmp_path, monkeypatch, capsys, stage, all_threads, failure):
+def test_board_websocket_transport_failure_uses_registered_runs(tmp_path, sock_dir, monkeypatch, capsys, stage, all_threads, failure):
     websocket = pytest.importorskip("websocket")
     with ding.registered_run(THREAD_ID, tmp_path / "missing.jsonl"):
         pass
@@ -2879,7 +2904,7 @@ def test_board_websocket_transport_failure_uses_registered_runs(tmp_path, monkey
     monkeypatch.setattr(websocket, "create_connection", connect)
     monkeypatch.setattr(ding, "repository_roots", lambda: [Path.cwd()])
     monkeypatch.setattr(ding, "issue_map", lambda: {})
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen(1)
@@ -3530,6 +3555,13 @@ def test_unavailable_process_audit_warns(tmp_path, capsys, uptime):
     assert "local process audit unavailable" in capsys.readouterr().err
 
 
+def test_process_snapshot_quiet_when_default_proc_absent(monkeypatch, capsys):
+    real_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self: False if self == Path("/proc") else real_is_dir(self))
+    assert ding.process_snapshot() == {}
+    assert capsys.readouterr().err == ""
+
+
 def test_tmux_panes_uses_one_readonly_tab_delimited_query(monkeypatch, fake_tmux):
     calls = []
     def run(argv, **kwargs):
@@ -3880,12 +3912,12 @@ def test_rename_delegates_target_resolution(monkeypatch, capsys, target, issue):
     ("", 1, "closed the connection"),
     ({"result": None}, 1, "Malformed App Server result"),
 ])
-def test_rename_rpc_acknowledgement_and_failure(tmp_path, monkeypatch, capsys, reply, status, error):
+def test_rename_rpc_acknowledgement_and_failure(sock_dir, monkeypatch, capsys, reply, status, error):
     websocket = pytest.importorskip("websocket")
     ws = Connection([{"result": {}}, reply])
     monkeypatch.setattr(websocket, "create_connection", lambda *a, **kw: ws)
     name = '  评测 "quoted" $(not-shell)\nnext  '
-    path = str(tmp_path / "server")
+    path = str(sock_dir / "server")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
         server.listen(1)
@@ -4574,6 +4606,15 @@ def test_background_watch_requires_codex(monkeypatch, fake_tmux, kind):
     assert not fake_tmux
 
 
+def test_background_watch_missing_tmux_reports_clear_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".dkitchen.toml").write_text('repo="a/b"\n')
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    monkeypatch.setattr(ding.shutil, "which", lambda name: None)
+    assert ding.main(["watch", "--background"]) == 1
+    assert "tmux executable not found" in capsys.readouterr().err
+
+
 def test_background_watch_reuses_only_its_live_target(tmp_path, monkeypatch, fake_tmux, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
@@ -4633,3 +4674,234 @@ def test_only_watch_handoff_skips_delivery(tmp_path, monkeypatch, code, backgrou
         assert ding.check_delivery(receipt["client_message_id"], record, None) == {"state": "role_moved"}
     elif background:
         assert "/batch.log" in exit_event["message"]
+
+
+def test_version_flag_prints_installed_version_lazily(monkeypatch, capsys):
+    from importlib import metadata
+    monkeypatch.setattr(metadata, "version", lambda name: "9.8.7" if name == "dkitchen" else "0.0.0")
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out == "ding 9.8.7\n"
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "version", missing)
+    with pytest.raises(SystemExit) as exc:
+        ding.main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out == "ding unknown\n"
+
+    import os
+    import sys
+    env = {**os.environ, "PYTHONPATH": str(Path(ding.__file__).resolve().parents[1])}
+    probe = (
+        "import contextlib, io, sys, dkitchen.ding as d; "
+        "buf = io.StringIO(); "
+        "exit_code = None\n"
+        "try:\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        d.main(['--help'])\n"
+        "except SystemExit as exc:\n"
+        "    exit_code = exc.code\n"
+        "assert exit_code == 0, exit_code\n"
+        "print(','.join(m for m in ('importlib.metadata', 'hashlib', 'concurrent.futures') if m in sys.modules))"
+    )
+    result = subprocess.run([sys.executable, "-c", probe],
+                            capture_output=True, text=True, env=env, check=True, timeout=10)
+    assert result.stdout.strip() == ""
+
+
+def test_board_no_head_skips_turns_and_transcript_reads(monkeypatch, tmp_path, capsys):
+    import time
+    from dkitchen import agy, inbox
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    codex_thread = thread(THREAD_ID, "【#12】Codex task", str(repo), "active")
+    calls = []
+
+    def server_call(method, params):
+        calls.append(method)
+        if method == "thread/loaded/list":
+            return {"data": [THREAD_ID]}
+        if method == "thread/read":
+            return {"thread": codex_thread}
+        if method == "thread/list":
+            return {"data": [codex_thread]}
+        if method == "thread/turns/list":
+            return {"data": [{"items": [final("Codex final reply")]}]}
+        raise AssertionError(f"unexpected RPC {method}")
+
+    sessions = [
+        {"id": "claude-1", "kind": "claude", "cwd": str(repo), "title": "#13 Claude task",
+         "listening": True, "last_activity_ns": time.time_ns(), "ticket": "o/r#13"},
+        {"id": "agy-1", "kind": "agy", "cwd": str(repo), "title": "raw-agy",
+         "listening": True, "last_activity_ns": time.time_ns(), "ticket": "o/r#14"},
+    ]
+    reply_reads = []
+    agy_lookups = []
+    monkeypatch.setattr(ding, "repository_roots", lambda: [repo.resolve()])
+    monkeypatch.setattr(ding, "latest_runs", lambda: {})
+    monkeypatch.setattr(ding, "standing_holder_ids", lambda: set())
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(server_call))
+    monkeypatch.setattr(inbox, "sessions", lambda *a, **kw: sessions)
+    monkeypatch.setattr(inbox, "entry_last_reply", lambda entry: reply_reads.append(entry["id"]) or "Transcript reply")
+    monkeypatch.setattr(agy, "get_conversation", lambda target: agy_lookups.append(target) or {
+        "annotations": {"title": "Agy Task", "archived": False},
+        "state": {"runState": "RUN_STATE_RUNNING"},
+    })
+
+    assert ding.main(["board", "--socket", "/test.sock", "--no-issue-lookup", "--no-head"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "NAME\tCWD\tSTATUS\tISSUE\tHEAD\tRUN"
+    rows = [line.split("\t") for line in lines[1:]]
+    assert rows == [
+        ["【#12】Codex task", str(repo), "active", "#12", "", ""],
+        ["#13 Claude task", str(repo), "waiting", "#13", "", ""],
+        ["Agy Task", str(repo), "active", "#14", "", ""],
+    ]
+    assert "thread/turns/list" not in calls
+    assert reply_reads == []
+    assert agy_lookups == ["agy:agy-1"]
+
+    calls.clear()
+    assert ding.main(["board", "--socket", "/test.sock", "--no-issue-lookup"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    rows = [line.split("\t") for line in lines[1:]]
+    assert [row[4] for row in rows] == ["Codex final reply", "Transcript reply", "Transcript reply"]
+    assert "thread/turns/list" in calls
+    assert reply_reads == ["claude-1", "agy-1"]
+
+
+def test_show_board_and_repository_roots_avoid_duplicate_git_calls(monkeypatch, tmp_path, capsys):
+    from dkitchen import config, kitchens
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    def init_repo(path: Path, remote: str) -> Path:
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+        subprocess.run(["git", "-C", str(path), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "--allow-empty", "-qm", "init"], check=True)
+        subprocess.run(["git", "-C", str(path), "remote", "add", "origin", remote], check=True)
+        return path.resolve()
+
+    repo = init_repo(tmp_path / "single", "https://github.com/org/single.git")
+    (repo / config.FILE).write_text('repo = "org/single"\n', encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(ding, "latest_runs", lambda: {})
+    monkeypatch.setattr(ding, "claude_rows", lambda *a, **kw: [])
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(lambda method, params: {"data": []}))
+
+    real_run = subprocess.run
+    git_calls = []
+
+    def spy_run(argv, *args, **kwargs):
+        if argv and argv[0] == "git":
+            git_calls.append((list(argv), kwargs.get("cwd")))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    assert ding.main(["board", "--socket", "/test.sock", "--no-issue-lookup", "--no-head"]) == 0
+    capsys.readouterr()
+    assert len(git_calls) == 1
+    assert "worktree" in git_calls[0][0]
+
+    kitchen = init_repo(tmp_path / "kitchen", "https://github.com/org/kitchen.git")
+    code = init_repo(tmp_path / "code", "https://github.com/org/code.git")
+    wt = (tmp_path / "code-wt").resolve()
+    real_run(["git", "-C", str(code), "worktree", "add", "-q", str(wt), "-b", "t1"], check=True)
+    (kitchen / config.FILE).write_text('repo = "org/kitchen"\ncode = "org/code"\n', encoding="utf-8")
+    kitchens.write({"org/code": kitchens.Entry(kitchen=kitchen, code=code)})
+
+    for where in (kitchen, wt):
+        git_calls.clear()
+        monkeypatch.chdir(where)
+        assert set(ding.repository_roots()) == {kitchen, code, wt}
+        worktree_calls = [cmd for cmd, _ in git_calls if "worktree" in cmd]
+        rev_parse_calls = [cmd for cmd, _ in git_calls if "rev-parse" in cmd]
+        assert len(worktree_calls) == 2
+        assert rev_parse_calls == []
+
+
+def test_worktrees_skips_bare_stanzas_and_propagates_timeout(monkeypatch, tmp_path):
+    bare = (tmp_path / "repo.git").resolve()
+    wt = (tmp_path / "linked").resolve()
+    porcelain = f"worktree {bare}\nbare\n\nworktree {wt}\nHEAD abcdef\nbranch refs/heads/main\n"
+    monkeypatch.setattr(
+        ding.subprocess, "run",
+        lambda argv, **kw: SimpleNamespace(returncode=0, stdout=porcelain, stderr=""),
+    )
+    assert ding.worktrees(None) == [wt]
+
+    monkeypatch.chdir(tmp_path)
+    def raise_timeout(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 10)
+    monkeypatch.setattr(ding.subprocess, "run", raise_timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        ding.repository_roots()
+
+    def raise_dubious(argv, **kw):
+        raise subprocess.CalledProcessError(128, argv, stderr="fatal: detected dubious ownership in repository")
+    monkeypatch.setattr(ding.subprocess, "run", raise_dubious)
+    with pytest.raises(subprocess.CalledProcessError):
+        ding.repository_roots()
+
+    def raise_outside(argv, **kw):
+        raise subprocess.CalledProcessError(128, argv, stderr="fatal: not a git repository (or any of the parent directories): .git")
+    monkeypatch.setattr(ding.subprocess, "run", raise_outside)
+    assert ding.repository_roots() == [tmp_path.resolve()]
+
+
+def test_queued_sends_prefilters_non_matching_lines(tmp_path, monkeypatch):
+    record = tmp_path / "sent.jsonl"
+    record.write_text("\n".join([
+        json.dumps({"event": "send_attempt", "thread_id": THREAD_ID, "sender": "orc"}),
+        json.dumps({"event": "send_result", "thread_id": OTHER_ID, "sender": "orc",
+                    "queued_submission_id": "q-other", "client_message_id": "m-other"}),
+        json.dumps({"event": "send_result", "thread_id": THREAD_ID, "sender": "orc",
+                    "outcome": "started", "client_message_id": "m-no-q"}),
+        json.dumps({"event": "send_result", "thread_id": THREAD_ID, "sender": "orc",
+                    "queued_submission_id": "q-1", "client_message_id": "m-1"}),
+    ]) + "\n", encoding="utf-8")
+    parsed = []
+    real_loads = ding.json.loads
+    monkeypatch.setattr(ding.json, "loads", lambda s, *a, **kw: parsed.append(s) or real_loads(s, *a, **kw))
+    assert ding.queued_sends(record, THREAD_ID, "orc") == {"q-1": "m-1"}
+    assert len(parsed) == 1
+
+
+def test_process_snapshot_skips_foreign_uid_cmdline_and_second_stat(tmp_path, monkeypatch):
+    monkeypatch.setattr(ding.os, "sysconf", lambda key: 100)
+    (tmp_path / "uptime").write_text("1000.00 2000.00\n")
+    own = fake_proc_entry(tmp_path, 11, ppid=1, argv=("python", "train.py"))
+    foreign = fake_proc_entry(tmp_path, 12, ppid=1, argv=("root-daemon",))
+    (foreign / "cmdline").unlink()
+
+    my_uid = ding.os.geteuid()
+    real_stat = Path.stat
+    real_read_text = Path.read_text
+    stat_reads = []
+
+    def fake_stat(self, *args, **kwargs):
+        result = real_stat(self, *args, **kwargs)
+        if self == foreign:
+            return SimpleNamespace(st_uid=my_uid + 1)
+        return result
+
+    def spy_read_text(self, *args, **kwargs):
+        if self.name == "stat":
+            stat_reads.append(self.parent.name)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+
+    processes = ding.process_snapshot(tmp_path)
+    assert set(processes) == {11, 12}
+    assert processes[11]["argv"] == ["python", "train.py"]
+    assert processes[12] == {"pid": 12, "ppid": 1, "state": "S", "age": 0, "cpu": 0, "argv": [], "uid": my_uid + 1}
+    assert stat_reads.count("11") == 2
+    assert stat_reads.count("12") == 1
+
+
