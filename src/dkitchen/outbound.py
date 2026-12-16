@@ -18,6 +18,7 @@ The ticket comment is signed by `--from ROLE`, or else by the caller's executor 
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -49,16 +50,20 @@ class Links:
 def ticket_texts(config: Config, ticket: int) -> list[str]:
     """The ticket's body and every comment body, from the kitchen repo."""
     repo = config.kitchen_repo()
-    result = call(config, "gh", "api", f"repos/{repo}/issues/{ticket}")
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or f"cannot read {repo}#{ticket}")
-    issue = json.loads(result.stdout)
+    requests = (
+        ("gh", "api", f"repos/{repo}/issues/{ticket}"),
+        ("gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{ticket}/comments?per_page=100"),
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        issue_res, comments_res = list(pool.map(lambda args: call(config, *args), requests))
+    if issue_res.returncode:
+        raise RuntimeError(issue_res.stderr.strip() or f"cannot read {repo}#{ticket}")
+    issue = json.loads(issue_res.stdout)
     if "pull_request" in issue:
         raise ValueError(f"#{ticket} is a PR, not a ticket")
-    result = call(config, "gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{ticket}/comments?per_page=100")
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or f"cannot read the comments of {repo}#{ticket}")
-    return [issue.get("body") or "", *(comment.get("body") or "" for page in json.loads(result.stdout) for comment in page)]
+    if comments_res.returncode:
+        raise RuntimeError(comments_res.stderr.strip() or f"cannot read the comments of {repo}#{ticket}")
+    return [issue.get("body") or "", *(comment.get("body") or "" for page in json.loads(comments_res.stdout) for comment in page)]
 
 
 def links(config: Config, ticket: int) -> Links:
@@ -172,10 +177,12 @@ def git(*args: str) -> str:
 
 def pushed_branch() -> str:
     """The current branch, refused unless origin has exactly its HEAD."""
-    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    lines = git("rev-parse", "HEAD", "--abbrev-ref", "HEAD").splitlines()
+    if len(lines) != 2:
+        raise RuntimeError("git rev-parse HEAD --abbrev-ref HEAD returned unexpected output")
+    head, branch = lines
     if branch == "HEAD":
         raise ValueError("HEAD is detached; check out the PR's branch first")
-    head = git("rev-parse", "HEAD")
     remote = git("ls-remote", "origin", f"refs/heads/{branch}").split("\t", 1)[0]
     if remote != head:
         raise ValueError(f"origin's {branch} is {remote[:8] or 'missing'}, not HEAD {head[:8]}; push the branch first")

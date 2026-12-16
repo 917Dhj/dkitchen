@@ -11,6 +11,7 @@ Relay and log comments carry the orchestrator signature; review comments identif
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +43,9 @@ def call(config: Config, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, cwd=config.root, text=True, capture_output=True)
 
 
+_DEFAULT_CALL = call
+
+
 def fail(message: str) -> int:
     print(f"ding: {message}", file=sys.stderr)
     return 1
@@ -62,9 +66,15 @@ def head_checks(config: Config, repo: str, sha: str, *,
     required = config.merge.required_checks if include_required else ()
     if not (required or config.merge.review_check):
         return {}
+    endpoints = ("check-runs?filter=latest&per_page=100", "status?per_page=100")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(
+            lambda endpoint: call(config, "gh", "api", "--paginate", "--slurp",
+                                  f"repos/{repo}/commits/{sha}/{endpoint}"),
+            endpoints,
+        ))
     checks = {}
-    for endpoint in ("check-runs?filter=latest&per_page=100", "status?per_page=100"):
-        result = call(config, "gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/{endpoint}")
+    for endpoint, result in zip(endpoints, results):
         if result.returncode:
             raise RuntimeError(f"cannot read required checks on {sha}: {result.stderr.strip()}")
         for page in json.loads(result.stdout):
@@ -87,10 +97,20 @@ def head_checks(config: Config, repo: str, sha: str, *,
 
 
 def default_branch(config: Config, repo: str) -> str:
-    result = call(config, "gh", "api", f"repos/{repo}")
-    if result.returncode:
-        raise RuntimeError(f"cannot read default branch: {result.stderr.strip()}")
-    branch = json.loads(result.stdout)["default_branch"]
+    if call is _DEFAULT_CALL:
+        from dkitchen import github
+        try:
+            data = github.rest_get(f"repos/{repo}", ttl=3600)
+        except github.RateLimitError:
+            raise
+        except RuntimeError as error:
+            raise RuntimeError(f"cannot read default branch: {error}") from error
+        branch = data["default_branch"]
+    else:
+        result = call(config, "gh", "api", f"repos/{repo}")
+        if result.returncode:
+            raise RuntimeError(f"cannot read default branch: {result.stderr.strip()}")
+        branch = json.loads(result.stdout)["default_branch"]
     if not isinstance(branch, str) or not branch:
         raise ValueError("repository has no default branch")
     return branch
@@ -257,7 +277,8 @@ def _check_hold_and_rulings(config: Config, repo: str, pr: dict, reviewed_at: st
         return f"{ticket_repo}#{ticket}" if cross_repo or not _same_repo(ticket_repo, repo) else f"#{ticket}"
 
     if hold_label:
-        for ticket_repo, ticket in tickets:
+        def check_hold(item: tuple[str, int]) -> str | None:
+            ticket_repo, ticket = item
             label = ticket_label(ticket_repo, ticket)
             try:
                 issue_res = call(config, "gh", "api", f"repos/{ticket_repo}/issues/{ticket}")
@@ -271,6 +292,16 @@ def _check_hold_and_rulings(config: Config, repo: str, pr: dict, reviewed_at: st
                 return f"cannot read linked ticket {label} to check {hold_label!r} label: {error}; merge refused"
             if _has_hold_label(issue_data.get("labels"), hold_label):
                 return f"linked ticket {label} carries hold label {hold_label!r}; remove it before merging"
+            return None
+
+        if len(tickets) == 1:
+            if refusal := check_hold(tickets[0]):
+                return refusal
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(tickets))) as pool:
+                for refusal in pool.map(check_hold, tickets):
+                    if refusal:
+                        return refusal
 
     if not ack_ruling:
         if not config.merge.review_check:
@@ -280,10 +311,12 @@ def _check_hold_and_rulings(config: Config, repo: str, pr: dict, reviewed_at: st
                   file=sys.stderr)
         else:
             from dkitchen import rule
-            for ticket_repo, ticket in tickets:
+
+            def check_rulings(item: tuple[str, int]) -> str | None:
+                ticket_repo, ticket = item
                 label = ticket_label(ticket_repo, ticket)
                 try:
-                    comments = rule.comments_of(config, ticket_repo, ticket)
+                    comments = rule.comments_of(config, ticket_repo, ticket, since=reviewed_at)
                     if not isinstance(comments, list):
                         raise TypeError(f"expected JSON list, got {type(comments).__name__}")
                 except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
@@ -300,6 +333,16 @@ def _check_hold_and_rulings(config: Config, repo: str, pr: dict, reviewed_at: st
                     )
                     return (f"linked ticket {label} has {len(post_rulings)} post-review actionable ruling(s) after "
                             f"{reviewed_at}:\n{summary}\nVerify they are addressed, then rerun with --ack-ruling")
+                return None
+
+            if len(tickets) == 1:
+                if refusal := check_rulings(tickets[0]):
+                    return refusal
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(tickets))) as pool:
+                    for refusal in pool.map(check_rulings, tickets):
+                        if refusal:
+                            return refusal
     return None
 
 

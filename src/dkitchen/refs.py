@@ -2,6 +2,7 @@
 numbers, PR links, and comment links against GitHub."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -21,24 +22,41 @@ IDENTIFIER = re.compile(r"^[A-Za-z_][\w.]{3,}$")
 URL = re.compile(r"https?://\S+")
 LINK = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/(issues|pull)/(\d+)(?:#([\w-]+))?")
 TICKET = re.compile(r"(?<![A-Za-z0-9_/&.-])(?:([\w.-]+/[\w.-]+)#|(?i:(PR)\s*)?#)(\d+)\b")
+COMMENT_ANCHOR = re.compile(r"(issuecomment|discussion_r|pullrequestreview)-?(\d+)")
 KINDS = ("file:line", "sha256", "ticket", "PR", "PR link", "ticket link", "comment link")
 
 
 def github_api(path: str) -> dict | None:
     """A GitHub API record, or None when it does not exist; raises when GitHub cannot be asked."""
-    result = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
-    if result.returncode:
-        if "Not Found" in result.stderr or "HTTP 404" in result.stderr or "HTTP 410" in result.stderr:
+    from dkitchen import github
+
+    try:
+        return github.rest_get(path, ttl=60)
+    except RuntimeError as error:
+        if isinstance(error, github.RateLimitError):
+            raise
+        text = str(error)
+        if "Not Found" in text or "HTTP 404" in text or "HTTP 410" in text:
             return None
-        raise RuntimeError(result.stderr.strip() or f"gh api {path} failed")
-    return json.loads(result.stdout)
+        raise
+
+
+def _comment_path(repo: str, number: int, anchor: str) -> tuple[str, str] | None:
+    found = COMMENT_ANCHOR.fullmatch(anchor)
+    if found is None:
+        return None
+    style, ident = found.groups()
+    path = {"issuecomment": f"repos/{repo}/issues/comments/{ident}",
+            "discussion_r": f"repos/{repo}/pulls/comments/{ident}",
+            "pullrequestreview": f"repos/{repo}/pulls/{number}/reviews/{ident}"}[style]
+    return style, path
 
 
 class GitHub:
     """Looks up tickets, PRs, and comments once each; `api` is github_api unless a test passes another."""
 
     def __init__(self, repo: str | None, api=github_api, default=None) -> None:
-        self.api, self.cache, self._repo, self.default = api, {}, repo, default
+        self.api, self.cache, self._errors, self._repo, self.default = api, {}, {}, repo, default
 
     @property
     def repo(self) -> str | None:
@@ -48,9 +66,30 @@ class GitHub:
         return self._repo
 
     def get(self, path: str) -> dict | None:
-        if path not in self.cache:
-            self.cache[path] = self.api(path)
+        if path in self.cache:
+            return self.cache[path]
+        if path in self._errors:
+            raise self._errors[path]
+        self.cache[path] = self.api(path)
         return self.cache[path]
+
+    def prefetch(self, paths: list[str]) -> None:
+        pending = [path for path in dict.fromkeys(paths) if path not in self.cache and path not in self._errors]
+        if len(pending) <= 1:
+            return
+
+        def fetch(path: str) -> tuple[str, bool, object]:
+            try:
+                return path, True, self.api(path)
+            except (LookupError, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+                return path, False, error
+
+        with ThreadPoolExecutor(max_workers=min(4, len(pending))) as pool:
+            for path, ok, value in pool.map(fetch, pending):
+                if ok:
+                    self.cache[path] = value
+                else:
+                    self._errors[path] = value
 
     def problem(self, kind: str, repo: str, number: int, anchor: str | None = None) -> str | None:
         """Why the reference is wrong, or None when it is right."""
@@ -64,13 +103,10 @@ class GitHub:
             return f"{repo}#{number} is a PR; its link is /pull/{number}"
         if anchor is None:
             return None
-        found = re.fullmatch(r"(issuecomment|discussion_r|pullrequestreview)-?(\d+)", anchor)
-        if found is None:
+        resolved = _comment_path(repo, number, anchor)
+        if resolved is None:
             raise LookupError(f"link anchor #{anchor} is not a comment")
-        style, ident = found.groups()
-        path = {"issuecomment": f"repos/{repo}/issues/comments/{ident}",
-                "discussion_r": f"repos/{repo}/pulls/comments/{ident}",
-                "pullrequestreview": f"repos/{repo}/pulls/{number}/reviews/{ident}"}[style]
+        style, path = resolved
         comment = self.get(path)
         if comment is None:
             return f"comment {anchor} does not exist"
@@ -90,6 +126,40 @@ class Source:
         command = ["git", "-C", str(root), "ls-files"] if root else [*self.git, "ls-tree", "-r", "--name-only", ref]
         listing = subprocess.run(command, capture_output=True, text=True)
         self.names = listing.stdout.split("\n") if listing.returncode == 0 else []
+        self._bytes_cache: dict[str, bytes] = {}
+        self._lines_cache: dict[str, list[str]] = {}
+        self._batch: subprocess.Popen[bytes] | None = None
+
+    def close(self) -> None:
+        proc, self._batch = self._batch, None
+        if proc is None:
+            return
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def __enter__(self) -> Source:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def resolve(self, name: str) -> str | None:
         """The one tracked path that is `name` or ends with `/name`; None when absent or ambiguous."""
@@ -98,10 +168,73 @@ class Source:
         matches = [n for n in self.names if n.endswith("/" + name)]
         return matches[0] if len(matches) == 1 else None
 
+    def _read_batch(self, spec: str) -> bytes | None:
+        if self._batch is None or self._batch.poll() is not None:
+            self.close()
+            try:
+                self._batch = subprocess.Popen(
+                    [*self.git, "cat-file", "--batch"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except OSError:
+                return None
+        proc = self._batch
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(f"{spec}\n".encode("utf-8"))
+            proc.stdin.flush()
+            header = proc.stdout.readline()
+        except OSError:
+            self.close()
+            return None
+        if not header:
+            self.close()
+            return None
+        line = header.rstrip(b"\r\n")
+        if line.endswith(b" missing"):
+            raise subprocess.CalledProcessError(
+                128, [*self.git, "cat-file", "--batch"], stderr=line.decode("utf-8", "replace")
+            )
+        parts = line.split(b" ")
+        if len(parts) != 3 or parts[1] not in (b"blob", b"tree", b"commit", b"tag") or not parts[2].isdigit():
+            self.close()
+            return None
+        obj_type, size = parts[1], int(parts[2])
+        try:
+            data = proc.stdout.read(size)
+            trailing = proc.stdout.read(1)
+        except OSError:
+            self.close()
+            return None
+        if len(data) != size or trailing != b"\n":
+            self.close()
+            return None
+        if obj_type != b"blob":
+            return None
+        return data
+
     def read(self, path: str) -> bytes:
+        cached = self._bytes_cache.get(path)
+        if cached is not None:
+            return cached
         if self.root:
-            return (self.root / path).read_bytes()
-        return subprocess.run([*self.git, "show", f"{self.ref}:{path}"], capture_output=True, check=True).stdout
+            data = (self.root / path).read_bytes()
+        else:
+            spec = f"{self.ref}:{path}"
+            data = self._read_batch(spec) if "\n" not in spec and "\r" not in spec else None
+            if data is None:
+                data = subprocess.run([*self.git, "show", spec], capture_output=True, check=True).stdout
+        self._bytes_cache[path] = data
+        return data
+
+    def lines(self, path: str) -> list[str]:
+        cached = self._lines_cache.get(path)
+        if cached is None:
+            cached = self.read(path).decode("utf-8", "replace").splitlines()
+            self._lines_cache[path] = cached
+        return cached
 
 
 def names_by_reference(line: str, spans: list[re.Match[str]]) -> dict[int, list[str]]:
@@ -138,9 +271,7 @@ def bare_references(line: str, spans: list[re.Match[str]]) -> list[re.Match[str]
             and (m.start() == 0 or not re.match(r"[\w./\-]", line[m.start() - 1]))]
 
 
-def check_github(number: int, line: str, github: GitHub | None, counts: dict[str, int],
-                 findings: list[str], notes: list[str]) -> int:
-    """Check the line's ticket numbers, PR numbers, and GitHub links; return how many were checked."""
+def _github_references(line: str) -> list[tuple[str, str | None, int, str | None, str]]:
     references = []
     for match in LINK.finditer(line):
         repo, place, ticket, anchor = match.groups()
@@ -150,6 +281,13 @@ def check_github(number: int, line: str, github: GitHub | None, counts: dict[str
     for match in TICKET.finditer(masked):
         repo, pr, ticket = match.groups()
         references.append(("PR" if pr else "ticket", repo, int(ticket), None, match.group(0)))
+    return references
+
+
+def check_github(number: int, line: str, github: GitHub | None, counts: dict[str, int],
+                 findings: list[str], notes: list[str]) -> int:
+    """Check the line's ticket numbers, PR numbers, and GitHub links; return how many were checked."""
+    references = _github_references(line)
     checked = 0
     for kind, repo, ticket, anchor, text in references:
         repo = repo or (github.repo if github else None)
@@ -175,45 +313,64 @@ def check(draft: str, source: Source, tolerance: int, github: GitHub | None = No
     given, collects the checked references by kind. Without github, ticket and link references are not read."""
     findings, notes, checked = [], [], 0
     counts = {} if counts is None else counts
-    for number, line in enumerate(draft.split("\n"), 1):
-        spans = list(SPAN.finditer(line))
-        names = names_by_reference(line, spans)
-        located = [(index, REF.fullmatch(span.group(1))) for index, span in enumerate(spans)]
-        located += [(None, match) for match in bare_references(line, spans)]
-        for index, match in located:
-            if not match:
-                continue
-            name, first, last = match.groups()
-            path = source.resolve(name)
-            if path is None:
-                notes.append(f"line {number} `{name}:{first}`: no such file, or several files share the name; not checked")
-                continue
-            checked += 1
-            counts["file:line"] = counts.get("file:line", 0) + 1
-            lines = source.read(path).decode("utf-8", "replace").splitlines()
-            start, end = int(first), int(last or first)
-            if not 1 <= start <= end <= len(lines):
-                findings.append(f"line {number} `{name}:{first}`: beyond the end of the file ({len(lines)} lines)")
-                continue
-            window = "\n".join(lines[max(start - 1 - tolerance, 0):end + tolerance])
-            findings.extend(f"line {number} `{name}:{first}`: `{word}` is not on the cited line, which reads "
-                            f"{truncate(lines[start - 1].strip(), 80)!r}"
-                            for word in names.get(index, [])
-                            if word not in window and word != enclosing_definition(lines, start))
-        for match in SHA.finditer(line):
-            cited = [p for p in (m.group(1) for m in spans if m.end() <= match.start()) if PATH.match(p)]
-            path = source.resolve(cited[-1]) if cited else None
-            if path is None:
-                notes.append(f"line {number} sha256 `{match.group(1)}`: no file path found before it; not checked "
-                             "(add --root for files outside git)")
-                continue
-            checked += 1
-            counts["sha256"] = counts.get("sha256", 0) + 1
-            digest = hashlib.sha256(source.read(path)).hexdigest()
-            prefix, suffix = match.group(1).lower(), (match.group(2) or "").lower()
-            if not digest.startswith(prefix) or not digest.endswith(suffix):
-                findings.append(f"line {number} `{path}` has sha256 {digest[:8]}…{digest[-4:]}, the draft says {match.group(0)}")
-        checked += check_github(number, line, github, counts, findings, notes)
+    raw_lines = draft.split("\n")
+    if isinstance(github, GitHub):
+        paths: list[str] = []
+        for line in raw_lines:
+            for _, ref_repo, ticket, anchor, _ in _github_references(line):
+                resolved_repo = ref_repo or github.repo
+                if resolved_repo is None:
+                    continue
+                paths.append(f"repos/{resolved_repo}/issues/{ticket}")
+                if anchor is not None:
+                    comment = _comment_path(resolved_repo, ticket, anchor)
+                    if comment is not None:
+                        paths.append(comment[1])
+        github.prefetch(paths)
+    try:
+        for number, line in enumerate(raw_lines, 1):
+            spans = list(SPAN.finditer(line))
+            names = names_by_reference(line, spans)
+            located = [(index, REF.fullmatch(span.group(1))) for index, span in enumerate(spans)]
+            located += [(None, match) for match in bare_references(line, spans)]
+            for index, match in located:
+                if not match:
+                    continue
+                name, first, last = match.groups()
+                path = source.resolve(name)
+                if path is None:
+                    notes.append(f"line {number} `{name}:{first}`: no such file, or several files share the name; not checked")
+                    continue
+                checked += 1
+                counts["file:line"] = counts.get("file:line", 0) + 1
+                lines = source.lines(path)
+                start, end = int(first), int(last or first)
+                if not 1 <= start <= end <= len(lines):
+                    findings.append(f"line {number} `{name}:{first}`: beyond the end of the file ({len(lines)} lines)")
+                    continue
+                window = "\n".join(lines[max(start - 1 - tolerance, 0):end + tolerance])
+                findings.extend(f"line {number} `{name}:{first}`: `{word}` is not on the cited line, which reads "
+                                f"{truncate(lines[start - 1].strip(), 80)!r}"
+                                for word in names.get(index, [])
+                                if word not in window and word != enclosing_definition(lines, start))
+            for match in SHA.finditer(line):
+                cited = [p for p in (m.group(1) for m in spans if m.end() <= match.start()) if PATH.match(p)]
+                path = source.resolve(cited[-1]) if cited else None
+                if path is None:
+                    notes.append(f"line {number} sha256 `{match.group(1)}`: no file path found before it; not checked "
+                                 "(add --root for files outside git)")
+                    continue
+                checked += 1
+                counts["sha256"] = counts.get("sha256", 0) + 1
+                digest = hashlib.sha256(source.read(path)).hexdigest()
+                prefix, suffix = match.group(1).lower(), (match.group(2) or "").lower()
+                if not digest.startswith(prefix) or not digest.endswith(suffix):
+                    findings.append(f"line {number} `{path}` has sha256 {digest[:8]}…{digest[-4:]}, the draft says {match.group(0)}")
+            checked += check_github(number, line, github, counts, findings, notes)
+    finally:
+        close = getattr(source, "close", None)
+        if close is not None:
+            close()
     return findings, notes, checked
 
 
@@ -273,4 +430,5 @@ def check_refs(args, emit_json: bool = True) -> int:
     except (OSError, ValueError) as error:
         print(f"ding: {error}", file=sys.stderr)
         return 2
-    return max(report(path, args, source, github, len(drafts) > 1, emit_json) for path in drafts)
+    with source:
+        return max(report(path, args, source, github, len(drafts) > 1, emit_json) for path in drafts)
