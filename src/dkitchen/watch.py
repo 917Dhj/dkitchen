@@ -192,8 +192,27 @@ def outside_comments(config: Config, since: str) -> list[tuple[str, str, bool]]:
 
     They wake the orchestrator; they never count as the user's words, even when they come from the user's login."""
     code, me = config.code_repo(), viewer()
+    _prefetch_gh_paths([
+        f"repos/{code}/issues/comments?sort=updated&direction=desc&per_page=100&page=1",
+        f"repos/{code}/pulls/comments?sort=updated&direction=desc&per_page=100&page=1",
+    ])
     items = newer(f"repos/{code}/issues/comments?sort=updated&direction=desc", "updated_at", since)
     items += newer(f"repos/{code}/pulls/comments?sort=updated&direction=desc", "updated_at", since)
+    shared = RECENT.get()
+    if shared is not None:
+        author_paths = []
+        seen_numbers: set[int] = set()
+        for comment in items:
+            if (comment.get("user") or {}).get("login", "") == me:
+                continue
+            number = issue_number(comment.get("issue_url") or comment.get("pull_request_url"))
+            if number in seen_numbers or ("author", code, number) in shared:
+                continue
+            seen_numbers.add(number)
+            entry = github.read_cache(f"issue-author:{code}#{number}", ttl=ISSUE_AUTHOR_TTL)
+            if entry is None or not entry.fresh or not isinstance(entry.body, str) or not entry.body:
+                author_paths.append(f"repos/{code}/issues/{number}")
+        _prefetch_gh_paths(author_paths)
     found = []
     for comment in items:
         author = (comment.get("user") or {}).get("login", "")
@@ -433,6 +452,20 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
             skip: set[int], role: str | None = None) -> list[tuple[str, str, bool]]:
     """(time, line, wakes) for every item after the given times; comment and PR times use `since`."""
     awaiting = config.labels.awaiting_user
+    if role is None:
+        prefetch = [
+            f"repos/{repo}/issues?state=open&labels={awaiting}&per_page=100",
+            f"repos/{repo}/issues/comments?sort=updated&direction=desc&per_page=100&page=1",
+            f"repos/{repo}/issues/events?per_page=100&page=1",
+            f"repos/{repo}/pulls?state=all&sort=created&direction=desc&per_page=100&page=1",
+        ]
+        if config.split:
+            code = config.code_repo()
+            prefetch += [
+                f"repos/{code}/issues/comments?sort=updated&direction=desc&per_page=100&page=1",
+                f"repos/{code}/pulls/comments?sort=updated&direction=desc&per_page=100&page=1",
+            ]
+        _prefetch_gh_paths(prefetch)
     waiting = ({issue["number"] for issue in gh_cached(f"repos/{repo}/issues?state=open&labels={awaiting}&per_page=100")}
                if role is None else set())
     verifier, user, executor = config.roles.verifier, config.roles.user, config.roles.executor
@@ -493,33 +526,44 @@ def board_running(output: str, sessions: Sessions = Sessions(), repo: str = "") 
 
 def board_output(checkout: Path) -> str:
     # The ISSUE column is filled only for sessions of the repository in the current directory.
-    result = subprocess.run([sys.executable, "-m", "dkitchen.ding", "board", "--no-issue-lookup"],
-                            capture_output=True, text=True,
-                            timeout=120, cwd=checkout)
-    if result.returncode:
-        raise RuntimeError(f"ding board failed: {truncate(result.stderr.strip(), 200)}")
-    return result.stdout
+    def fetch() -> str:
+        result = subprocess.run([sys.executable, "-m", "dkitchen.ding", "board", "--no-issue-lookup", "--no-head"],
+                                capture_output=True, text=True,
+                                timeout=120, cwd=checkout)
+        if result.returncode:
+            raise RuntimeError(f"ding board failed: {truncate(result.stderr.strip(), 200)}")
+        return result.stdout
+
+    return _cached(("board", str(checkout)), fetch)
+
+
+def _board_output(checkout: Path) -> str:
+    return _cached(("board", str(checkout)), lambda: board_output(checkout))
 
 
 def running_issues(checkout: Path, sessions: Sessions = Sessions(), repo: str = "") -> set[int]:
-    return board_running(board_output(checkout), sessions, repo)
+    return board_running(_board_output(checkout), sessions, repo)
+
+
+def _main_checkout(path: Path) -> Path | None:
+    def resolve() -> Path | None:
+        try:
+            return kitchens.main_checkout(path).resolve()
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return None
+
+    return _cached(("main_checkout", str(path)), resolve)
 
 
 def own_run(run: dict, config: Config) -> bool:
     """Whether a registered run started in this kitchen's checkout or its code checkout, or a worktree of either."""
-    try:
-        checkout = kitchens.main_checkout(Path(run["cwd"])).resolve()
-    except (ValueError, OSError, subprocess.SubprocessError):
+    checkout = _main_checkout(Path(run["cwd"]))
+    if checkout is None:
         return False
     for root in (config.root, config.code_root):
         if root is None:
             continue
-        try:
-            if checkout == kitchens.main_checkout(root).resolve():
-                return True
-        except (ValueError, OSError, subprocess.SubprocessError):
-            pass
-        if checkout == root.resolve():
+        if checkout == _main_checkout(root) or checkout == root.resolve():
             return True
     return False
 
@@ -579,13 +623,20 @@ def tmux_issues(panes: str, config: Config, repo: str = "") -> set[int]:
 
 def tmux_panes() -> str:
     """`tmux list-panes` for all sessions; empty when no tmux server is running."""
-    try:
-        result = subprocess.run(["tmux", "list-panes", "-a", "-F",
-                                 "#{session_name}|#{pane_dead}|#{pane_current_command}|#{pane_pid}"],
-                                capture_output=True, text=True, timeout=30)
-    except FileNotFoundError:
-        return ""
-    return result.stdout if result.returncode == 0 else ""
+    def fetch() -> str:
+        try:
+            result = subprocess.run(["tmux", "list-panes", "-a", "-F",
+                                     "#{session_name}|#{pane_dead}|#{pane_current_command}|#{pane_pid}"],
+                                    capture_output=True, text=True, timeout=30)
+        except FileNotFoundError:
+            return ""
+        return result.stdout if result.returncode == 0 else ""
+
+    return _cached(("tmux",), fetch)
+
+
+def _tmux_panes() -> str:
+    return _cached(("tmux",), tmux_panes)
 
 
 def open_issues(repo: str) -> list[dict]:
@@ -613,6 +664,20 @@ def open_issue(repo: str, number: int) -> dict | None:
         return next((issue for issue in shared[key] if issue["number"] == number), None)
     issue = issue_info(repo, number)
     return issue if issue.get("state") == "open" else None
+
+
+def _prefetch_gh_paths(paths: list[str]) -> None:
+    """Populate `RECENT` for independent GET paths concurrently; no-op outside `poll_scope()`."""
+    shared = RECENT.get()
+    if shared is None:
+        return
+    pending = list(dict.fromkeys(path for path in paths if ("gh", path) not in shared))
+    if len(pending) <= 1:
+        return
+    with ThreadPoolExecutor(max_workers=min(COMMENT_PREFETCH_WORKERS, len(pending))) as pool:
+        futures = [pool.submit(copy_context().run, gh, path) for path in pending]
+        for path, future in zip(pending, futures):
+            shared[("gh", path)] = future.result()
 
 
 def _prefetch_comment_pages(repo: str, requests: list[tuple[dict, int]]) -> None:
@@ -741,6 +806,26 @@ def finished_prs(waiting: str, ticket: int, config: Config, repo: str,
     numbers = sorted(named_prs(waiting, repo))
     if not numbers:
         return set(), ""
+    missing = [number for number in numbers if number not in cache]
+    if len(missing) > 1 and RECENT.get() is not None:
+        shared = RECENT.get()
+        to_fetch = [number for number in missing if ("gh", f"repos/{repo}/pulls/{number}") not in shared]
+        if len(to_fetch) > 1:
+            def _fetch_pr(num: int) -> tuple[dict, bool]:
+                try:
+                    return gh(f"repos/{repo}/pulls/{num}"), True
+                except RuntimeError as error:
+                    if isinstance(error, github.RateLimitError) or "404" not in str(error):
+                        raise
+                    return {"state": "open"}, False
+
+            with ThreadPoolExecutor(max_workers=min(COMMENT_PREFETCH_WORKERS, len(to_fetch))) as pool:
+                futures = [pool.submit(copy_context().run, _fetch_pr, num) for num in to_fetch]
+                for num, future in zip(to_fetch, futures):
+                    payload, ok = future.result()
+                    cache[num] = payload
+                    if ok:
+                        shared[("gh", f"repos/{repo}/pulls/{num}")] = payload
     for number in numbers:
         if number not in cache:
             try:
@@ -970,9 +1055,10 @@ def unrouted_waits(config: Config, repo: str, checkout: Path, reported: set[int]
         return []
     cutoff = stamp(datetime.now(timezone.utc) - timedelta(minutes=config.watch.unrouted_wait_minutes))
     candidates = []
-    for issue in open_issues(repo):
-        if "pull_request" in issue or issue["number"] in skip or not issue["comments"]:
-            continue
+    issues = [issue for issue in open_issues(repo)
+              if "pull_request" not in issue and issue["number"] not in skip and issue["comments"]]
+    _prefetch_comment_pages(repo, [(issue, (issue["comments"] + 99) // 100) for issue in issues])
+    for issue in issues:
         latest = None
         for comment in comments_backwards(repo, issue):
             latest = latest or comment
@@ -986,7 +1072,7 @@ def unrouted_waits(config: Config, repo: str, checkout: Path, reported: set[int]
                             comment.get("updated_at", comment["created_at"])) < cutoff):
                 candidates.append((issue, comment))
             break
-    running = running_issues(checkout, config.sessions, repo) | tmux_issues(tmux_panes(), config, repo) if candidates else set()
+    running = running_issues(checkout, config.sessions, repo) | tmux_issues(_tmux_panes(), config, repo) if candidates else set()
     return [(comment["created_at"], f"#{issue['number']} unrouted wait for over "
              f"{config.watch.unrouted_wait_minutes:g} minutes, with no running ding run or tmux job: "
              f"{summary(comment['body'], config)} {comment['html_url']}", comment["id"])
@@ -1026,10 +1112,10 @@ def stalled(config: Config, repo: str, checkout: Path, hours: float, skip: set[i
                   if "pull_request" not in issue and issue["number"] not in skip
                   and issue["updated_at"] < done_cutoff
                   and not any(label["name"] == config.labels.awaiting_user for label in issue.get("labels", []))]
-    running = running_issues(checkout, config.sessions, repo) | tmux_issues(tmux_panes(), config, repo) if candidates else set()
-    for issue in candidates:
-        if issue["number"] in running:
-            continue
+    running = running_issues(checkout, config.sessions, repo) | tmux_issues(_tmux_panes(), config, repo) if candidates else set()
+    targets = [issue for issue in candidates if issue["number"] not in running]
+    _prefetch_comment_pages(repo, [(issue, (issue["comments"] + 99) // 100) for issue in targets if issue.get("comments")])
+    for issue in targets:
         has_done_label = any(label["name"] in done_labels for label in issue.get("labels", []))
         last = (next((comment for comment in comments_backwards(repo, issue)
                       if signer(comment["body"], config) == config.roles.executor), None)
@@ -1110,11 +1196,11 @@ def stale(config: Config, repo: str, checkout: Path, hours: float, reported: set
                   if "pull_request" not in issue and issue["number"] not in skip and issue["comments"]
                   and issue["updated_at"] < cutoff
                   and not any(label["name"] == config.labels.awaiting_user for label in issue["labels"])]
-    running = running_issues(checkout, config.sessions, repo) | tmux_issues(tmux_panes(), config, repo) if candidates else set()
+    running = running_issues(checkout, config.sessions, repo) | tmux_issues(_tmux_panes(), config, repo) if candidates else set()
+    targets = [issue for issue in candidates if issue["number"] not in running]
+    _prefetch_comment_pages(repo, [(issue, (issue["comments"] + 99) // 100) for issue in targets])
     found = []
-    for issue in candidates:
-        if issue["number"] in running:
-            continue
+    for issue in targets:
         last = next(comments_backwards(repo, issue), None)
         if (last is not None and last["id"] not in reported
                 and signer(last["body"], config) == config.roles.executor
@@ -1136,7 +1222,7 @@ def idle(config: Config, repo: str, checkout: Path, observed: dict, reported: se
               and not any(label["name"] == config.labels.awaiting_user for label in issue["labels"])]
     if not issues:
         return [], {}
-    output = board_output(checkout)
+    output = _board_output(checkout)
     sessions = {}
     for line in output.splitlines()[1:]:
         if not line.strip():
@@ -1145,14 +1231,15 @@ def idle(config: Config, repo: str, checkout: Path, observed: dict, reported: se
         if len(cells) >= 6:
             for number in board_tickets(cells, config.sessions, repo):
                 sessions.setdefault(number, []).append(cells[2])
-    running = board_running(output, config.sessions, repo) | tmux_issues(tmux_panes(), config, repo)
+    running = board_running(output, config.sessions, repo) | tmux_issues(_tmux_panes(), config, repo)
+    targets = [issue for issue in issues
+               if not (issue["number"] in running or not sessions.get(issue["number"])
+                       or any(status not in {"idle", "notLoaded"} for status in sessions[issue["number"]]))]
+    _prefetch_comment_pages(repo, [(issue, (issue["comments"] + 99) // 100) for issue in targets])
     moment = datetime.now(timezone.utc)
     found, pending = [], {}
-    for issue in issues:
+    for issue in targets:
         number = issue["number"]
-        if (number in running or not sessions.get(number)
-                or any(status not in {"idle", "notLoaded"} for status in sessions[number])):
-            continue
         last = next((comment for comment in comments_backwards(repo, issue)
                      if signer(comment["body"], config) == config.roles.executor), None)
         if (last is None or last["id"] in reported
@@ -1264,9 +1351,10 @@ def waiting_tickets(waiting: str) -> set[int]:
 def waiters(config: Config, repo: str, targets: set[int], skip: set[int]) -> list[tuple[int, int]]:
     """(waiting ticket, awaited ticket) for open tickets whose latest executor status waits on one of `targets`."""
     found = []
-    for issue in open_issues(repo):
-        if "pull_request" in issue or issue["number"] in skip or not issue["comments"]:
-            continue
+    candidates = [issue for issue in open_issues(repo)
+                  if "pull_request" not in issue and issue["number"] not in skip and issue["comments"]]
+    _prefetch_comment_pages(repo, [(issue, (issue["comments"] + 99) // 100) for issue in candidates])
+    for issue in candidates:
         last = next((comment for comment in comments_backwards(repo, issue)
                      if signer(comment["body"], config) == config.roles.executor), None)
         if last is None:
@@ -1362,14 +1450,14 @@ def live_runs(runs: list[dict], config: Config) -> list[dict]:
     from dkitchen import ding
     alive = []
     for run in runs:
-        if not own_run(run, config):
-            continue
         try:
             os.kill(run["pid"], 0)
         except ProcessLookupError:
             continue
         except PermissionError:
             pass
+        if not own_run(run, config):
+            continue
         if ding.run_state(run) == "running":
             alive.append(run)
     return alive
