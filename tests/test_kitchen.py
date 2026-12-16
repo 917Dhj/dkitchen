@@ -7999,18 +7999,14 @@ def test_board_output_and_tmux_panes_cache_within_poll_scope_and_pass_no_head(id
 def test_collect_and_stale_prefetch_populate_recent_and_preserve_order(tmp_path, monkeypatch):
     import threading
     cfg = config.Config(root=tmp_path, repo="o/r")
-    seen_threads: dict[str, int] = {}
-    lock = threading.Lock()
-    barrier = threading.Barrier(2, timeout=2.0)
+    collect_barrier = threading.Barrier(2, timeout=2.0)
+    stale_barrier = threading.Barrier(2, timeout=2.0)
 
     def fake_gh(path):
-        with lock:
-            seen_threads[path] = threading.get_ident()
         if "/issues/comments?" in path or "/issues/events?" in path:
-            try:
-                barrier.wait()
-            except threading.BrokenBarrierError:
-                pass
+            collect_barrier.wait()
+        if "/issues/2/comments?" in path or "/issues/3/comments?" in path:
+            stale_barrier.wait()
         if "/issues?state=open&labels=" in path:
             return []
         if "/issues/comments?" in path:
@@ -8049,4 +8045,22 @@ def test_collect_and_stale_prefetch_populate_recent_and_preserve_order(tmp_path,
 
     assert len(found) == 1 and "#2 User comment" in found[0][1]
     assert [item[2] for item in stale_found] == [21, 31]
-    assert len(set(seen_threads.values())) >= 2
+
+
+def test_prefetch_prioritizes_rate_limit_error_over_generic_error(monkeypatch):
+    from dkitchen import github
+
+    def fake_gh(path):
+        if path.endswith("p1") or "/issues/1/" in path:
+            raise RuntimeError("generic failure")
+        raise github.RateLimitError("core", 9999999999.0, 0, 5000, "rate limited")
+
+    monkeypatch.setattr(watch, "gh", fake_gh)
+    monkeypatch.setattr(github, "cached_issue_comments_page", lambda *a: None)
+
+    with watch.poll_scope():
+        with pytest.raises(github.RateLimitError):
+            watch._prefetch_gh_paths(["repos/o/r/p1", "repos/o/r/p2"])
+    with watch.poll_scope():
+        with pytest.raises(github.RateLimitError):
+            watch._prefetch_comment_pages("o/r", [({"number": 1, "updated_at": ""}, 1), ({"number": 2, "updated_at": ""}, 1)])

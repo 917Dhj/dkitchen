@@ -453,17 +453,21 @@ def cached_rate_limit(resource: str = "core") -> RateLimit | None:
     )
 
 
+_RATE_LIMIT_LOCK = threading.Lock()
+
+
 def record_rate_limit(limit: RateLimit) -> None:
-    existing = cached_rate_limit(limit.resource)
-    if existing is not None:
-        if existing.updated_at > limit.updated_at:
+    with _RATE_LIMIT_LOCK:
+        existing = cached_rate_limit(limit.resource)
+        if existing is not None:
+            if existing.updated_at > limit.updated_at:
+                return
+            if existing.reset_at == limit.reset_at and existing.remaining < limit.remaining:
+                return
+        try:
+            _atomic_write_json(_rate_limit_path(limit.resource), asdict(limit))
+        except OSError:
             return
-        if existing.reset_at == limit.reset_at and existing.remaining < limit.remaining:
-            return
-    try:
-        _atomic_write_json(_rate_limit_path(limit.resource), asdict(limit))
-    except OSError:
-        return
 
 
 def format_rate_limit_summary(now: float | None = None) -> str | None:

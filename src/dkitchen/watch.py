@@ -666,18 +666,38 @@ def open_issue(repo: str, number: int) -> dict | None:
     return issue if issue.get("state") == "open" else None
 
 
+def _fetch_into_recent(shared: dict, pending: list[str]) -> None:
+    if len(pending) <= 1:
+        return
+    first_error: Exception | None = None
+    rate_limit_error: github.RateLimitError | None = None
+    results: list[tuple[str, object]] = []
+    with ThreadPoolExecutor(max_workers=min(COMMENT_PREFETCH_WORKERS, len(pending))) as pool:
+        futures = [pool.submit(copy_context().run, gh, path) for path in pending]
+        for path, future in zip(pending, futures):
+            try:
+                results.append((path, future.result()))
+            except github.RateLimitError as exc:
+                if rate_limit_error is None:
+                    rate_limit_error = exc
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+    for path, value in results:
+        shared[("gh", path)] = value
+    if rate_limit_error is not None:
+        raise rate_limit_error
+    if first_error is not None:
+        raise first_error
+
+
 def _prefetch_gh_paths(paths: list[str]) -> None:
     """Populate `RECENT` for independent GET paths concurrently; no-op outside `poll_scope()`."""
     shared = RECENT.get()
     if shared is None:
         return
     pending = list(dict.fromkeys(path for path in paths if ("gh", path) not in shared))
-    if len(pending) <= 1:
-        return
-    with ThreadPoolExecutor(max_workers=min(COMMENT_PREFETCH_WORKERS, len(pending))) as pool:
-        futures = [pool.submit(copy_context().run, gh, path) for path in pending]
-        for path, future in zip(pending, futures):
-            shared[("gh", path)] = future.result()
+    _fetch_into_recent(shared, pending)
 
 
 def _prefetch_comment_pages(repo: str, requests: list[tuple[dict, int]]) -> None:
@@ -700,12 +720,7 @@ def _prefetch_comment_pages(repo: str, requests: list[tuple[dict, int]]) -> None
             shared[key] = cached
         else:
             pending.append(path)
-    if len(pending) <= 1:
-        return
-    with ThreadPoolExecutor(max_workers=min(COMMENT_PREFETCH_WORKERS, len(pending))) as pool:
-        futures = [pool.submit(copy_context().run, gh, path) for path in pending]
-        for path, future in zip(pending, futures):
-            shared[("gh", path)] = future.result()
+    _fetch_into_recent(shared, pending)
 
 
 def comments_backwards(repo: str, issue: dict):

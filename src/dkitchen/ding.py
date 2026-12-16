@@ -344,7 +344,12 @@ def _repository_roots_and_config(*, load_outside_git: bool = False) -> tuple[lis
     cwd = Path.cwd().resolve()
     try:
         roots = worktrees(None)
-    except (FileNotFoundError, subprocess.SubprocessError):
+    except FileNotFoundError:
+        roots = []
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").lower()
+        if "not a git repository" not in detail and "bare repository" not in detail:
+            raise
         roots = []
     top = max((path for path in roots if cwd.is_relative_to(path) and ".git" not in cwd.relative_to(path).parts),
               key=lambda path: len(path.parts), default=None)
@@ -386,8 +391,14 @@ def worktrees(checkout: Path | None) -> list[Path]:
     """Every worktree of the repository at checkout (default: the working directory's)."""
     result = subprocess.run(["git", "-c", "core.quotePath=false", "worktree", "list", "--porcelain"],
                             cwd=checkout, capture_output=True, text=True, timeout=10, check=True)
-    paths = [field[len("worktree "):] for field in result.stdout.splitlines()
-             if field.startswith("worktree ")]
+    paths = []
+    for stanza in result.stdout.replace("\r\n", "\n").split("\n\n"):
+        lines = stanza.splitlines()
+        if any(line == "bare" for line in lines):
+            continue
+        for line in lines:
+            if line.startswith("worktree "):
+                paths.append(line[len("worktree "):])
     if any(path.startswith('"') for path in paths):
         import ast
         return [Path(ast.literal_eval(path) if path.startswith('"') else path).resolve() for path in paths]

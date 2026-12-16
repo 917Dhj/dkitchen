@@ -4696,12 +4696,20 @@ def test_version_flag_prints_installed_version_lazily(monkeypatch, capsys):
     import os
     import sys
     env = {**os.environ, "PYTHONPATH": str(Path(ding.__file__).resolve().parents[1])}
-    result = subprocess.run(
-        [sys.executable, "-c",
-         "import sys, dkitchen.ding; "
-         "print(','.join(m for m in ('importlib.metadata', 'hashlib', 'concurrent.futures') if m in sys.modules))"],
-        capture_output=True, text=True, env=env, check=True, timeout=10,
+    probe = (
+        "import contextlib, io, sys, dkitchen.ding as d; "
+        "buf = io.StringIO(); "
+        "exit_code = None\n"
+        "try:\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        d.main(['--help'])\n"
+        "except SystemExit as exc:\n"
+        "    exit_code = exc.code\n"
+        "assert exit_code == 0, exit_code\n"
+        "print(','.join(m for m in ('importlib.metadata', 'hashlib', 'concurrent.futures') if m in sys.modules))"
     )
+    result = subprocess.run([sys.executable, "-c", probe],
+                            capture_output=True, text=True, env=env, check=True, timeout=10)
     assert result.stdout.strip() == ""
 
 
@@ -4814,4 +4822,33 @@ def test_show_board_and_repository_roots_avoid_duplicate_git_calls(monkeypatch, 
         rev_parse_calls = [cmd for cmd, _ in git_calls if "rev-parse" in cmd]
         assert len(worktree_calls) == 2
         assert rev_parse_calls == []
+
+
+def test_worktrees_skips_bare_stanzas_and_propagates_timeout(monkeypatch, tmp_path):
+    bare = (tmp_path / "repo.git").resolve()
+    wt = (tmp_path / "linked").resolve()
+    porcelain = f"worktree {bare}\nbare\n\nworktree {wt}\nHEAD abcdef\nbranch refs/heads/main\n"
+    monkeypatch.setattr(
+        ding.subprocess, "run",
+        lambda argv, **kw: SimpleNamespace(returncode=0, stdout=porcelain, stderr=""),
+    )
+    assert ding.worktrees(None) == [wt]
+
+    monkeypatch.chdir(tmp_path)
+    def raise_timeout(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 10)
+    monkeypatch.setattr(ding.subprocess, "run", raise_timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        ding.repository_roots()
+
+    def raise_dubious(argv, **kw):
+        raise subprocess.CalledProcessError(128, argv, stderr="fatal: detected dubious ownership in repository")
+    monkeypatch.setattr(ding.subprocess, "run", raise_dubious)
+    with pytest.raises(subprocess.CalledProcessError):
+        ding.repository_roots()
+
+    def raise_outside(argv, **kw):
+        raise subprocess.CalledProcessError(128, argv, stderr="fatal: not a git repository (or any of the parent directories): .git")
+    monkeypatch.setattr(ding.subprocess, "run", raise_outside)
+    assert ding.repository_roots() == [tmp_path.resolve()]
 
