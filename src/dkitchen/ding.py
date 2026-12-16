@@ -2,9 +2,6 @@
 via a file inbox their background `ding inbox --wait` reads."""
 
 import argparse
-import ast
-import hashlib
-from importlib import metadata
 import json
 import math
 import os
@@ -21,7 +18,6 @@ import time
 import unicodedata
 from uuid import UUID, uuid4
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -344,31 +340,46 @@ def board_threads(call, roots: list[Path]) -> list[dict]:
                 Path(thread["cwd"]).resolve().is_relative_to(root) for root in roots)]
 
 
-def repository_roots() -> list[Path]:
+def _repository_roots_and_config(*, load_outside_git: bool = False) -> tuple[list[Path], object | None, Exception | None]:
     cwd = Path.cwd().resolve()
     try:
-        root = subprocess.run(["git", "rev-parse", "--show-toplevel"],
-                              capture_output=True, text=True, timeout=10)
-    except FileNotFoundError:
-        return [cwd]
-    if root.returncode:
-        return [cwd]
-    roots = worktrees(None)
+        roots = worktrees(None)
+    except (FileNotFoundError, subprocess.SubprocessError):
+        roots = []
+    top = max((path for path in roots if cwd.is_relative_to(path) and ".git" not in cwd.relative_to(path).parts),
+              key=lambda path: len(path.parts), default=None)
+    if top is None:
+        if not load_outside_git:
+            return [cwd], None, None
+        from dkitchen import config
+        try:
+            return [cwd], config.load(root=cwd), None
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return [cwd], None, exc
     # A kitchen kept in its own repo works across two checkouts: its standing roles sit in the kitchen's, its
     # executors in the code repo's worktrees. The board covers both, from either side.
     from dkitchen import config
 
     try:
-        settings = config.load()
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return roots
+        settings = config.load(root=top)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return roots, None, exc
     if settings.split and settings.code_root is not None:
         for other in (settings.root, settings.code_root):
+            if other.resolve() in roots:
+                continue
             try:
                 roots += [path for path in worktrees(other) if path not in roots]
             except (OSError, subprocess.SubprocessError) as exc:
                 print(f"ding: cannot list the worktrees of {other}: {exc}", file=sys.stderr)
-    return roots
+    return roots, settings, None
+
+
+def repository_roots() -> list[Path]:
+    return _repository_roots_and_config()[0]
+
+
+_DEFAULT_REPOSITORY_ROOTS = repository_roots
 
 
 def worktrees(checkout: Path | None) -> list[Path]:
@@ -377,7 +388,10 @@ def worktrees(checkout: Path | None) -> list[Path]:
                             cwd=checkout, capture_output=True, text=True, timeout=10, check=True)
     paths = [field[len("worktree "):] for field in result.stdout.splitlines()
              if field.startswith("worktree ")]
-    return [Path(ast.literal_eval(path) if path.startswith('"') else path).resolve() for path in paths]
+    if any(path.startswith('"') for path in paths):
+        import ast
+        return [Path(ast.literal_eval(path) if path.startswith('"') else path).resolve() for path in paths]
+    return [Path(path).resolve() for path in paths]
 
 
 def gh_json(arguments: list[str]):
@@ -776,6 +790,8 @@ def _fetch_issue_comments_parallel(repo: str, records: list[dict]) -> dict[int, 
             number, page, data = fetch_page(tasks[0])
             dest[(number, page or 1)] = data
             return
+        from concurrent.futures import ThreadPoolExecutor
+
         with ThreadPoolExecutor(max_workers=min(ISSUE_MAP_WORKERS, len(tasks))) as pool:
             for number, page, data in pool.map(fetch_page, tasks):
                 dest[(number, page or 1)] = data
@@ -1164,6 +1180,8 @@ def executor_comment_heads(mapping: dict[str, set[int]], fields: tuple[str, ...]
             print(f"ding: executor comment lookup failed for #{number}: {exc}", file=sys.stderr)
             return number, None
 
+    from concurrent.futures import ThreadPoolExecutor
+
     latest, uncertain = {}, set()
     with ThreadPoolExecutor(max_workers=4) as pool:
         for number, comments in pool.map(fetch, numbers):
@@ -1227,6 +1245,8 @@ def ready_to_close(mapping: dict[str, set[int]], settings) -> set[int]:
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             print(f"ding: ready-to-close lookup failed for #{number}: {exc}", file=sys.stderr)
             return False
+
+    from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         return {number for number, ready in zip(numbers, pool.map(cleared, numbers)) if ready}
@@ -1539,7 +1559,7 @@ def standing_holder_ids() -> set[str]:
         return set()
 
 
-def claude_rows(roots: list[Path], *, all_threads: bool) -> list[tuple[list[str], str]]:
+def claude_rows(roots: list[Path], *, all_threads: bool, include_head: bool = True) -> list[tuple[list[str], str]]:
     """Board rows, each with its claimed ticket, for executor inbox sessions: waiting now, or active within a day.
 
     Pure standing role holders (no claimed ticket) are listed by `ding role`, not on the executor board.
@@ -1570,17 +1590,24 @@ def claude_rows(roots: list[Path], *, all_threads: bool) -> list[tuple[list[str]
                 display_name = agy.conversation_title(conv) or display_name
                 if agy.conversation_run_state(conv) == "RUN_STATE_RUNNING":
                     status_type = "active"
-        reply = inbox.entry_last_reply(entry)
+        reply = inbox.entry_last_reply(entry) if include_head else ""
         rows.append(([display_name, cwd, status_type, session_target,
                       " ".join(reply_head(reply).splitlines()) if reply else ""], entry.get("ticket") or ""))
     return rows
 
 
 def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str, ...] | None = None,
-               no_issue_lookup: bool = False) -> None:
-    roots = [] if all_threads else repository_roots()
+               no_issue_lookup: bool = False, include_head: bool = True) -> None:
+    settings = None
+    config_error = None
+    if all_threads:
+        roots = []
+    elif repository_roots is _DEFAULT_REPOSITORY_ROOTS:
+        roots, settings, config_error = _repository_roots_and_config(load_outside_git=True)
+    else:
+        roots = repository_roots()
     runs = latest_runs()
-    claude = claude_rows(roots, all_threads=all_threads)
+    claude = claude_rows(roots, all_threads=all_threads, include_head=include_head)
     tickets = {row[3]: ticket for row, ticket in claude}
     try:
         server_path = socket_path(path)
@@ -1614,7 +1641,7 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
             rows = []
             for thread in threads:
                 head = ""
-                if call and not inbox.is_target(thread["id"]):
+                if include_head and call and not inbox.is_target(thread["id"]):
                     try:
                         head = reply_head(read_reply(call, thread["id"]))
                     except NoFinalReply:
@@ -1634,8 +1661,11 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
                 if thread_id not in tickets
                 and (all_threads or any(Path(run["cwd"]).resolve().is_relative_to(root) for root in roots))]
     rows += [row for row, _ in claude]
-    from dkitchen import config
-    settings = config.load()
+    if settings is None:
+        if config_error is not None:
+            raise config_error
+        from dkitchen import config
+        settings = config.load()
     repo = settings.repository() if any(field == "repo" for _, field, _, _ in
                                         string.Formatter().parse(settings.sessions.name)) else ""
     mapping, unmatched = {}, []
@@ -1652,7 +1682,7 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
     if unmatched and not no_issue_lookup:
         fallback = issue_map()
         mapping.update({thread_id: fallback.get(thread_id, set()) for thread_id in unmatched})
-    heads = executor_comment_heads({row[3]: mapping.get(row[3], set()) for row in rows}, status) if status else {}
+    heads = executor_comment_heads({row[3]: mapping.get(row[3], set()) for row in rows}, status) if (status and include_head) else {}
     ready = ready_to_close({row[3]: mapping.get(row[3], set()) for row in rows}, settings) if not no_issue_lookup else set()
     shown = any("progress" in run for run in runs.values())
     print("NAME\tCWD\tSTATUS\tISSUE\tHEAD\tRUN" + ("\tPROGRESS" if shown else ""))
@@ -2507,6 +2537,8 @@ def launch_preflight(args, command: list[str], record: Path, launch_id: str, set
                 event.update(exit_code=127 if isinstance(exc, FileNotFoundError) else 126, error=str(exc))
             event["duration_seconds"] = time.monotonic() - started
             try:
+                import hashlib
+
                 with receipt.open("rb") as handle:
                     digest = hashlib.sha256()
                     for block in iter(lambda: handle.read(65536), b""):
@@ -2616,6 +2648,8 @@ def background_watch(args, settings, options: list[str]) -> int:
     tmux = shutil.which("tmux")
     if tmux is None:
         raise ValueError("tmux executable not found in the caller's PATH")
+    import hashlib
+
     lock = path.with_suffix(".lock").resolve()
     name = "watch-" + hashlib.sha256(os.fsencode(lock)).hexdigest()[:24]
     key = [caller[1], repo, role]
@@ -2907,13 +2941,24 @@ def status_fields(value: str) -> tuple[str, ...]:
     return fields
 
 
+class _VersionAction(argparse.Action):
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS,
+                 help="show program's version number and exit"):
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from importlib import metadata
+        try:
+            installed = metadata.version("dkitchen")
+        except metadata.PackageNotFoundError:
+            installed = "unknown"
+        parser._print_message(f"ding {installed}\n", sys.stdout)
+        parser.exit()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="ding", description=__doc__)
-    try:
-        installed = metadata.version("dkitchen")
-    except metadata.PackageNotFoundError:
-        installed = "unknown"
-    parser.add_argument("--version", action="version", version=f"ding {installed}")
+    parser.add_argument("--version", action=_VersionAction)
     commands = parser.add_subparsers(dest="action", required=True)
     sub = commands.add_parser("delivery", help="Check one Codex message by client ID without resending")
     sub.add_argument("message_id", type=UUID)
@@ -2954,6 +2999,8 @@ def main(argv=None) -> int:
     board.add_argument("--status", action="store_true", help="Show the latest executor comment status block")
     board.add_argument("--no-issue-lookup", action="store_true",
                        help="Attribute tickets only from [sessions] name; skip GitHub ownership and ready-to-close lookups")
+    board.add_argument("--no-head", action="store_true",
+                       help="Leave the HEAD column empty; skip transcript reads and final-reply RPCs")
     board.add_argument("--status-fields", type=status_fields,
                        help="Comma-separated field names that open a status block (default: $DING_STATUS_FIELDS, "
                             f"then [status] fields in .dkitchen.toml, then '{STATUS_FIELDS}')")
@@ -3516,8 +3563,9 @@ def main(argv=None) -> int:
                     fields = config.load().status.fields
             findings = unwrapped_tasks(min_age=args.min_age, min_cpu=args.min_cpu)
             try:
+                board_kwargs = {"include_head": False} if args.no_head else {}
                 show_board(args.socket, all_threads=args.all, status=fields if args.status else None,
-                           no_issue_lookup=args.no_issue_lookup)
+                           no_issue_lookup=args.no_issue_lookup, **board_kwargs)
             finally:
                 show_unwrapped(findings)
             return 0
