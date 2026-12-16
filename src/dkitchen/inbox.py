@@ -380,11 +380,50 @@ def session(session_id: str, root: Path | None = None) -> dict:
             "last_read_ns": read, "last_activity_ns": activity}
 
 
-def sessions(root: Path | None = None) -> list[dict]:
-    """Every session with a record, newest activity first."""
+def sessions(root: Path | None = None, *, cwds: set[str] | None = None, since: float | None = None) -> list[dict]:
+    """Every session with a record, newest activity first.
+
+    When `cwds` is given, keep only sessions whose recorded cwd lies under one of those paths.
+    When `since` (Unix seconds) is given, skip sessions without a live waiter whose waiter stamps and inbox mtime
+    are older than `since`.
+    """
     root = root or state_root()
-    found = [session(path.name.removesuffix(".waiter.json"), root) for path in root.glob("*.waiter.json")
-             if valid_id(path.name.removesuffix(".waiter.json"))]
+    resolved_roots = [Path(cwd).resolve() for cwd in cwds] if cwds is not None else None
+    since_ns = since * 1e9 if since is not None else None
+    found = []
+    for path in root.glob("*.waiter.json"):
+        session_id = path.name.removesuffix(".waiter.json")
+        if not valid_id(session_id):
+            continue
+        if resolved_roots is not None or since_ns is not None:
+            value = recorded(session_id, root)
+            if resolved_roots is not None:
+                cwd = value.get("cwd")
+                if not isinstance(cwd, str) or not os.path.isabs(cwd):
+                    continue
+                if not any(Path(cwd).resolve().is_relative_to(r) for r in resolved_roots):
+                    continue
+            listening: bool | None = None
+            if since_ns is not None:
+                max_stamp = max((value.get(key) or 0 for key in STAMPS), default=0)
+                if max_stamp < since_ns:
+                    listening = listener(session_id, root) is not None
+                    if not listening:
+                        inbox_path, _, _ = paths(session_id, root)
+                        try:
+                            inbox_mtime_ns = inbox_path.stat().st_mtime_ns
+                        except OSError:
+                            inbox_mtime_ns = 0
+                        if inbox_mtime_ns < since_ns - 1_000_000_000:
+                            continue
+            read = last_read(session_id, root)
+            activity = max([read or 0, *(value.get(key) or 0 for key in STAMPS)])
+            if listening is None:
+                listening = listener(session_id, root) is not None
+            found.append({**value, "id": session_id, "listening": listening,
+                          "last_read_ns": read, "last_activity_ns": activity})
+        else:
+            found.append(session(session_id, root))
     return sorted(found, key=lambda item: item["last_activity_ns"], reverse=True)
 
 
@@ -529,7 +568,10 @@ def by_transcript(transcript_id: str, root: Path | None = None) -> str | None:
     found = []
     for info in root.glob("*.waiter.json"):
         try:
-            recorded = json.loads(info.read_text(encoding="utf-8"))
+            text = info.read_text(encoding="utf-8")
+            if transcript_id not in text:
+                continue
+            recorded = json.loads(text)
         except (OSError, ValueError):
             continue
         if isinstance(recorded, dict) and recorded.get("transcript_id") == transcript_id:
@@ -539,8 +581,19 @@ def by_transcript(transcript_id: str, root: Path | None = None) -> str | None:
 
 def last_read(session_id: str, root: Path | None = None) -> int | None:
     inbox, _, _ = paths(session_id, root)
-    stamps = [event.get("time_ns") for event in events(inbox) if event.get("event") == "read"]
-    return stamps[-1] if stamps else None
+    try:
+        for line in _lines_backwards(inbox):
+            if b'"read"' not in line:
+                continue
+            try:
+                event = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(event, dict) and event.get("event") == "read":
+                return event.get("time_ns")
+    except FileNotFoundError:
+        return None
+    return None
 
 
 def render(messages: list[dict]) -> str:

@@ -4746,7 +4746,7 @@ def test_board_no_head_skips_turns_and_transcript_reads(monkeypatch, tmp_path, c
     monkeypatch.setattr(ding, "latest_runs", lambda: {})
     monkeypatch.setattr(ding, "standing_holder_ids", lambda: set())
     monkeypatch.setattr(ding, "app_server", lambda path: server_calls(server_call))
-    monkeypatch.setattr(inbox, "sessions", lambda: sessions)
+    monkeypatch.setattr(inbox, "sessions", lambda *a, **kw: sessions)
     monkeypatch.setattr(inbox, "entry_last_reply", lambda entry: reply_reads.append(entry["id"]) or "Transcript reply")
     monkeypatch.setattr(agy, "get_conversation", lambda target: agy_lookups.append(target) or {
         "annotations": {"title": "Agy Task", "archived": False},
@@ -4851,4 +4851,57 @@ def test_worktrees_skips_bare_stanzas_and_propagates_timeout(monkeypatch, tmp_pa
         raise subprocess.CalledProcessError(128, argv, stderr="fatal: not a git repository (or any of the parent directories): .git")
     monkeypatch.setattr(ding.subprocess, "run", raise_outside)
     assert ding.repository_roots() == [tmp_path.resolve()]
+
+
+def test_queued_sends_prefilters_non_matching_lines(tmp_path, monkeypatch):
+    record = tmp_path / "sent.jsonl"
+    record.write_text("\n".join([
+        json.dumps({"event": "send_attempt", "thread_id": THREAD_ID, "sender": "orc"}),
+        json.dumps({"event": "send_result", "thread_id": OTHER_ID, "sender": "orc",
+                    "queued_submission_id": "q-other", "client_message_id": "m-other"}),
+        json.dumps({"event": "send_result", "thread_id": THREAD_ID, "sender": "orc",
+                    "outcome": "started", "client_message_id": "m-no-q"}),
+        json.dumps({"event": "send_result", "thread_id": THREAD_ID, "sender": "orc",
+                    "queued_submission_id": "q-1", "client_message_id": "m-1"}),
+    ]) + "\n", encoding="utf-8")
+    parsed = []
+    real_loads = ding.json.loads
+    monkeypatch.setattr(ding.json, "loads", lambda s, *a, **kw: parsed.append(s) or real_loads(s, *a, **kw))
+    assert ding.queued_sends(record, THREAD_ID, "orc") == {"q-1": "m-1"}
+    assert len(parsed) == 1
+
+
+def test_process_snapshot_skips_foreign_uid_cmdline_and_second_stat(tmp_path, monkeypatch):
+    monkeypatch.setattr(ding.os, "sysconf", lambda key: 100)
+    (tmp_path / "uptime").write_text("1000.00 2000.00\n")
+    own = fake_proc_entry(tmp_path, 11, ppid=1, argv=("python", "train.py"))
+    foreign = fake_proc_entry(tmp_path, 12, ppid=1, argv=("root-daemon",))
+    (foreign / "cmdline").unlink()
+
+    my_uid = ding.os.geteuid()
+    real_stat = Path.stat
+    real_read_text = Path.read_text
+    stat_reads = []
+
+    def fake_stat(self, *args, **kwargs):
+        result = real_stat(self, *args, **kwargs)
+        if self == foreign:
+            return SimpleNamespace(st_uid=my_uid + 1)
+        return result
+
+    def spy_read_text(self, *args, **kwargs):
+        if self.name == "stat":
+            stat_reads.append(self.parent.name)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+
+    processes = ding.process_snapshot(tmp_path)
+    assert set(processes) == {11, 12}
+    assert processes[11]["argv"] == ["python", "train.py"]
+    assert processes[12] == {"pid": 12, "ppid": 1, "state": "S", "age": 0, "cpu": 0, "argv": [], "uid": my_uid + 1}
+    assert stat_reads.count("11") == 2
+    assert stat_reads.count("12") == 1
+
 

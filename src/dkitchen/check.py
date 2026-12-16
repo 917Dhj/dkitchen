@@ -11,13 +11,17 @@ the [check] table of .dkitchen.toml.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
+import inspect
+import io
 import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
 import sys
+import tokenize
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -66,6 +70,18 @@ def untracked(root: Path) -> list[str]:
     return paths(git(root, "ls-files", "--others", "--exclude-standard", "-z"))
 
 
+def diff_files(root: Path, base: str) -> tuple[set[str], set[str]]:
+    """Tracked files changed and added against `base`, in one Git call."""
+    tokens = [item for item in git(root, "diff", "--name-status", "-z", "--no-renames", base, "--").split("\0") if item]
+    changed, added = set(), set()
+    for index in range(0, len(tokens) - 1, 2):
+        status, path = tokens[index], tokens[index + 1]
+        changed.add(path)
+        if status == "A":
+            added.add(path)
+    return changed, added
+
+
 def finding(path: str, rule: str, message: str, line: int | None = None) -> dict:
     return {"file": path, "line": line, "rule": rule, "message": message}
 
@@ -80,8 +96,7 @@ def is_test(name: str) -> bool:
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
-def docstring_line(source: str) -> str | None:
-    """The first line of a module's docstring; None when it has none or does not parse."""
+def _docstring_line_ast(source: str) -> str | None:
     try:
         docstring = ast.get_docstring(ast.parse(source))
     except SyntaxError:
@@ -89,15 +104,53 @@ def docstring_line(source: str) -> str | None:
     return docstring.strip().splitlines()[0].strip() if docstring and docstring.strip() else None
 
 
-def layout(root: Path, base: str, check: Check, table: str = "[check]") -> list[dict]:
+def docstring_line(source: str) -> str | None:
+    """The first line of a module's docstring; None when it has none or does not parse."""
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        first = None
+        for token in tokens:
+            if token.type in {tokenize.ENCODING, tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT}:
+                continue
+            first = token
+            break
+        if first is None:
+            return None
+        if first.type == tokenize.OP and first.string == "(":
+            return _docstring_line_ast(source)
+        if first.type != tokenize.STRING:
+            return None
+        nxt = None
+        for token in tokens:
+            if token.type in {tokenize.COMMENT, tokenize.NL}:
+                continue
+            nxt = token
+            break
+        if nxt is not None and not (
+            nxt.type in {tokenize.NEWLINE, tokenize.ENDMARKER}
+            or (nxt.type == tokenize.OP and nxt.string == ";")
+        ):
+            return _docstring_line_ast(source)
+        value = ast.literal_eval(first.string)
+    except (SyntaxError, ValueError, tokenize.TokenError, IndentationError):
+        return None
+    if not isinstance(value, str):
+        return None
+    docstring = inspect.cleandoc(value)
+    return docstring.strip().splitlines()[0].strip() if docstring.strip() else None
+
+
+def layout(root: Path, base: str, check: Check, table: str = "[check]", *,
+           untracked_files: list[str] | None = None, added_files: set[str] | None = None,
+           tracked_files: list[str] | None = None) -> list[dict]:
     """Layout rules on every file the working tree adds against `base`."""
-    added = sorted(set(paths(git(root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", base, "--")))
-                   | set(untracked(root)))
+    untracked_set = set(untracked(root) if untracked_files is None else untracked_files)
+    added = sorted((diff_files(root, base)[1] if added_files is None else added_files) | untracked_set)
     areas = check.areas()
     tops = {area.split("/")[0] for area in areas}
     allowed = ROOT_FILES + check.root_files
-    base_dirs = set(git(root, "ls-tree", "-r", "-d", "--name-only", base).splitlines())
-    tree = set(paths(git(root, "ls-files", "-z"))) | set(untracked(root))
+    base_dirs: set[str] | None = None
+    tree: set[str] | None = None
     findings, studies = [], set()
     for path in added:
         parts = PurePosixPath(path).parts
@@ -142,13 +195,16 @@ def layout(root: Path, base: str, check: Check, table: str = "[check]") -> list[
         if kind == "experiments" and len(relative) >= 2 and relative[0] not in studies:
             study = relative[0]
             studies.add(study)
+            if base_dirs is None:
+                base_dirs = set(git(root, "ls-tree", "-r", "-d", "--name-only", base).splitlines())
+                tree = set(paths(git(root, "ls-files", "-z")) if tracked_files is None else tracked_files) | untracked_set
             if f"{area}/{study}" not in base_dirs and (
                     not SNAKE.fullmatch(study) or f"{area}/{study}/__init__.py" not in tree):
                 findings.append(finding(f"{area}/{study}", "study-layout", "a new study folder is snake_case and "
                                         "holds an __init__.py"))
         if kind == "library" and suffix == ".py":
             source = (root / path).read_text(encoding="utf-8", errors="replace")
-            if source.strip() and docstring_line(source) is None:
+            if source.strip() and _docstring_line_ast(source) is None:
                 findings.append(finding(path, "module-docstring", "start the module with a docstring whose first "
                                         "line says what it is for", 1))
     return findings
@@ -203,7 +259,8 @@ def check_table(pyproject: dict, kitchen: dict) -> dict:
 
 
 def guard_changes(root: Path, base: str, check: Check, *, own_config: bool = True, from_pyproject: bool = False,
-                  kitchen_check: bool = False) -> tuple[list[str], list[str]]:
+                  kitchen_check: bool = False, untracked_files: list[str] | None = None,
+                  changed_files: set[str] | None = None, added_files: set[str] | None = None) -> tuple[list[str], list[str]]:
     """What this change does to the checks, and which of that adds a mechanism.
 
     The changes are the checks' settings, CI, and the repo's own check scripts. The additions are a new `commands`
@@ -231,9 +288,13 @@ def guard_changes(root: Path, base: str, check: Check, *, own_config: bool = Tru
                   if argv not in was.get("commands", [])]
         added += [f"{name} switched on" for name in ("ruff", "imports")
                   if now.get(name, True) and not was.get(name, True)]
-    changed = set(paths(git(root, "diff", "--name-only", "-z", "--no-renames", base, "--"))) | set(untracked(root))
-    created = set(paths(git(root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", base, "--"))) | set(
-        untracked(root))
+    if changed_files is None or added_files is None:
+        diff_changed, diff_added = diff_files(root, base)
+        changed_files = diff_changed if changed_files is None else changed_files
+        added_files = diff_added if added_files is None else added_files
+    untracked_set = set(untracked(root) if untracked_files is None else untracked_files)
+    changed = changed_files | untracked_set
+    created = added_files | untracked_set
     scripts = {item for argv in check.commands for item in argv if (root / item).is_file()}
     guards = {path for path in changed if path.startswith(".github/workflows/") or path in scripts}
     changes += sorted(guards)
@@ -291,7 +352,9 @@ def check(args, config: Config) -> int:
     try:
         base = git(root, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}").strip()
         table = PYPROJECT_TABLE if from_pyproject else "[check]"
-        findings = layout(root, base, found, table)
+        untracked_files = untracked(root)
+        changed_files, added_files = diff_files(root, base)
+        findings = layout(root, base, found, table, untracked_files=untracked_files, added_files=added_files)
         excluded = ",".join(found.vendor + found.outputs)
         exclude = ["--extend-exclude", excluded] if excluded else []
         tools = []
@@ -301,9 +364,15 @@ def check(args, config: Config) -> int:
         if found.imports:
             tools.append(("imports", ["lint-imports"]))
         tools += [("command", [*argv, "--base", base]) for argv in found.commands]
-        findings += [item for rule, argv in tools if (item := run_tool(root, rule, argv, table))]
+        if len(tools) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(tools))) as pool:
+                tool_results = list(pool.map(lambda entry: run_tool(root, entry[0], entry[1], table), tools))
+        else:
+            tool_results = [run_tool(root, rule, argv, table) for rule, argv in tools]
+        findings += [item for item in tool_results if item]
         changes, added = guard_changes(root, base, found, own_config=not config.split, from_pyproject=from_pyproject,
-                                       kitchen_check=config.check is not None)
+                                       kitchen_check=config.check is not None, untracked_files=untracked_files,
+                                       changed_files=changed_files, added_files=added_files)
         trailers = guard_trailers(root, base)
         if changes and not trailers:
             findings.append(finding(".", "guard-change", "this change touches the checks (" + ", ".join(changes) +
