@@ -20,6 +20,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 
 from dkitchen import ding, kitchens, truncate, watch
 from dkitchen.config import Config
@@ -67,12 +68,28 @@ def head_checks(config: Config, repo: str, sha: str, *,
     if not (required or config.merge.review_check):
         return {}
     endpoints = ("check-runs?filter=latest&per_page=100", "status?per_page=100")
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(
-            lambda endpoint: call(config, "gh", "api", "--paginate", "--slurp",
-                                  f"repos/{repo}/commits/{sha}/{endpoint}"),
-            endpoints,
-        ))
+    outcomes: list[tuple[object, Exception | None]] = [(None, None), (None, None)]
+
+    def fetch(index: int, endpoint: str) -> None:
+        try:
+            outcomes[index] = (
+                call(config, "gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/{endpoint}"),
+                None,
+            )
+        except Exception as exc:
+            outcomes[index] = (None, exc)
+
+    workers = [threading.Thread(target=fetch, args=(index, endpoint), daemon=True)
+               for index, endpoint in enumerate(endpoints)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    results = []
+    for value, exc in outcomes:
+        if exc is not None:
+            raise exc
+        results.append(value)
     checks = {}
     for endpoint, result in zip(endpoints, results):
         if result.returncode:
@@ -100,7 +117,7 @@ def default_branch(config: Config, repo: str) -> str:
     if call is _DEFAULT_CALL:
         from dkitchen import github
         try:
-            data = github.rest_get(f"repos/{repo}", ttl=3600)
+            data = github.rest_get(f"repos/{repo}", ttl=0.0)
         except github.RateLimitError:
             raise
         except RuntimeError as error:

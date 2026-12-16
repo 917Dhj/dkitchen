@@ -8105,13 +8105,13 @@ def test_refs_source_caches_bytes_lines_and_batches_git_reads(tmp_path, monkeypa
     )
 
     source = refs.Source("HEAD", None, repo)
-    popens: list[list[str]] = []
+    popens: list[tuple[list[str], dict]] = []
     runs: list[list[str]] = []
     real_popen = refs.subprocess.Popen
     real_run = refs.subprocess.run
 
     def spy_popen(argv, *args, **kwargs):
-        popens.append(list(argv))
+        popens.append((list(argv), dict(kwargs)))
         return real_popen(argv, *args, **kwargs)
 
     def spy_run(argv, *args, **kwargs):
@@ -8123,7 +8123,8 @@ def test_refs_source_caches_bytes_lines_and_batches_git_reads(tmp_path, monkeypa
 
     findings, notes, checked = refs.check(draft, source, 0)
     assert (findings, notes, checked) == ([], [], 6)
-    assert len(popens) == 1 and popens[0][-2:] == ["cat-file", "--batch"]
+    assert len(popens) == 1 and popens[0][0][-2:] == ["cat-file", "--batch"]
+    assert popens[0][1].get("stderr") == subprocess.DEVNULL
     assert runs == []
     assert source._batch is None
 
@@ -8179,12 +8180,13 @@ def test_refs_github_rest_get_404_410_caching_and_prefetch(tree, monkeypatch):
         refs.github_api("repos/o/r/issues/500")
     with pytest.raises(github.RateLimitError):
         refs.github_api("repos/o/r/issues/429")
-    assert all(ttl == 60 for _, ttl in seen_rest)
+    assert all(ttl == 0.0 for _, ttl in seen_rest)
 
     # Prefetch fetches distinct refs concurrently, deduplicates, and preserves exact output order.
     barrier = threading.Barrier(2, timeout=2.0)
     calls: list[str] = []
     lock = threading.Lock()
+    fail_30 = True
 
     def concurrent_api(path):
         with lock:
@@ -8196,7 +8198,9 @@ def test_refs_github_rest_get_404_410_caching_and_prefetch(tree, monkeypatch):
         if path == "repos/o/r/issues/20":
             return None
         if path == "repos/o/r/issues/30":
-            raise RuntimeError("HTTP 502")
+            if fail_30:
+                raise RuntimeError("HTTP 502")
+            return {"number": 30}
         raise AssertionError(f"unexpected path: {path}")
 
     gh = refs.GitHub("o/r", api=concurrent_api)
@@ -8212,6 +8216,14 @@ def test_refs_github_rest_get_404_410_caching_and_prefetch(tree, monkeypatch):
     ]
     assert checked == 3
     assert sorted(calls) == ["repos/o/r/issues/10", "repos/o/r/issues/20", "repos/o/r/issues/30"]
+    assert gh._errors == {}
+
+    # A subsequent draft using the same GitHub helper retries previously transient errors.
+    fail_30 = False
+    findings2, notes2, checked2 = refs.check("Second draft cites #30 and #10", refs.Source("HEAD", tree), 0, gh)
+    assert (findings2, notes2, checked2) == ([], [], 2)
+    assert calls.count("repos/o/r/issues/30") == 2
+    assert calls.count("repos/o/r/issues/10") == 1
 
 
 def test_orchestrate_since_parallel_checks_multi_ticket_and_default_branch_cache(tmp_path, monkeypatch):
@@ -8229,10 +8241,12 @@ def test_orchestrate_since_parallel_checks_multi_ticket_and_default_branch_cache
     assert rule_calls[0][-1] == "repos/o/r/issues/42/comments?per_page=100"
     assert rule_calls[1][-1] == "repos/o/r/issues/42/comments?since=2026-12-07T21%3A31%3A31Z&per_page=100"
 
-    # 2. head_checks runs check-runs and status concurrently.
+    # 2. head_checks runs check-runs and status concurrently on daemon threads without ThreadPoolExecutor.
     check_barrier = threading.Barrier(2, timeout=2.0)
+    daemons: list[bool] = []
 
     def parallel_checks(cfg, *args):
+        daemons.append(threading.current_thread().daemon)
         check_barrier.wait()
         if "check-runs" in args[-1]:
             return SimpleNamespace(returncode=0, stdout=json.dumps([{"check_runs": [check_run()]}]), stderr="")
@@ -8240,12 +8254,26 @@ def test_orchestrate_since_parallel_checks_multi_ticket_and_default_branch_cache
             {"context": "review", "state": "success", "target_url": "https://r", "updated_at": "2026-12-07T21:31:31Z"}
         ]}]), stderr="")
 
-    monkeypatch.setattr(orchestrate, "call", parallel_checks)
-    timestamps: dict[str, str] = {}
-    checks = orchestrate.head_checks(loaded, "o/r", "abc123", timestamps=timestamps)
-    assert checks["ci"] == [("success", "https://checks/1")]
-    assert checks["review"] == [("success", "https://r")]
-    assert timestamps == {"review": "2026-12-07T21:31:31Z"}
+    with monkeypatch.context() as scoped:
+        scoped.setattr(orchestrate, "call", parallel_checks)
+        scoped.setattr(orchestrate, "ThreadPoolExecutor", lambda *a, **kw: pytest.fail("must not use ThreadPoolExecutor"))
+        timestamps: dict[str, str] = {}
+        checks = orchestrate.head_checks(loaded, "o/r", "abc123", timestamps=timestamps)
+        assert checks["ci"] == [("success", "https://checks/1")]
+        assert checks["review"] == [("success", "https://r")]
+        assert timestamps == {"review": "2026-12-07T21:31:31Z"}
+        assert daemons == [True, True]
+
+        # Slot-0 exception wins deterministically over slot-1 exception in head_checks.
+        def slot_error_checks(cfg, *args):
+            if "check-runs" in args[-1]:
+                time.sleep(0.03)
+                raise OSError("slot-0 failure")
+            raise RuntimeError("slot-1 failure")
+
+        scoped.setattr(orchestrate, "call", slot_error_checks)
+        with pytest.raises(OSError, match="slot-0 failure"):
+            orchestrate.head_checks(loaded, "o/r", "abc123")
 
     # 3. _check_hold_and_rulings parallelizes multi-ticket hold & ruling checks with deterministic order + since=.
     hold_barrier = threading.Barrier(2, timeout=2.0)
@@ -8288,14 +8316,14 @@ def test_orchestrate_since_parallel_checks_multi_ticket_and_default_branch_cache
     assert len(comment_queries) == 2
     assert all("since=2026-12-07T21%3A31%3A31Z&per_page=100" in q for q in comment_queries)
 
-    # 4. default_branch routes through github.rest_get(ttl=3600) when orchestrate.call is unpatched.
+    # 4. default_branch routes through github.rest_get(ttl=0.0) when orchestrate.call is unpatched.
     monkeypatch.setattr(orchestrate, "call", orchestrate._DEFAULT_CALL)
     rest_calls: list[tuple[str, float]] = []
     monkeypatch.setattr(github, "rest_get", lambda path, *, ttl=0.0, **kw: (
         rest_calls.append((path, ttl)) or {"default_branch": "develop"}
     ))
     assert orchestrate.default_branch(loaded, "o/r") == "develop"
-    assert rest_calls == [("repos/o/r", 3600)]
+    assert rest_calls == [("repos/o/r", 0.0)]
 
 
 def test_outbound_pushed_branch_single_rev_parse_and_ticket_texts_parallel(tmp_path, monkeypatch):
@@ -8356,9 +8384,19 @@ def test_outbound_pushed_branch_single_rev_parse_and_ticket_texts_parallel(tmp_p
 
     def pr_not_ticket(cfg, *args):
         if args[-1].endswith("/comments?per_page=100"):
-            return SimpleNamespace(returncode=1, stdout="", stderr="ignored because issue fails first")
+            raise OSError("slot-1 comments failure")
         return SimpleNamespace(returncode=0, stdout=json.dumps({"body": "pr", "pull_request": {}}), stderr="")
 
     monkeypatch.setattr(outbound, "call", pr_not_ticket)
     with pytest.raises(ValueError, match="#42 is a PR, not a ticket"):
+        outbound.ticket_texts(loaded, 42)
+
+    def issue_exc_beats_comments_exc(cfg, *args):
+        if args[-1].endswith("/comments?per_page=100"):
+            raise RuntimeError("slot-1 failure")
+        time.sleep(0.03)
+        raise OSError("slot-0 issue failure")
+
+    monkeypatch.setattr(outbound, "call", issue_exc_beats_comments_exc)
+    with pytest.raises(OSError, match="slot-0 issue failure"):
         outbound.ticket_texts(loaded, 42)

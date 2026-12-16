@@ -500,6 +500,7 @@ def test_raising_a_rule_cap_is_a_guard_change(repo, capsys):
     "",
     "   \n# comment\n",
     '"""Hello world."""\nx = 1\n',
+    '"""hello\tworld"""\n',
     '# comment\n\n"""\n  First line.\n  Second.\n"""\n',
     '"""doc"""; x = 1\n',
     '"a" "b"\n',
@@ -567,4 +568,24 @@ def test_check_deduplicates_git_calls_and_runs_tools_concurrently_in_order(tmp_p
     assert sum(1 for args in git_calls if args[:1] == ("diff",)) == 1
     assert sum(1 for args in git_calls if args[:1] == ("ls-tree",)) == 0
     assert sum(1 for args in git_calls if args == ("ls-files", "-z")) == 0
+
+
+def test_layout_uses_ast_docstring_for_syntax_error_after_docstring(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.email", "test@example.com")
+    git(root, "config", "user.name", "Test")
+    write(root, {".dkitchen.toml": KITCHEN, "pkg/__init__.py": '"""Pkg."""\n'})
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "Init")
+    base = git(root, "rev-parse", "HEAD")
+
+    broken = '"""Leading docstring."""\ndef broken(:\n'
+    write(root, {"pkg/broken.py": broken})
+    assert check.docstring_line(broken) == "Leading docstring."
+    assert check._docstring_line_ast(broken) is None
+    findings = check.layout(root, base, config.load(root).check)
+    assert [(item["file"], item["rule"]) for item in findings] == [("pkg/broken.py", "module-docstring")]
+
 

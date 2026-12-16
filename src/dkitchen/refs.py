@@ -31,7 +31,7 @@ def github_api(path: str) -> dict | None:
     from dkitchen import github
 
     try:
-        return github.rest_get(path, ttl=60)
+        return github.rest_get(path, ttl=0.0)
     except RuntimeError as error:
         if isinstance(error, github.RateLimitError):
             raise
@@ -176,7 +176,7 @@ class Source:
                     [*self.git, "cat-file", "--batch"],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                 )
             except OSError:
                 return None
@@ -368,6 +368,8 @@ def check(draft: str, source: Source, tolerance: int, github: GitHub | None = No
                     findings.append(f"line {number} `{path}` has sha256 {digest[:8]}…{digest[-4:]}, the draft says {match.group(0)}")
             checked += check_github(number, line, github, counts, findings, notes)
     finally:
+        if isinstance(github, GitHub):
+            github._errors.clear()
         close = getattr(source, "close", None)
         if close is not None:
             close()

@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
+import inspect
 import io
 import json
 from pathlib import Path, PurePosixPath
@@ -133,7 +134,10 @@ def docstring_line(source: str) -> str | None:
         value = ast.literal_eval(first.string)
     except (SyntaxError, ValueError, tokenize.TokenError, IndentationError):
         return None
-    return value.strip().splitlines()[0].strip() if isinstance(value, str) and value.strip() else None
+    if not isinstance(value, str):
+        return None
+    docstring = inspect.cleandoc(value)
+    return docstring.strip().splitlines()[0].strip() if docstring.strip() else None
 
 
 def layout(root: Path, base: str, check: Check, table: str = "[check]", *,
@@ -200,7 +204,7 @@ def layout(root: Path, base: str, check: Check, table: str = "[check]", *,
                                         "holds an __init__.py"))
         if kind == "library" and suffix == ".py":
             source = (root / path).read_text(encoding="utf-8", errors="replace")
-            if source.strip() and docstring_line(source) is None:
+            if source.strip() and _docstring_line_ast(source) is None:
                 findings.append(finding(path, "module-docstring", "start the module with a docstring whose first "
                                         "line says what it is for", 1))
     return findings

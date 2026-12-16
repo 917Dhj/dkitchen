@@ -54,13 +54,23 @@ def ticket_texts(config: Config, ticket: int) -> list[str]:
         ("gh", "api", f"repos/{repo}/issues/{ticket}"),
         ("gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{ticket}/comments?per_page=100"),
     )
+    def fetch(args: tuple[str, ...]) -> tuple[object, Exception | None]:
+        try:
+            return call(config, *args), None
+        except Exception as exc:
+            return None, exc
+
     with ThreadPoolExecutor(max_workers=2) as pool:
-        issue_res, comments_res = list(pool.map(lambda args: call(config, *args), requests))
+        (issue_res, issue_exc), (comments_res, comments_exc) = list(pool.map(fetch, requests))
+    if issue_exc is not None:
+        raise issue_exc
     if issue_res.returncode:
         raise RuntimeError(issue_res.stderr.strip() or f"cannot read {repo}#{ticket}")
     issue = json.loads(issue_res.stdout)
     if "pull_request" in issue:
         raise ValueError(f"#{ticket} is a PR, not a ticket")
+    if comments_exc is not None:
+        raise comments_exc
     if comments_res.returncode:
         raise RuntimeError(comments_res.stderr.strip() or f"cannot read the comments of {repo}#{ticket}")
     return [issue.get("body") or "", *(comment.get("body") or "" for page in json.loads(comments_res.stdout) for comment in page)]
