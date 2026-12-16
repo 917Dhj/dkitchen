@@ -55,7 +55,7 @@ Each role has written rules for what it owns, what it hands off, and when it mus
 
 ## 🚀 Quick start
 
-**Requirements:** Linux or another POSIX system with `tmux` · Python 3.10+ · a GitHub repo and logged-in `gh` CLI · **Claude Code** or **Antigravity (`agy`)** (plus **Codex** with its App Server running under the same user if you use Codex).
+**Requirements:** Linux or macOS (with `tmux`; [macOS notes](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md#macos-notes)) · Python 3.10+ · a GitHub repo and logged-in `gh` CLI · **Claude Code** or **Antigravity (`agy`)** (plus **Codex** with its App Server running under the same user if you use Codex).
 
 ### 1. Install `ding`
 

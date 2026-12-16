@@ -24,7 +24,7 @@ It talks to Codex sessions through the Codex App Server. Claude Code and Antigra
 
 You need:
 
-- Linux or another POSIX system (`ding` uses Unix sockets and file locks), with `tmux` for `launch`
+- Linux or macOS (`ding` uses Unix sockets and file locks), with `tmux` for `launch` and `watch --background`
 - Python 3.10 or later
 - A Codex App Server running under your user. `ding` uses its experimental queue API, tested with `codex-cli 0.162.0` and `0.177.4`; other Codex versions may behave differently.
 - The `gh` CLI, logged in, if you want to address sessions by GitHub issue
@@ -50,6 +50,13 @@ Without an override, `ding` asks `codex app-server daemon version` for the runni
 For an existing session, `ding` also checks other live sockets in that directory. It counts symlinks to the same socket once. When Codex reports a running daemon, a separate `desktop-*.sock` that rejects the WebSocket handshake with HTTP 401 does not block routing. A 401 from the default daemon or any other probe failure still blocks automatic routing.
 
 A name must identify one session UUID. If several daemons share the same session store, exactly one must have that UUID loaded (`idle` or `active`) and the others must report `notLoaded`. To resolve an ambiguity, specify the UUID or select the daemon with `--socket PATH`.
+
+### macOS notes
+
+- Install `tmux` and `gh` with `brew install tmux gh`, and install `ding` with `pipx install dkitchen` or `python3 -m pip install dkitchen`.
+- When using Codex, start its daemon with `codex app-server daemon start`.
+- `ding board`'s unwrapped-process audit ([below](#jobs-nobody-will-be-woken-for)) uses `/proc` and runs only on Linux; on macOS it is skipped quietly. `ding close` checks live processes holding a scratch directory with `lsof` on macOS.
+- For long watches or unattended overnight runs (`/goodnight`), macOS sleep pauses tmux jobs and watches: keep the Mac on AC power with the lid open (or use a desktop Mac), keep `caffeinate -i -m -s` running in its own terminal/tmux session (or wrap a foreground session or foreground `ding watch` — not `ding watch --background`, which exits immediately), and keep your login Keychain unlocked so `gh` and agent credentials stay accessible.
 
 ### Check a Codex upgrade
 
@@ -212,7 +219,7 @@ With `[storage]` configured in [`.dkitchen.toml`](#dkitchentoml), `close` also:
 
 - treats built-in disposable untracked noise (`.pytest_cache`, `__pycache__`, symlinks pointing to the main checkout's counterpart) and `[storage] ignore_dirty` patterns as disposable when checking whether a registered worktree is dirty (tracked modifications and other untracked files still keep the worktree);
 - scans `[storage] retention_file` first for `until:` rows referencing `#N` or lines referencing the ticket's scratch directory, prints matching lines on stderr, and skips any referenced scratch directory from the cleanup manifest;
-- inspects `<scratch_root>/<owner>/<repo>/<N>` (namespaced by kitchen repo `owner/repo` and ticket number so repositories sharing a `scratch_root` never collide) and **never deletes it** — instead, if it exists, is not protected/held/in use, and is not referenced by `retention_file`, `close` prints an approval manifest containing `ticket`, `path`, `bytes`, deterministic `manifest_sha256`, and the approval line (`批准清理 / 清单 SHA-256: <sha256> / 目录: <path>`). If `/proc` contains processes that cannot be inspected (e.g. missing ptrace permission), `close` reports `unreadable_procs: N` alongside the manifest rather than claiming no process uses the directory.
+- inspects `<scratch_root>/<owner>/<repo>/<N>` (namespaced by kitchen repo `owner/repo` and ticket number so repositories sharing a `scratch_root` never collide) and **never deletes it** — instead, if it exists, is not protected/held/in use, and is not referenced by `retention_file`, `close` prints an approval manifest containing `ticket`, `path`, `bytes`, deterministic `manifest_sha256`, and the approval line (`批准清理 / 清单 SHA-256: <sha256> / 目录: <path>`). If live processes cannot all be inspected (for example, unreadable `/proc` entries on Linux or `lsof` errors on macOS), `close` reports `unreadable_procs: N` alongside the manifest rather than claiming no process uses the directory.
 
 ## Rename a session: `rename`
 

@@ -954,6 +954,56 @@ def test_current_session_prefers_nearest_host_ancestor_over_stale_env(tmp_path, 
     assert inbox.current_session() == ("claude", CLAUDE_ID)
 
 
+def test_current_session_ps_ancestor_fallback_when_proc_absent(monkeypatch):
+    real_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self: False if self == Path("/proc") else real_is_dir(self))
+    monkeypatch.setattr(inbox, "PROC", Path("/proc"))
+    monkeypatch.setattr(os, "getpid", lambda: 30)
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+
+    table = {
+        "30": "20 python3 ding",
+        "20": "10 /Applications/Antigravity.app/Contents/Resources/bin/language_server --override_ide_name antigravity",
+        "10": "1 /Users/me/.local/bin/claude",
+    }
+    seen_args = []
+
+    def fake_ps(argv, **kwargs):
+        seen_args.append(argv)
+        line = table.get(argv[-1], "")
+        return subprocess.CompletedProcess(argv, 0 if line else 1, stdout=f"  {line}\n" if line else "", stderr="")
+
+    monkeypatch.setattr(inbox.subprocess, "run", fake_ps)
+    assert inbox.current_session() == ("agy", AGY_ID)
+    assert seen_args[0][:4] == ["ps", "-ww", "-o", "ppid=,args="]
+
+    table["20"] = "10 /opt/homebrew/bin/codex"
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    assert inbox.current_session() == ("codex", THREAD_ID)
+
+    # Shell -c commands (whose arguments may name a repo path like /Users/me/claude) are skipped to reach the real parent.
+    monkeypatch.delenv("CODEX_THREAD_ID")
+    table["30"] = "25 python3 ding"
+    table["25"] = "20 zsh -lc cd /Users/me/claude && ding role take Designer"
+    table["20"] = "1 /Applications/Antigravity.app/Contents/Resources/bin/language_server --override_ide_name antigravity"
+    assert inbox.current_session() == ("agy", AGY_ID)
+
+    # Direct shell script wrappers (`sh /path/to/claude`, without -c) still match.
+    table["25"] = "20 sh /usr/local/bin/claude"
+    assert inbox.current_session() == ("claude", CLAUDE_ID)
+
+    # Graceful fallback to default priority when ps encounters a PID cycle or fails.
+    table.clear()
+    table["30"] = "20 python3 ding"
+    table["20"] = "30 helper"
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    assert inbox.current_session() == ("codex", THREAD_ID)
+
+    monkeypatch.setattr(inbox.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "err"))
+    assert inbox.current_session() == ("codex", THREAD_ID)
+
+
 def test_watch_refused_before_lock_never_touches_inbox(tmp_path, monkeypatch, capsys):
     from dkitchen import config, watch
     loaded = config.Config(root=tmp_path, repo="example/project")

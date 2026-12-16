@@ -1233,6 +1233,8 @@ def ready_to_close(mapping: dict[str, set[int]], settings) -> set[int]:
 
 
 def process_snapshot(proc: Path = Path("/proc")) -> dict[int, dict]:
+    if proc == Path("/proc") and not proc.is_dir():
+        return {}
     try:
         uptime = float((proc / "uptime").read_text().split()[0])
         ticks = os.sysconf("SC_CLK_TCK")
@@ -2611,6 +2613,9 @@ def background_watch(args, settings, options: list[str]) -> int:
     repo = settings.repository()
     role, path = watch.target(args, settings, repo)
     moved = watch.holder_check(settings, repo, role)
+    tmux = shutil.which("tmux")
+    if tmux is None:
+        raise ValueError("tmux executable not found in the caller's PATH")
     lock = path.with_suffix(".lock").resolve()
     name = "watch-" + hashlib.sha256(os.fsencode(lock)).hexdigest()[:24]
     key = [caller[1], repo, role]
@@ -2620,7 +2625,7 @@ def background_watch(args, settings, options: list[str]) -> int:
         while True:
             if reason := moved():
                 raise ValueError(reason)
-            result = subprocess.run(["tmux", "show-environment", "-t", f"=ding-{name}", "DING_WATCH"],
+            result = subprocess.run([tmux, "show-environment", "-t", f"=ding-{name}", "DING_WATCH"],
                                     text=True, capture_output=True, timeout=5)
             if result.returncode:
                 break

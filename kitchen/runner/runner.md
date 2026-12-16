@@ -4,7 +4,7 @@ Read this before writing or starting a run: an evaluation, batch inference, or a
 
 ## One runner
 
-Every new run goes through the runner: <!-- fill: the runner's command, such as `python -m pkg.runner <spec>` -->. A run is a spec plus a task function; changing a parameter changes only the spec. Start it with `ding launch`, passing `--progress <output>/progress.json` so `ding board` shows it ([long-running-jobs.md](long-running-jobs.md)).
+Every new run goes through the runner: <!-- fill: the runner's command, such as `python3 -m pkg.runner <spec>` -->. A run is a spec plus a task function; changing a parameter changes only the spec. Start it with `ding launch`, passing `--progress <output>/progress.json` so `ding board` shows it ([long-running-jobs.md](long-running-jobs.md)).
 
 When the runner cannot express the work, say in the ticket what it is missing, and extend the runner; a second runner needs the designer's ruling on the ticket. Scripts written before the runner keep working as they are.
 
