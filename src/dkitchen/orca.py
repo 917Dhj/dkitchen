@@ -167,6 +167,8 @@ def _queue(repo: str, *, write: bool = False):
                 sender TEXT, text TEXT NOT NULL, time_ns INTEGER NOT NULL,
                 state TEXT NOT NULL DEFAULT 'queued', batch_id TEXT, claim_generation INTEGER
             )""")
+            if write:
+                db.execute("CREATE TABLE IF NOT EXISTS reviews (batch_id TEXT PRIMARY KEY, receipt TEXT)")
             yield db
     except sqlite3.Error as exc:
         raise ValueError(f"Cannot access Orca inbox: {exc}") from exc
@@ -175,8 +177,9 @@ def _queue(repo: str, *, write: bool = False):
 def enqueue(event: dict) -> dict:
     key = event["client_message_id"]
     with _queue(event["repo"], write=True) as db:
+        # A crash can leave a committed watch batch in the cursor file as well as in the inbox.
         db.execute("""INSERT INTO messages(id, role, generation, sender, text, time_ns)
-                      VALUES(?, ?, ?, ?, ?, ?)""",
+                      VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
                    (key, event["role"], event["generation"], event["sender"], event["message"], time.time_ns()))
     return {"outcome": "inbox_queued", "message_id": key}
 
@@ -212,8 +215,27 @@ def batch_role(repo: str, batch: str) -> str:
         return row["role"]
 
 
-def acknowledge(repo: str, role: str, generation: int, batch: str) -> dict:
+def review(repo: str, role: str, generation: int, batch: str) -> dict:
+    """Reserve one external attempt. A second invocation must not authorize another attempt."""
     with _queue(repo, write=True) as db:
+        changed = db.execute("""UPDATE messages SET state='needs_review'
+                                WHERE batch_id=? AND role=? AND claim_generation=? AND state='claimed'""",
+                             (batch, role, generation))
+        if not changed.rowcount:
+            raise ValueError("Batch is not a fresh claim for this role. Check the outcome before acting")
+        db.execute("INSERT INTO reviews(batch_id) VALUES(?)", (batch,))
+    return {"state": "needs_review", "batch_id": batch}
+
+
+def acknowledge(repo: str, role: str, generation: int, batch: str, *, receipt: str | None = None) -> dict:
+    with _queue(repo, write=True) as db:
+        action = db.execute("SELECT receipt FROM reviews WHERE batch_id=?", (batch,)).fetchone()
+        if action and not action["receipt"]:
+            if not receipt or not receipt.strip():
+                raise ValueError("Verify the external result first, then acknowledge with --receipt REFERENCE")
+            db.execute("UPDATE reviews SET receipt=? WHERE batch_id=?", (receipt.strip(), batch))
+        elif receipt is not None and (not action or action["receipt"] != receipt.strip()):
+            raise ValueError("No matching external action or the batch already has a different receipt")
         changed = db.execute("""UPDATE messages SET state='acknowledged'
                                 WHERE batch_id=? AND role=? AND claim_generation=?
                                 AND state IN ('claimed','needs_review','acknowledged')""", (batch, role, generation))
@@ -230,6 +252,10 @@ def delivery(repo: str, message_id: str) -> dict:
         if not row:
             return {"state": "unknown"}
         result = dict(row)
+        if row["batch_id"] and db.execute("SELECT 1 FROM sqlite_master WHERE name='reviews'").fetchone():
+            review = db.execute("SELECT receipt FROM reviews WHERE batch_id=?", (row["batch_id"],)).fetchone()
+            if review:
+                result["receipt"] = review["receipt"]
         if row["state"] == "claimed":
             owner = roles.holder(row["role"], repo)
             if not owner or owner.get("generation") != row["claim_generation"]:
@@ -244,5 +270,12 @@ def outstanding(repo: str, role: str, generation: int) -> dict:
                                WHERE role=? AND state IN ('claimed','needs_review')""", (role,)).fetchall()
     active = [row["batch_id"] for row in claims if row["claim_generation"] == generation and row["state"] == "claimed"]
     review = [row["id"] for row in claims if row["claim_generation"] != generation or row["state"] == "needs_review"]
+    review_batches = {row["batch_id"] for row in claims
+                      if row["claim_generation"] == generation and row["state"] == "needs_review"}
     return {"pending": queued, "claimed": len(active), "batches": sorted(set(active)),
-            "needs_review": len(review), "review_ids": review}
+            "needs_review": len(review), "review_ids": review, "review_batches": sorted(review_batches)}
+
+
+def has_mail(repo: str, role: str) -> bool:
+    with _queue(repo) as db:
+        return db.execute("SELECT 1 FROM messages WHERE role=? AND state='queued' LIMIT 1", (role,)).fetchone() is not None

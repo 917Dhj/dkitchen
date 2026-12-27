@@ -2320,7 +2320,8 @@ def message_queued(call, thread_id: str, client_id: str, message: str) -> bool:
 def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
     """Look up a delivery without loading the thread or modifying the receipt."""
     receipt = {}
-    with record.open(encoding="utf-8") as lines:
+    with ExitStack() as stack:
+        lines = stack.enter_context(record.open(encoding="utf-8")) if record.exists() else ()
         for line in lines:
             if client_id not in line:
                 continue
@@ -2336,6 +2337,12 @@ def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
                     and event.get("event") in {"send_intent", "send_result", "task_exit", "notification"}):
                 receipt.update(event)
     if not receipt:
+        if record == run_registry().with_name("sent.jsonl"):
+            # Watch events have inbox IDs but no sender-side entry in sent.jsonl.
+            from dkitchen import config
+            repo = config.load().repo
+            if repo and (mail := orca.delivery(repo, client_id))["state"] != "unknown":
+                return mail
         raise ValueError(f"No message {client_id} in {record}")
     if (receipt.get("role") and "delivery_thread_id" not in receipt
             and receipt["event"] in {"task_exit", "notification"} and receipt.get("outcome", "unknown") == "unknown"):
@@ -3216,13 +3223,20 @@ def main(argv=None) -> int:
     sub.add_argument("--comment", help="Comment to leave when closing")
     sub.add_argument("--dry-run", action="store_true", help="Print what would be closed and removed; change nothing")
     sub.add_argument("--socket", help="Existing local App Server Unix socket path")
+    sub = commands.add_parser("ready", help="Check for claimable Orca mail without reading GitHub or claiming it",
+                              description="Exit 0 for ready, 1 for healthy idle, 2 for errors or a stopped idle watch.")
+    sub.add_argument("--role", required=True, metavar="NAME")
+    sub.add_argument("--generation", type=int, help="Require this role generation")
     sub = commands.add_parser("inbox", help="Read Claude Code, agy or Orca Bot messages",
                               description="Messages ding sends to a Claude Code or Antigravity (agy) session wait in "
                                           "its inbox. Keep `ding inbox --wait` running as a background task: it exits "
                                           "when messages arrive, which wakes the session; start it again after handling them.")
     sub.add_argument("session", nargs="?", help="Session id (claude:<id>, agy:<id>, or bare id; default: the calling session)")
     sub.add_argument("--role", help="Orca Bot role to claim for or acknowledge")
+    sub.add_argument("--generation", type=int, help="Require this role generation when claiming")
+    sub.add_argument("--receipt", help="Verified external result reference for --ack")
     reading = sub.add_mutually_exclusive_group()
+    reading.add_argument("--review", metavar="BATCH", help="Mark a claim before attempting an external action once")
     reading.add_argument("--claim", action="store_true", help="Claim queued messages for --role as one JSON batch")
     reading.add_argument("--resume", metavar="BATCH", help="Show an open batch again, without claiming new messages")
     reading.add_argument("--ack", metavar="BATCH", help="Acknowledge a batch after handling its messages")
@@ -3340,7 +3354,10 @@ def main(argv=None) -> int:
                                             "Read-only; calls no model.")
     sub.add_argument("--for", dest="role", type=str.strip, metavar="NAME",
                      help="Wake on requests, explicit mentions or review:<NAME> labels, even for an unconfigured NAME; skip issue labels, newly opened PR events and stale/idle checks")
-    sub.add_argument("--background", action="store_true", help="Codex only: start or reuse a tmux watch and wake this thread")
+    sub.add_argument("--via", choices=["orca-bot"], help="Continuously queue GitHub activity for this Bot role")
+    sub.add_argument("--background", action="store_true", help="Start a detached Bot watch or a native Codex tmux watch")
+    sub.add_argument("--stop", action="store_true", help="Request a graceful stop for this Bot watch")
+    sub.add_argument("--bot-worker", help=argparse.SUPPRESS)
     sub.add_argument("--socket", help="Codex App Server Unix socket for --background")
     sub.add_argument("--watch-worker", action="store_true", help=argparse.SUPPRESS)
     sub.set_defaults(record=None, message=None, message_file=None, sender=None)
@@ -3660,9 +3677,16 @@ def main(argv=None) -> int:
             if args.pr is None:
                 from dkitchen import config, verdict
                 return verdict.review_ticket(args, config.load())
+        if args.action == "ready":
+            from dkitchen import config, roles
+            return roles.ready(config.load(), args.role, args.generation)
         if args.action in {"relay", "merge", "review", "log", "watch", "waits"}:
             from dkitchen import config, orchestrate, watch
             settings = config.load()
+            if args.action == "watch" and args.via == "orca-bot":
+                return watch.bot_watch(args, settings, argv[1:])
+            if args.action == "watch" and (args.stop or args.bot_worker):
+                raise ValueError("Use --via orca-bot for Bot watches")
             if args.action == "watch" and orca.in_orca():
                 raise ValueError("Use ding inbox --role NAME --claim in an Orca Bot Home Chat")
             if args.action == "watch" and not args.watch_worker:
@@ -3705,11 +3729,17 @@ def main(argv=None) -> int:
             from dkitchen import config, copies
             return getattr(copies, args.action)(args, config.load())
         if args.action == "inbox":
-            if args.claim or args.ack is not None or args.resume is not None or args.role is not None:
+            if args.generation is not None and not args.claim:
+                raise ValueError("--generation requires --claim")
+            if args.receipt is not None and args.ack is None:
+                raise ValueError("--receipt requires --ack")
+            has_batch = any(value is not None for value in (args.ack, args.resume, args.review))
+            if args.claim or has_batch or args.role is not None:
                 from dkitchen import config, roles
-                if args.session is not None or (args.ack is None and args.resume is None and not (args.claim and args.role)):
-                    raise ValueError("use ding inbox --role NAME --claim, --resume BATCH or --ack BATCH")
-                result = roles.bot_inbox(config.load(), args.role, args.ack, args.resume)
+                if args.session is not None or not (has_batch or args.claim and args.role):
+                    raise ValueError("use ding inbox --role NAME --claim, --resume BATCH, --review BATCH or --ack BATCH")
+                result = roles.bot_inbox(config.load(), args.role, args.ack, args.resume, generation=args.generation,
+                                         review=args.review, receipt=args.receipt)
                 print(json.dumps(result, ensure_ascii=False))
                 return 0
             session = args.session
@@ -3769,7 +3799,7 @@ def main(argv=None) -> int:
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"ding: {exc}", file=sys.stderr)
-        return 1
+        return 2 if args.action == "ready" else 1
 
 
 if __name__ == "__main__":

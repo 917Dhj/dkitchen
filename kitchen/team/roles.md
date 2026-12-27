@@ -6,7 +6,7 @@ Read this once at session start. Before messaging another session, read [relayin
 
 When a session is replaced, edit only this table. Everywhere else, write the role, never a session name.
 
-The table is for people to read. Sessions find each other with `ding role`: the session holding a role runs `ding role take <role>`, and `ding role <role>` prints its session id.
+The table is for people to read. Use `ding role` to find holders and `ding send --role <role> --message …` to reach them. Native Claude Code, Codex and Antigravity (`agy`) sessions can work together by default. Each takes its standing role with `ding role take <role>`.
 
 | Role | Session name |
 | --- | --- |
@@ -14,7 +14,9 @@ The table is for people to read. Sessions find each other with `ding role`: the 
 | Designer | (not yet opened) |
 | Verifier | (not yet opened) |
 
-In a Codex standing role, start [your watch](watch.md) with `--background` after taking the role and again at the end of every round. Read the log named in each watch notification.
+Start [your native watch](watch.md) after taking the role. In Codex, use `--background` and repeat at the end of every round. Read the log named in each watch notification.
+
+For a standing role explicitly assigned to a local Orca Bot, run `ding role take <role> --via orca-bot --bot <id>` in its owner's Home Chat from the kitchen checkout. Follow the [Bot inbox rules](watch.md#orca-bot-inbox). Scheduling is optional. Duties and approvals stay the same, and executors stay native.
 
 ## Duties
 

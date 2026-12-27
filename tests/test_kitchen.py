@@ -8713,3 +8713,241 @@ def test_orca_identity_reports_only_safe_cli_errors(orca_cli_identity, monkeypat
         orca.current()
     assert "private CLI output" not in str(raised.value)
     assert not orca.available(orca.Binding(orca.local_host(), "fixture-bot", "chat-root"))
+
+
+@pytest.fixture
+def bot_watch(tmp_path, monkeypatch):
+    from dkitchen import orca, roles
+
+    cfg = config.Config(root=tmp_path, repo="example/kitchen")
+    monkeypatch.setattr(config, "load", lambda: cfg)
+    monkeypatch.setattr(orca, "verify", lambda bot: orca.Binding(orca.local_host(), bot, "home"))
+    monkeypatch.setattr(orca, "available", lambda binding: True)
+    monkeypatch.setattr(orca, "verify_current", lambda binding: None)
+    monkeypatch.setattr(watch, "gh", lambda *a: pytest.fail("unexpected GitHub request"))
+    monkeypatch.setattr(watch, "now", lambda: "2026-12-01T10:00:00Z")
+    assert ding.main(["role", "take", "Designer", "--via", "orca-bot", "--bot", "test"]) == 0
+    owner = roles.assignment("Designer", cfg)
+    cmd = ["watch", "--via", "orca-bot", "--for", "Designer"]
+    return SimpleNamespace(cfg=cfg, owner=owner, path=watch.default_state(cfg.repo, "Designer"),
+                           run=[*cmd, "--interval", "0.01", "--settle", "0", "--max-errors", "1",
+                                "--since", "2026-12-01T09:00:00Z"], stop=[*cmd, "--stop"])
+
+
+@pytest.mark.parametrize("crash", ["before", "after", "enqueued"])
+def test_orca_watch_recovers_the_cursor_and_one_copy_of_the_batch(bot_watch, monkeypatch, crash):
+    from dkitchen import orca, roles
+
+    box = bot_watch
+    replace, enqueue = Path.replace, orca.enqueue
+    proposed = []
+
+    def collect(config, repo, since, labels_since, seen, *args, **kwargs):
+        if "still waiting" in seen:
+            assert ding.main(box.stop) == 0
+            return []
+        return [(watch.now(), "still waiting", True)]
+
+    def replace_cursor(src, dst):
+        if dst == box.path and (pending := json.loads(src.read_text()).get("bot_pending")):
+            proposed.append(pending["id"])
+            if crash == "before":
+                raise OSError("before cursor commit")
+            if crash == "after":
+                replace(src, dst)
+                raise OSError("after cursor commit")
+        return replace(src, dst)
+
+    def enqueue_and_fail(event):
+        enqueue(event)
+        raise OSError("after inbox commit")
+
+    monkeypatch.setattr(watch, "collect", collect)
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "replace", replace_cursor)
+        fault.setattr(orca, "enqueue", enqueue_and_fail)
+        assert ding.main(box.run) == 1
+    state = json.loads(box.path.read_text())
+    assert ("bot_pending" in state) == (crash != "before")
+    assert state["since"] == (box.run[-1] if crash == "before" else watch.now())
+    assert ding.main(box.run) == 0
+    state = json.loads(box.path.read_text())
+    assert "bot_pending" not in state and state["seen"] == {"still waiting": watch.now()}
+    assert state["since"] == state["labels_since"] == watch.now()
+    claim = roles.bot_inbox(box.cfg, "Designer", None, None)
+    message, = claim["messages"]
+    assert message["sender"] == "ding watch" and message["text"] == "still waiting"
+    if crash != "before":
+        assert proposed == [message["id"]]
+    assert not roles.bot_inbox(box.cfg, "Designer", None, None)["messages"]
+
+
+def test_orca_watch_stays_up_for_same_second_events_and_stops_cleanly(bot_watch, monkeypatch):
+    from dkitchen import orca, roles
+
+    observed = []
+
+    def collect(config, repo, since, labels_since, seen, *args, **kwargs):
+        observed.append(set(seen))
+        if len(observed) > 6:
+            raise RuntimeError("watch did not advance")
+        if len(seen) == 2:
+            assert ding.main(bot_watch.stop) == 0
+            return []
+        return [(watch.now(), ["first", "second"][len(seen)], True)]
+
+    monkeypatch.setattr(watch, "collect", collect)
+    assert ding.main(bot_watch.run) == 0
+    assert observed == [set(), set(), {"first"}, {"first"}, {"first", "second"}]
+    assert watch.bot_health(**bot_watch.owner.route)["state"] == "stopped"
+    assert ding.main(["send", "--role", "Designer", "--from", "Verifier", "peer"]) == 0
+    batch = roles.bot_inbox(bot_watch.cfg, "Designer", None, None, generation=1)
+    assert [row["text"] for row in batch["messages"]] == ["first", "second", "[from Verifier]\npeer"]
+    assert len({row["id"] for row in batch["messages"]}) == 3
+    assert not orca.has_mail("example/kitchen", "Designer")
+
+
+def test_orca_watch_losing_the_role_mid_poll_cannot_advance_or_deliver(bot_watch, monkeypatch):
+    from dkitchen import orca
+
+    def takeover(*args, **kwargs):
+        assert ding.main(["role", "take", "Designer", "--via", "orca-bot", "--bot", "new"]) == 0
+        return [(watch.now(), "obsolete", True)]
+
+    monkeypatch.setattr(watch, "collect", takeover)
+    assert ding.main(bot_watch.run) == 0
+    assert json.loads(bot_watch.path.read_text())["since"] == bot_watch.run[-1]
+    assert not orca.has_mail("example/kitchen", "Designer")
+    assert ding.main(["ready", "--role", "Designer", "--generation", "1"]) == 2
+    assert ding.main(["inbox", "--role", "Designer", "--claim", "--generation", "1"]) == 1
+
+
+def test_orca_watch_recovers_committed_mail_before_native_handoff(bot_watch, monkeypatch, capsys):
+    from dkitchen import orca
+
+    def unavailable(event):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(watch, "collect", lambda *args, **kw: [(watch.now(), "unpublished", True)])
+    with monkeypatch.context() as patch:
+        patch.setattr(orca, "enqueue", unavailable)
+        assert ding.main(bot_watch.run) == 1
+    pending = json.loads(bot_watch.path.read_text())["bot_pending"]
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", "native")
+    capsys.readouterr()
+    assert ding.main(["role", "take", "Designer"]) == 0
+    output = capsys.readouterr().out
+    assert output.count("unpublished") == 1 and pending["id"] in output
+    assert "bot_pending" not in json.loads(bot_watch.path.read_text())
+    assert orca.delivery(bot_watch.cfg.repo, pending["id"])["state"] == "handed_over"
+
+
+def test_orca_ready_is_local_and_distinguishes_unhealthy_idle_and_pending(bot_watch, monkeypatch):
+    from dkitchen import orca
+
+    check = ["ready", "--role", "Designer"]
+    owner = bot_watch.owner
+    worker = watch.BotWatch(owner)
+    monkeypatch.setattr(orca, "available", lambda *a: pytest.fail("no CLI when idle"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("unexpected subprocess"))
+    assert ding.main(check) == 2
+    with ding.writer(worker.path.with_suffix(".lock")):
+        worker.update("running")
+        assert ding.main(check) == 1
+        assert ding.main(bot_watch.run) == 1
+        worker.status["heartbeat_ns"] = 1
+        watch._replace(worker.path, worker.status)
+        assert watch.bot_health(**owner.route)["state"] == "stale"
+        assert ding.main(check) == 2
+        worker.update("error", "poll failed")
+        assert ding.main(check) == 2
+        worker.update("running")
+    assert ding.main(check) == 2
+    orca.enqueue({**owner.route, "sender": "peer", "client_message_id": "fixture", "message": "test"})
+    monkeypatch.setattr(orca, "available", lambda *a: False)
+    assert ding.main(check) == 2
+    monkeypatch.setattr(orca, "available", lambda *a: True)
+    assert [ding.main(check) for _ in range(2)] == [0, 0]
+    assert orca.outstanding(**owner.route)["pending"] == 1
+    monkeypatch.setattr(config, "load", lambda: config.Config(root=bot_watch.cfg.root))
+    assert ding.main(check) == 2
+
+
+def test_orca_watch_poll_failure_keeps_last_error_but_no_private_output(bot_watch, monkeypatch):
+    def failed(*a, **kw):
+        raise RuntimeError("private response")
+
+    monkeypatch.setattr(watch, "collect", failed)
+    assert ding.main(bot_watch.run) == 2
+    health = watch.bot_health(**bot_watch.owner.route)
+    assert health["state"] == "stopped"
+    assert "RuntimeError" in health["last_error"] and "private response" not in str(health)
+    assert ding.main(["ready", "--role", "Designer"]) == 2
+
+
+def test_orca_watch_uses_stable_keys_for_edits_during_the_cursor_second(bot_watch, monkeypatch):
+    item = comment(42, executor("Status: in progress\nWaiting on: Designer\nKey numbers: 1\nNext: review"))
+    item.update(created_at="2026-12-01T09:55:00Z", updated_at=watch.now())
+    other = {**item, "html_url": "different-comment"}
+    monkeypatch.setattr(watch, "recent_comments", lambda repo, since: [item])
+    args = (bot_watch.cfg, bot_watch.cfg.repo)
+    event, = watch.collect(*args, bot_watch.run[-1], "", set(), set(), role="Designer")
+    monkeypatch.setattr(watch, "recent_comments", lambda repo, since: [item, other])
+    new, = watch.collect(*args, watch.now(), "", {event[1]}, set(), role="Designer")
+    assert new[1].endswith("different-comment")
+
+
+def test_orca_ready_reports_invalid_health_as_an_error(bot_watch):
+    health = watch._health_path(bot_watch.owner.repo, bot_watch.owner.role)
+    health.parent.mkdir(parents=True)
+    health.write_text("{}")
+    assert ding.main(["ready", "--role", "Designer"]) == 2
+
+
+def test_orca_watch_separates_default_cursors_with_colliding_repository_names(tmp_path):
+    first, second = "one/two-three", "one-two/three"
+    path = watch.default_state(first, "Designer")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"watch_repo": first, "since": "2026-12-01T00:00:00Z"}))
+    assert watch.default_state(first, "Designer") == path
+    assert watch.default_state(second, "Designer") != path
+
+
+def test_orca_background_watch_starts_stops_and_restarts(orca_cli_identity, tmp_path, monkeypatch):
+    from dkitchen import roles
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".dkitchen.toml").write_text('repo = "example/kitchen"\n')
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(Path(ding.__file__).parents[1]))
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nprintf 'HTTP/2 200 OK\\n\\n[]\\n'\n")
+    gh.chmod(0o700)
+    cfg = config.Config(root=tmp_path, repo="example/kitchen")
+    monkeypatch.setattr(config, "load", lambda: cfg)
+    assert ding.main(["role", "take", "Designer", "--via", "orca-bot", "--bot", "fixture-bot"]) == 0
+    owner = roles.assignment("Designer", cfg)
+    cmd = ["watch", "--via", "orca-bot", "--for", "Designer", "--interval", "0.1", "--settle", "0"]
+    children = []
+    original = subprocess.Popen
+
+    def start(*args, **kwargs):
+        child = original(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    for attempt in range(2):
+        try:
+            assert ding.main([*cmd, "--background"]) == 0
+            assert watch.bot_health(**owner.route)["pid"] == children[attempt].pid
+            assert ding.main(["ready", "--role", "Designer"]) == 1
+            assert ding.main(cmd) == 1
+            assert ding.main([*cmd, "--stop"]) == 0
+            assert children[attempt].wait(timeout=10) == 0
+            assert ding.main(["ready", "--role", "Designer"]) == 2
+        finally:
+            for worker in children:
+                if worker.poll() is None:
+                    worker.terminate()
+                    worker.wait(timeout=10)
