@@ -974,14 +974,22 @@ def test_handoff_and_waiter_do_not_print_the_same_message(claude_designer, monke
     assert capsys.readouterr().out.count("only once") == 1
 
 
-def test_slow_role_handoff_does_not_block_other_roles(claude_designer, monkeypatch):
+@pytest.mark.parametrize("role, verifier", [("Verifier", "native-verifier"), ("Verifier", CLAUDE_ID),
+                                           ("Designer", CLAUDE_ID)])
+def test_slow_role_handoff_does_not_block_delivery(claude_designer, monkeypatch, capsys, role, verifier):
+    sent = False
+
     def send_while_paused():
-        result = subprocess.run([sys.executable, "-m", "dkitchen.ding", "send", "--role", "Verifier", "verify"],
+        nonlocal sent
+        if sent:
+            return
+        sent = True
+        result = subprocess.run([sys.executable, "-m", "dkitchen.ding", "send", "--role", role, "next message"],
                                 capture_output=True, text=True, timeout=5, check=False,
                                 env={**os.environ, "PYTHONPATH": str(Path(ding.__file__).parents[1])})
         assert result.returncode == ding.NO_LISTENER_EXIT, result.stderr
 
-    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", "native-verifier")
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", verifier)
     assert ding.main(["role", "take", "Verifier"]) == 0
     monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
     assert ding.main(["send", "--role", "Designer", "large brief"]) == ding.NO_LISTENER_EXIT
@@ -989,7 +997,11 @@ def test_slow_role_handoff_does_not_block_other_roles(claude_designer, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(sys.stdout, "flush", send_while_paused)
         assert ding.main(["role", "take", "Designer"]) == 0
-    assert len(inbox.take("native-verifier")) == 1
+    out = capsys.readouterr().out
+    assert sent and out.count("large brief") == 1
+    assert out.count("next message") == int(role == "Designer")
+    assert len(inbox.take(verifier)) == int(role == "Verifier")
+    assert not inbox.pending(CLAUDE_ID)
 
 
 def test_role_handoff_can_retry_after_output_failure(claude_designer, monkeypatch, capsys):
