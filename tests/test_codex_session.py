@@ -383,9 +383,11 @@ def test_multi_socket_probes_all_daemons_for_name_uuid_role_and_run(tmp_path, mo
     assert delivered[-1] == (missing_id, "explicit", s1)
 
     # Role held by Codex thread probes all live sockets and routes to the matching daemon.
-    from dkitchen import config, roles
+    from dkitchen import config
     monkeypatch.setattr(config, "load", lambda *a: config.Config(root=tmp_path, repo="example/project"))
-    monkeypatch.setattr(roles, "target", lambda role, cfg: third_id)
+    with monkeypatch.context() as env:
+        env.setenv("CODEX_THREAD_ID", third_id)
+        assert ding.main(["role", "take", "Designer"]) == 0
     assert ding.main(["send", "--role", "Designer", "--message", "hi role"]) == 0
     assert delivered[-1] == (third_id, "hi role", s2)
 

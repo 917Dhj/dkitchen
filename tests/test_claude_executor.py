@@ -3,10 +3,11 @@
 import fcntl
 import json
 import os
-from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -842,6 +843,83 @@ def test_watch_leaves_the_inbox_to_a_separate_waiter(tmp_path, monkeypatch, wait
     assert code == 0 and "for the waiter" not in captured.out
     assert "leaves messages to it" in captured.err
     assert len(inbox.pending(AGY_ID)) == 1
+
+
+@pytest.fixture
+def claude_designer(tmp_path, monkeypatch):
+    (tmp_path / ".dkitchen.toml").write_text(
+        'repo = "example/isolated-fixture"\n[roles.aliases]\nDesigner = ["Design"]\n')
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+
+
+@pytest.mark.parametrize("holders,changes", [((CLAUDE_ID, AGY_ID), 1), ((AGY_ID, CLAUDE_ID), 2)], ids=["AAB", "ABA"])
+def test_send_role_rejects_stale_intent(claude_designer, holders, changes, monkeypatch, capsys):
+    identities = {CLAUDE_ID: {"CLAUDE_CODE_HOST_SESSION_ID": CLAUDE_ID},
+                  AGY_ID: {"ANTIGRAVITY_CONVERSATION_ID": AGY_ID}}
+    append = ding.append_jsonl
+
+    def take_after_intent(path, event):
+        append(path, event)
+        if event.get("event") == "send_intent":
+            for holder in holders:
+                env = {**os.environ, **identities[holder], "PYTHONPATH": str(Path(ding.__file__).parents[1])}
+                result = subprocess.run([sys.executable, "-m", "dkitchen.ding", "role", "take", "Designer"],
+                                        env=env, check=False, capture_output=True, text=True, timeout=10)
+                assert result.returncode == 0, result.stderr
+                assert event["client_message_id"] not in result.stdout
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ding, "append_jsonl", take_after_intent)
+        code = ding.main(["send", "--role", "Design", "--allow-no-listener", "--message", "late"])
+    assert [[event["text"] for event in inbox.events(inbox.paths(session)[0]) if event["event"] == "message"]
+            for session in (CLAUDE_ID, AGY_ID)] == [[], []]
+    assert code == 1 and "not delivered" in capsys.readouterr().err
+    intent, result = inbox.events(ding.run_registry().with_name("sent.jsonl"))
+    assert (intent["event"], result["event"], result["outcome"]) == ("send_intent", "send_result", "failed")
+    assert intent["client_message_id"] == result["client_message_id"]
+    assert intent["thread_id"] == f"claude:{CLAUDE_ID}"
+    assert (intent["repo"], intent["role"]) == ("example/isolated-fixture", "Designer")
+    assert result["generation"] == intent["generation"]
+    assert ding.main(["send", "--role", "Designer", "--allow-no-listener", "--message", "fresh"]) == 0
+    fresh, = inbox.take(holders[-1])
+    assert fresh["text"] == "fresh" and fresh["generation"] == intent["generation"] + changes
+
+
+@pytest.mark.parametrize("also_verifier", [False, True], ids=["direct", "multi-role"])
+def test_role_take_hands_over_only_its_own_mail(claude_designer, also_verifier, monkeypatch, capsys):
+    if also_verifier:
+        monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+        assert ding.main(["role", "take", "Verifier"]) == 0
+        monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+        assert ding.main(["send", "--role", "Verifier", "--message", "verify"]) == ding.NO_LISTENER_EXIT
+    assert ding.main(["send", f"claude:{CLAUDE_ID}", "--message", "private"]) == ding.NO_LISTENER_EXIT
+    assert ding.main(["send", "--role", "Design", "--message", "design brief"]) == ding.NO_LISTENER_EXIT
+    brief = inbox.pending(CLAUDE_ID)[-1]
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    capsys.readouterr()
+    assert ding.main(["role", "take", "Designer"]) == 0
+    out = capsys.readouterr().out
+    assert out.count(brief["id"]) == out.count("design brief") == 1
+    assert "private" not in out and "verify" not in out
+    assert (brief["repo"], brief["role"]) == ("example/isolated-fixture", "Designer")
+    assert ding.main(["role", "take", "Designer"]) == 0
+    assert brief["id"] not in capsys.readouterr().out and inbox.pending(AGY_ID) == []
+    expected = ["verify", "private"] if also_verifier else ["private"]
+    assert [message["text"] for message in inbox.take(CLAUDE_ID)] == expected
+
+
+def test_handoff_and_waiter_do_not_print_the_same_message(claude_designer, monkeypatch, capsys):
+    assert ding.main(["send", "--role", "Designer", "--message", "only once"]) == ding.NO_LISTENER_EXIT
+    with inbox.listening(CLAUDE_ID) as poll:
+        messages = poll()
+        assert len(messages) == 1
+        monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+        assert ding.main(["role", "take", "Designer"]) == 0
+        inbox.show(CLAUDE_ID, messages, sys.stdout)
+    assert capsys.readouterr().out.count("only once") == 1
 
 
 def test_role_take_hands_over_unread_messages(tmp_path, monkeypatch, capsys):
