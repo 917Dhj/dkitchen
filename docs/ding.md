@@ -8,6 +8,7 @@ It talks to Codex sessions through the Codex App Server. Claude Code and Antigra
 - [A quick tour](#a-quick-tour)
 - [Create a session: `new`](#create-a-session-new)
 - [Choosing a session](#choosing-a-session)
+- [Inspect an Orca executor](#inspect-an-orca-executor)
 - [Closing a ticket: `own` and `close`](#closing-a-ticket-own-and-close)
 - [Rename a session: `rename`](#rename-a-session-rename)
 - [See what everyone is doing: `board`](#see-what-everyone-is-doing-board)
@@ -197,6 +198,51 @@ Run the waiter alone: no `&`, no redirection, nothing chained before it, the sam
 
 **Seeing Claude Code executors.** `claim` records the ticket and working directory, and each waiter its transcript id, start, a heartbeat every minute, and its stop. From these, `board` lists a Claude Code session ([below](#see-what-everyone-is-doing-board)) while its waiter runs and for 24 hours after its last activity, `read` prints the last reply in its transcript, and the orchestrator's `ding watch` reports an in-progress executor whose waiter has been gone for `[watch] executor_listener_minutes`. All of this reads files on the host where the session runs.
 
+## Inspect an Orca executor
+
+This is a read-only check for a local Orca Codex Chat in an existing worktree. Use a test kitchen and a local ticket fixture. Keep real executors native. This version does not create Orca executor bindings, dispatch work to a Chat or enable claims from Orca. [Orca Bot roles](#taking-a-standing-role-in-an-orca-bot) have a separate inbox.
+
+In the fixture, put these lines together in the same owner record. All three use the Codex thread ID.
+
+```text
+Codex owner: 00000000-0000-4000-8000-000000000001
+Codex session: 00000000-0000-4000-8000-000000000001
+Orca executor: 00000000-0000-4000-8000-000000000001
+```
+
+Keep the binding in the trusted local state directory at `$XDG_STATE_HOME/ding/orca/executors/<thread-id>.json` (default state home `~/.local/state`). Keep host, runtime, Chat and worktree identifiers off the ticket. A fixture for ticket 42 uses the following fields.
+
+```json
+{
+  "repo": "example/kitchen",
+  "ticket": 42,
+  "thread_id": "00000000-0000-4000-8000-000000000001",
+  "host": "<SHA-256 of the local hostname>",
+  "runtime_id": "<local Orca runtime ID>",
+  "session_id": "<Orca Chat ID>",
+  "worktree_id": "<Orca workspace ID>::/absolute/worktree/path",
+  "released": false,
+  "pending": false
+}
+```
+
+Use the runtime, Chat and worktree IDs returned by `orca agent show <id> --environment local --json`. The binding pins one local Chat to one ticket. `released` records explicit handback. `pending` means a dispatch still needs reconciliation. An idle chat alone establishes neither fact.
+
+```bash
+ding status --issue 42
+ding info --issue 42
+ding read --issue 42 --head
+ding board --no-issue-lookup --no-head
+ding close 42 --dry-run
+```
+
+- Prefer the ticket number. The marker tells `ding` to check Orca even if this host lacks the binding. A bare UUID alone cannot identify the transport on a host without that file. The latest owner answers queries. Earlier Orca owners still protect the ticket.
+- `status` reports `transport`, `type` and any `blocker`. A Chat can be `working` while the shared Codex App Server reports `notLoaded`. A missing binding, a changed identity or a failed lookup gives `unknown`. The query never resumes the thread. `read` shows the latest assistant message only when the Chat is `done`.
+- The board checks the ticket for an Orca marker before reading a named thread's reply. Set `repo` in the kitchen config for offline checks. With `--no-issue-lookup`, only a local binding identifies an Orca Chat. It appears once, even if the shared socket is down. A Chat title cannot override the bound ticket number.
+- `send`, `rename` and `run` refuse Orca executor targets. Native `new --issue` and `claim` cannot use `--replace` to bypass an unresolved Orca executor.
+
+Upgrade every host that dispatches or closes tickets before using marked tickets. Older clients can miss the marker. To roll back, stop adding bindings, retain existing markers and local records, and keep the guards in place until every executor has handed back its work and outstanding actions have been reconciled.
+
 ## Closing a ticket: `own` and `close`
 
 Worktrees and run copies belong to one ticket, so ding keeps a local registry of them (`copies.jsonl`, [below](#files-ding-keeps)) and removes them when the ticket closes. `ding claim` registers the executor's worktree. A tool that makes another copy for a ticket, such as a run snapshot or a scratch folder, registers it:
@@ -207,7 +253,11 @@ ding close 57 --comment 'Merged in #60.'   # the orchestrator, instead of `gh is
 ding close 57 --dry-run                    # print the plan; change nothing
 ```
 
-`close` always closes the issue with `gh` (with `--comment` when given), whatever the owner state. After a successful close it archives the ticket's idle/unloaded Codex owners (`thread/archive`) and idle Antigravity owners (leaving active sessions alone; with `--dry-run`, it prints what would be closed and archived without changing anything). It then handles each copy registered to that ticket:
+`close` reads the full owner history before it writes to GitHub. If the lookup fails, the ticket stays open. Use `--dry-run` to see the decision without changing anything.
+
+**With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, all bound Chats must be verified, done and explicitly released. A pending dispatch, an unresolved run, a live tmux job or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place. Closing another ticket also preserves copies that overlap a locally bound Orca worktree.
+
+**For native tickets**, `close` closes the issue with `gh` (with `--comment` when given), even if a native owner is working. After a successful close it archives the ticket's idle/unloaded Codex owners (`thread/archive`) and idle Antigravity owners (leaving active sessions alone; with `--dry-run`, it prints what would be closed and archived without changing anything). It then handles each copy registered to that ticket:
 
 - if an owner is still working right now (Codex `status.type == "active"`, or active Claude Code / Antigravity), or if the Codex App Server cannot be reached or a socket probe fails while any Codex owner is not found on reachable sockets, the copy stays (with one line naming the owner or failed sockets and the kept path);
 - a worktree is removed with `git worktree remove`, never with `--force`, so a worktree with uncommitted or untracked files stays;
