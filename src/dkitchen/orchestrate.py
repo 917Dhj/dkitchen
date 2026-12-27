@@ -6,6 +6,7 @@
   first, against the default-branch tip, and a nonzero exit refuses.
 - relay: send a message to a ticket's executor with `ding send`, then leave the matching ticket comment. By default
   the message goes into the executor's current turn and replaces the orchestrator's relays still queued for it.
+  Orca Chats require --queue, enforced by the same send operation before contacting the Chat.
 - log: post one entry to the orchestrator log, stamped with the current UTC time.
 Relay and log comments carry the orchestrator signature; review comments identify the reviewed commit.
 """
@@ -545,6 +546,9 @@ def merge(args, config: Config) -> int:
 
 def relay(args, config: Config) -> int:
     repo = config.repository()
+    ding.guard_dispatch(repo, args.ticket)
+    if args.to and ding.orca_owner_threads(repo, args.ticket, ding.ticket_owners(repo, args.ticket)):
+        return fail("This ticket has an Orca executor. Omit --to and use ding relay --queue to reach its current owner.")
     message = ding.message_text(args.message, args.message_file, None)
     target = args.to or f"{repo}#{args.ticket}"
     queue = getattr(args, "queue", False)
@@ -563,8 +567,8 @@ def relay(args, config: Config) -> int:
     if code == ding.NO_LISTENER_EXIT:
         print(f"ding: {ding.no_listener_note(target)}", file=sys.stderr)
     elif code:
-        return fail("ding send did not confirm delivery; check ~/.local/state/ding/sent.jsonl before sending again. "
-                    "No comment was left.")
+        return fail("ding send did not confirm delivery. No comment was left. "
+                    "If a message ID was issued, check it with `ding delivery ID` before sending again.")
     if args.no_comment:
         return 0
     return comment(config, repo, args.ticket, signed(args.comment or message, config))

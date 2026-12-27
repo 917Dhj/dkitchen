@@ -1,4 +1,4 @@
-"""Identity and local delivery for Orca Bot roles and read-only checks for executor chats."""
+"""Identity and local delivery for Orca Bot roles and Codex executor chats."""
 from __future__ import annotations
 
 import json
@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 PREFIX = "orca-bot:"
 CHAT_PREFIX = "orca-chat:"
+HANDBACK_REQUIRED = "Orca executor not released"
 _SESSION_ID = "ORCA_AGENT_SESSION_ID"
 _CLI_TIMEOUT = 5
 _EXECUTOR_TIMEOUT = 3
@@ -52,7 +53,7 @@ def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CL
     except (OSError, subprocess.SubprocessError):
         raise ValueError("Local Orca CLI is unavailable") from None
     try:
-        response = json.loads(process.stdout)
+        response = json.loads(process.stdout, object_pairs_hook=_unique_fields)
     except ValueError:
         raise ValueError("Orca CLI returned incompatible metadata") from None
     if not isinstance(response, dict) or response.get("ok") is not True:
@@ -82,6 +83,19 @@ class ExecutorStatus:
     cwd: str
     reply: str | None
     blocker: str | None
+
+
+class ExecutorError(ValueError):
+    """Expose only receipt identifiers, never the CLI's echoed command or message."""
+
+    def __init__(self, message: str, *, operation_id: str | None = None, session_id: str | None = None,
+                 request_id: str | None = None, message_id: str | None = None, retryable: bool = False):
+        super().__init__(message)
+        self.operation_id = operation_id
+        self.session_id = session_id
+        self.request_id = request_id
+        self.message_id = message_id
+        self.retryable = retryable
 
 
 def _executor_directory() -> Path:
@@ -132,8 +146,15 @@ def _executor_records() -> Iterator[dict]:
 def protects_copy(path: Path) -> bool:
     """An older ticket may still have the same worktree or its parent in the copy registry."""
     target = path.resolve()
-    for binding in executor_paths():
-        row = _executor_record(binding)
+    # A launch can own a worktree before the first turn has a Codex thread ID.
+    intents = (_executor_directory().parent / "dispatch").glob("*/*/*.json")
+    for binding in [*executor_paths(), *intents]:
+        try:
+            row = json.loads(binding.read_bytes(), object_pairs_hook=_unique_fields)
+        except (OSError, ValueError, RecursionError):
+            return True
+        if not isinstance(row, dict):
+            return True
         worktree = row.get("worktree_id") if row else None
         cwd = worktree.partition("::")[2] if isinstance(worktree, str) else ""
         if not cwd.startswith("/") or "\0" in cwd:
@@ -147,6 +168,77 @@ def protects_copy(path: Path) -> bool:
 def executor_keys() -> Iterator[tuple[str, int, str]]:
     for row in _executor_records():
         yield row["repo"], row["ticket"], row["thread_id"]
+
+
+def _identifier(value) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value))
+
+
+def _conflicting_chat(binding: dict, thread_id: str) -> bool:
+    return any(other["thread_id"] != thread_id and all(
+        other.get(key) == binding[key] for key in ("host", "runtime_id", "session_id")
+    ) for other in _executor_records())
+
+
+def executor_worktree(cwd: Path, *, timeout: float = _CLI_TIMEOUT) -> dict:
+    """Only a local, independent Orca-managed checkout can receive a new Chat."""
+    try:
+        path = str(cwd.resolve(strict=True))
+        result, runtime = _metadata("worktree", "show", "--worktree", f"path:{path}", timeout=timeout)
+    except (OSError, ValueError, RecursionError):
+        raise ExecutorError("Cannot verify a unique local Orca worktree") from None
+    tree = result.get("worktree")
+    if (not isinstance(tree, dict) or "server" in tree or tree.get("hostId") != "local"
+            or tree.get("isMainWorktree") is not False or tree.get("isBare") is not False
+            or tree.get("isArchived") is not False or not _identifier(tree.get("repoId"))
+            or tree.get("path") != path or tree.get("id") != f"{tree['repoId']}::{path}"
+            or not _identifier(tree.get("instanceId"))):
+        raise ExecutorError("Expected an independent local Orca worktree")
+    return {"host": local_host(), "runtime_id": runtime, "worktree_id": tree["id"], "instance_id": tree["instanceId"]}
+
+
+def _check_worktree(binding: dict, *, timeout: float = _CLI_TIMEOUT) -> Path:
+    tree = binding.get("worktree_id")
+    if (binding.get("host") != local_host() or not isinstance(tree, str)
+            or not tree.partition("::")[2].startswith("/") or not _identifier(binding.get("instance_id"))):
+        raise ExecutorError("Invalid local Orca executor worktree binding")
+    path = Path(tree.partition("::")[2])
+    current = executor_worktree(path, timeout=timeout)
+    if any(binding.get(key) != value for key, value in current.items()):
+        raise ExecutorError("Orca executor worktree or runtime changed")
+    return path
+
+
+def _chat_place(binding: dict, deadline: float, *, blank: bool = False) -> dict:
+    session = binding.get("session_id")
+    if not _identifier(session) or binding.get("host") != local_host():
+        raise ExecutorError("Invalid local Orca executor session")
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError
+        result, _ = _metadata("agent", "show", session, runtime_id=binding["runtime_id"], timeout=remaining)
+        places = _rows(result, "places")
+    except (OSError, ValueError, RecursionError):
+        raise ExecutorError("Local Orca chat unavailable or runtime changed") from None
+    if "server" in result or result.get("kind") != "chat" or result.get("orcaSessionId") != session:
+        raise ExecutorError("Orca chat missing, changed or ambiguous")
+    # Orca publishes a place after the first turn. Only a verified blank launch can lack one.
+    if blank and not places:
+        return {}
+    if len(places) != 1:
+        raise ExecutorError("Orca chat missing, changed or ambiguous")
+    place = places[0]
+    # A cleared chat can keep its root ID while the active pane moves to a different session.
+    pane = place.get("paneKey")
+    if pane is not None and (not isinstance(pane, str) or pane.partition(":")[0] != f"structured-agent-session-{session}"):
+        raise ExecutorError("Orca chat session changed")
+    if ("server" in place or place.get("kind") != "chat" or place.get("agent") != "codex" or place.get("hostId") != "local"
+            or place.get("orcaSessionId") != session or place.get("worktreeId") != binding["worktree_id"]
+            or place.get("state") not in ("working", "done")
+            or place["state"] == "done" and place.get("mainAgentState", "done") != "done"):
+        raise ExecutorError("Orca chat identity changed")
+    return place
 
 
 def executor_status(repo: str, number: int, thread_id: str, *, deadline: float | None = None) -> ExecutorStatus:
@@ -164,42 +256,32 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
     row = _executor_record(path)
     if not row or (row["repo"], row["ticket"]) != (repo, number):
         return unknown("missing or mismatched local binding")
-    if (set(row) != {"repo", "ticket", "thread_id", "host", "runtime_id", "session_id", "worktree_id",
-                     "released", "pending"}
+    if (set(row) - {"instance_id"} != {"repo", "ticket", "thread_id", "host", "runtime_id", "session_id",
+                                      "worktree_id", "released", "pending"}
             or not all(isinstance(row[k], str) and row[k].strip()
                        for k in ("host", "runtime_id", "session_id", "worktree_id"))
             or not isinstance(row["released"], bool) or not isinstance(row["pending"], bool)):
         return unknown("invalid local binding")
     session = row["session_id"]
     workspace, _, cwd = row["worktree_id"].partition("::")
-    if (not workspace or not cwd.startswith("/") or "\0" in cwd
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", session)):
+    if not workspace or not cwd.startswith("/") or "\0" in cwd or not _identifier(session):
         return unknown("invalid worktree or chat ID")
     try:
         if row["host"] != local_host():
             return unknown("binding belongs to another host")
-        if any((other.get("host"), other.get("runtime_id"), other.get("session_id"))
-               == (row["host"], row["runtime_id"], session)
-               for other in _executor_records() if other["thread_id"] != thread_id):
+        if _conflicting_chat(row, thread_id):
             return unknown("conflicting chat bindings")
         remaining = end - time.monotonic()
         if remaining <= 0:
             return unknown("status deadline exceeded")
-        result, _ = _metadata("agent", "show", session, runtime_id=row["runtime_id"], timeout=remaining)
-        places = _rows(result, "places")
+        if "instance_id" in row:
+            _check_worktree(row, timeout=remaining)
+        place = _chat_place(row, end)
     except (OSError, ValueError, RecursionError):
         return unknown("local chat unavailable or runtime changed")
     if _executor_record(path) != row:
         return unknown("binding changed during status check")
-    if result.get("kind") != "chat" or result.get("orcaSessionId") != session or len(places) != 1:
-        return unknown("chat missing, changed or ambiguous")
-    place = places[0]
-    if ("server" in place or place.get("kind") != "chat" or place.get("agent") != "codex" or place.get("hostId") != "local"
-            or place.get("orcaSessionId") != session or place.get("worktreeId") != row["worktree_id"]):
-        return unknown("chat identity changed")
-    state = place.get("state")
-    if state not in ("working", "done") or state == "done" and place.get("mainAgentState", state) != state:
-        return unknown("unverified chat state")
+    state = place["state"]
     name, reply = place.get("title"), place.get("lastAssistantMessage")
     blocker = None
     if row["pending"]:
@@ -207,9 +289,182 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
     elif state == "working":
         blocker = "Orca executor still working"
     elif not row["released"]:
-        blocker = "Orca executor not released"
+        blocker = HANDBACK_REQUIRED
     return ExecutorStatus(thread_id, state, name if isinstance(name, str) and name else "Orca executor",
                           cwd, reply if isinstance(reply, str) else None, blocker)
+
+
+def _operation_id(value) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9]{13}-[0-9a-f]{32}", value))
+
+
+def _request_id(value) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", value))
+
+
+def verify_executor(binding: dict, *, caller: bool = False) -> None:
+    cwd = _check_worktree(binding)
+    blank = not caller and binding.get("thread_id") is None and _operation_id(binding.get("operation_id"))
+    place = _chat_place(binding, time.monotonic() + _EXECUTOR_TIMEOUT, blank=blank)
+    if not caller:
+        if blank and (place.get("lastAssistantMessage") or place.get("state") == "working"):
+            raise ExecutorError("Orca executor launch did not yield an empty chat")
+        return
+    session = binding["session_id"]
+    if os.environ.get(_SESSION_ID) != session or Path.cwd().resolve() != cwd:
+        raise ExecutorError("Run this in the dispatched Orca executor chat and worktree")
+    try:
+        status, runtime = _metadata("status", runtime_id=binding["runtime_id"])
+        bots, _ = _metadata("bot", "list", runtime_id=runtime)
+        bot_rows = _rows(bots, "bots")
+    except (OSError, ValueError, RecursionError):
+        raise ExecutorError("Cannot verify the local Orca caller") from None
+    identity = status.get("caller")
+    host = status.get("runtime")
+    if (not isinstance(identity, dict) or identity.get("live") is not True
+            or identity.get("orcaSessionId") != f"orca_session_id:{session}"
+            or not isinstance(host, dict) or host.get("reachable") is not True or host.get("runtimeId") != runtime
+            or not isinstance(status.get("target"), dict) or status["target"].get("kind") != "local"
+            or any(bot.get("self") for bot in bot_rows)):
+        raise ExecutorError("The caller is not the dispatched Orca executor")
+
+
+def executor_binding(repo: str, number: int, thread_id: str, binding: dict) -> dict:
+    executor_path(thread_id)
+    if os.environ.get("CODEX_THREAD_ID") != thread_id:
+        raise ExecutorError("Mismatched Orca executor thread")
+    verify_executor(binding, caller=True)
+    if _conflicting_chat(binding, thread_id):
+        raise ExecutorError("Conflicting Orca executor bindings")
+    pins = {k: binding[k] for k in ("host", "runtime_id", "worktree_id", "instance_id", "session_id")}
+    return dict(pins, repo=repo, ticket=number, thread_id=thread_id, released=False, pending=False)
+
+
+def executor_address(thread_id: str) -> dict:
+    """Old read-only mappings lack the checkout instance needed for safe sends."""
+    path = executor_path(thread_id)
+    row = _executor_record(path)
+    if (not row or not _identifier(row.get("instance_id")) or row.get("released") is not False
+            or row.get("pending") is not False
+            or executor_status(row["repo"], row["ticket"], thread_id).state == "unknown"
+            or _executor_record(path) != row):
+        raise ExecutorError("Orca executor is read-only: missing, changed, pending or released binding")
+    return row
+
+
+def _executor_call(binding: dict, action: str, *args: str, cwd: Path | None = None) -> dict:
+    try:
+        proc = subprocess.run(
+            ["orca", "agent", action, *args, "--environment", "local", "--json"],
+            cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=45 if action == "launch" else _CLI_TIMEOUT, check=False,
+        )
+        reply = json.loads(proc.stdout, object_pairs_hook=_unique_fields)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        raise ExecutorError(f"Orca {action} receipt unavailable") from None
+    if not isinstance(reply, dict):
+        raise ExecutorError(f"Invalid Orca {action} receipt")
+    meta = reply.get("_meta")
+    runtime = meta.get("runtimeId") if isinstance(meta, dict) else None
+    if runtime is not None and runtime != binding["runtime_id"]:
+        raise ExecutorError("Orca runtime changed")
+    error = reply.get("error")
+    if reply.get("ok") is False and isinstance(error, dict) and isinstance(error.get("data"), dict):
+        data = error["data"]
+        operation = data.get("operationId")
+        if (action == "launch" and error.get("code") == "agent_session_operation_unknown"
+                and data.get("launchOutcome") == "unknown" and data.get("retrySafe", True) is True
+                and _operation_id(operation)):
+            raise ExecutorError("Orca launch outcome unknown", operation_id=operation, retryable=True)
+        request = data.get("orchestrationRequestId", data.get("requestId"))
+        if action == "send" and _request_id(request):
+            raise ExecutorError("Orca send outcome unknown", request_id=request)
+    result = reply.get("result")
+    if (reply.get("ok") is not True or runtime != binding["runtime_id"] or not isinstance(result, dict)
+            or "server" in result or "error" in reply):
+        raise ExecutorError(f"Orca {action} receipt unavailable")
+    expected = 0
+    if action == "wait" and result.get("status") != "done":
+        expected = 2 if result.get("status") == "timed_out" else 1
+    if proc.returncode != expected:
+        raise ExecutorError(f"Orca {action} receipt unavailable")
+    return result
+
+
+def launch_executor(binding: dict, *, operation_id: str | None = None) -> dict:
+    if (operation_id is not None and not _operation_id(operation_id)
+            or binding.get("operation_id") not in (None, operation_id)):
+        raise ExecutorError("Invalid Orca launch operation ID")
+    cwd = _check_worktree(binding)
+    retry = ["--retry-launch", operation_id] if operation_id else []
+    try:
+        result = _executor_call(binding, "launch", "--agent", "codex", "--worktree", f"id:{binding['worktree_id']}",
+                                "--surface", "chat", *retry, cwd=cwd)
+    except ExecutorError as exc:
+        if operation_id and exc.operation_id and exc.operation_id != operation_id:
+            raise ExecutorError("Orca retry changed the operation ID", operation_id=operation_id) from None
+        raise
+    operation = result.get("operationId")
+    if not _operation_id(operation) or operation_id and operation != operation_id:
+        raise ExecutorError("Missing or mismatched Orca launch operation ID", operation_id=operation_id)
+    outcome, receipt = result.get("outcome"), result.get("receipt")
+    if not isinstance(outcome, dict) or outcome.get("kind") != "structured":
+        raise ExecutorError("Orca launch returned a terminal or no chat", operation_id=operation)
+    session = outcome.get("sessionId")
+    if not _identifier(session):
+        raise ExecutorError("Invalid Orca launch session ID", operation_id=operation)
+    handle = f"structured-agent-session-{session}"
+    launched = {"operation_id": operation, "session_id": session}
+    if (result.get("worktreeId") != binding["worktree_id"] or result.get("prompt") is not None
+            or outcome.get("handle") != handle or outcome.get("tabId") != handle
+            or not isinstance(receipt, dict) or receipt.get("mode") != "structured"
+            or receipt.get("preferred") != "structured" or receipt.get("reason") != "requested"):
+        raise ExecutorError("Unverified Orca chat or mismatched worktree", **launched)
+    try:
+        verify_executor({**binding, **launched})
+    except ExecutorError:
+        raise ExecutorError("Cannot verify the new Orca chat and worktree", **launched) from None
+    return launched
+
+
+def send_executor(binding: dict, message: str) -> dict:
+    """Queue once. An accepted receipt identifies a message, never a finished turn."""
+    thread = binding.get("thread_id")
+    if thread is None:
+        if not _operation_id(binding.get("operation_id")):
+            raise ExecutorError("Orca dispatch needs a verified launch")
+        verify_executor(binding)
+    elif executor_address(thread) != binding:
+        raise ExecutorError("Orca executor binding changed before sending")
+    session = binding["session_id"]
+    text = [f"--text={message}"] if message.startswith("-") else ["--text", message]
+    result = _executor_call(binding, "send", session, *text)
+    receipt = result.get("receipt")
+    if result.get("status") != "accepted" or not isinstance(receipt, dict):
+        raise ExecutorError("Orca did not confirm the send")
+    chat, request = receipt.get("chat"), receipt.get("requestId")
+    if (type(receipt.get("v")) is not int or receipt["v"] != 1 or receipt.get("kind") != "chat" or not _request_id(request)
+            or receipt.get("orcaSessionId") != session or not isinstance(chat, dict)
+            or chat.get("sessionId") != session or not _identifier(chat.get("operationId"))
+            or receipt.get("delivery") not in ("admitted_queued", "admitted_submitted")):
+        raise ExecutorError("Cannot verify the Orca send receipt")
+    return {"request_id": request, "message_id": chat["operationId"]}
+
+
+def wait_executor(binding: dict, request_id: str) -> dict:
+    """Query only the original send receipt. The host scopes it to the caller."""
+    session = binding.get("session_id")
+    if (not _request_id(request_id) or not _identifier(session) or binding.get("host") != local_host()
+            or not binding.get("runtime_id")):
+        raise ExecutorError("Invalid local Orca wait address")
+    result = _executor_call(binding, "wait", request_id, "--timeout", "1")
+    state, outcome = result.get("status"), result.get("outcome")
+    if (result.get("requestId") != request_id or state not in ("done", "timed_out", "unproven", "fenced", "refused")
+            or result.get("orcaSessionId", session if state in ("unproven", "refused") else None) != session
+            or state == "done" and outcome not in ("success", "failure", "cancellation")
+            or state != "done" and outcome is not None):
+        raise ExecutorError("Cannot verify the Orca wait receipt", request_id=request_id)
+    return {"request_id": request_id, "state": state, "outcome": outcome}
 
 
 def _binding(bot: str | None, *, caller: bool) -> Binding:

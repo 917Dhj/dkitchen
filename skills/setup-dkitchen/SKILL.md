@@ -15,6 +15,7 @@ Shared install steps, such as prerequisites, language, rendering, and pointer bl
 Read the repo's starting state; assume nothing.
 
 - **Prerequisites**: each one in [Installing](../../kitchen/README.md#installing).
+- If the user wants Orca, distinguish [standing Bot roles](../../docs/ding.md#taking-a-standing-role-in-an-orca-bot) from [Codex Chat executors](../../docs/ding.md#dispatch-an-orca-executor). Record which roles will move and which will stay native. Keep native dispatch as the default. A ticket opts in with `ding new --via orca --executor codex --issue N`.
 - **Existing setup**: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/CLAUDE.md`, `docs/agents/`, `.dkitchen.toml`, `.claude/settings.json`, and `ding kitchen`, which names a kitchen kept in its own repo and linked on this machine; when there is one, read the existing setup in its checkout. Note which build skills already ran: `docs/agents/roles.md` for `build-team`, `docs/agents/code.md` for `build-repo`, `docs/agents/runner.md` for `build-runner`, `docs/agents/unattended.md` for `build-night`.
 - **The work**: the README, the main code, how tests run, whether scripts loop over items, and whether there are long jobs, several parallel workstreams, or a user who wants progress while away.
 - **Language**: the language the user writes to you in, and the language of the repo's docs.
@@ -70,8 +71,12 @@ Done when every chosen build skill has written its approved draft.
 
 Run the checks in [Installing](../../kitchen/README.md#installing), then each chosen build skill's own verify step. Fix what fails.
 
+For Orca executors, verify that all dispatch and close clients are upgraded and use one host, local Orca runtime and `${XDG_STATE_HOME:-~/.local/state}/ding` directory. Check the proposed checkout with `orca worktree show --environment local --worktree "path:$WT" --json`. It must be an existing linked Git worktree. A folder workspace or main checkout cannot receive a dispatch. Setup alone needs no new Chat or live assignment.
+
 Done when every check passes, or the user has been told exactly which one fails and why.
 
 ## 7. Hand over
+
+For a kitchen using Orca executors, show the operator how to use `ding relay N --queue`, check a receipt with `ding delivery ID` and record handback with `ding release N`. If dispatch is paused, keep existing bindings and reconcile outstanding messages and jobs before handback.
 
 Give the user each build skill's hand-over points in one short list, in the table's order. For a kitchen of its own, add where sessions run: the orchestrator, designers, and verifier in the kitchen's checkout; executors in worktrees of this repo, which `ding new` gives the kitchen's location. End with: the rules are theirs to edit, and `/improve-kitchen`, run every couple of weeks, turns what keeps going wrong into checks, tools, or rules; each build skill can be run again on its own to change its part; and `/setup-dkitchen` runs the whole setup again.

@@ -5199,3 +5199,223 @@ def test_orca_executor_board_deduplicates_and_keeps_unknown_out_of_idle(orca_tic
         _, row = table.splitlines()
         assert row.split("\t")[2:5] == [state, "#42", ""]
         assert watch.board_running(table) == {42}
+
+@pytest.fixture
+def orca_dispatch(tmp_path, monkeypatch):
+    """All state transitions use the real dispatcher. No GitHub, Chat, tmux or socket connections."""
+    from dkitchen import copies, orca
+
+    cwd = ticket_repo(tmp_path)
+    monkeypatch.chdir(cwd)
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID", raising=False)
+    monkeypatch.delenv("ORCA_STRUCTURED_SESSION", raising=False)
+    f = SimpleNamespace(repo="example/project", ticket=42, launches=[], sends=[], waits=[], owners=[], comments=[],
+                        result="timed_out", failure="", cwd=cwd, worktree={
+                            "host": orca.local_host(), "runtime_id": "runtime",
+                            "worktree_id": f"test::{cwd}", "instance_id": "instance"})
+    f.path = ding.dispatch_path(f.repo, 42)
+    f.argv = ["new", "--via", "orca", "--executor", "codex", "--issue", "42",
+              "--cwd", str(cwd), "--name", "probe", "--message", "Write tests"]
+    f.intent = lambda: json.loads(f.path.read_text())
+    f.binding = orca.executor_path(THREAD_ID)
+    f.operation = "1798000000000-" + "a" * 32
+
+    def launch(row, *, operation_id):
+        assert f.intent()["phase"] == "launching"
+        f.launches.append(operation_id)
+        if f.failure == "retry":
+            raise orca.ExecutorError("lost", operation_id=f.operation, retryable=True)
+        if f.failure in {"terminal", "missing"}:
+            raise orca.ExecutorError("unconfirmed", operation_id=f.operation if f.failure == "terminal" else None)
+        return {"operation_id": f.operation, "session_id": "chat"}
+
+    def send(binding, text):
+        if not f.owners:
+            assert f.intent()["phase"] == "sending" and "ding claim example/project#42" in text
+        assert binding["session_id"] == "chat"
+        f.sends.append(text)
+        if f.failure == "lost":
+            raise orca.ExecutorError("lost", request_id=OTHER_ID)
+        return {"request_id": OTHER_ID, "message_id": "operation"}
+
+    def wait(binding, request):
+        assert request == OTHER_ID and binding["session_id"] == "chat"
+        f.waits.append(request)
+        return {"request_id": request, "state": f.result, "outcome": "success" if f.result == "done" else None}
+
+    def post(repo, number, body):
+        assert f.intent()["phase"] == "claiming"
+        assert json.loads(f.binding.read_text())["pending"]
+        assert "Orca executor: " + THREAD_ID in body
+        assert not any(value in body for value in ("runtime", str(cwd), "instance"))
+        f.comments.append(body)
+        f.owners.append(orca.CHAT_PREFIX + THREAD_ID)
+        if f.failure == "post":
+            raise ValueError("lost GitHub reply")
+        return "fixture"
+
+    def claim(thread=THREAD_ID):
+        monkeypatch.setenv("CODEX_THREAD_ID", thread)
+        monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "chat")
+        return ding.main(["claim", "example/project#42"])
+
+    f.claim = claim
+    monkeypatch.setattr(copies, "linked_worktree", lambda path: cwd)
+    monkeypatch.setattr(ding, "ticket_owners", lambda *a: f.owners.copy())
+    monkeypatch.setattr(ding, "ticket_body", lambda *a: "")
+    monkeypatch.setattr(ding, "ticket_state", lambda *a: "open")
+    monkeypatch.setattr(ding, "post_owner", post)
+    monkeypatch.setattr(ding, "gh_json", lambda *a: pytest.fail("unexpected gh request"))
+    monkeypatch.setattr(ding, "app_server", lambda *a: pytest.fail("unexpected App Server"))
+    monkeypatch.setattr(ding, "socket_for_thread", lambda *a: pytest.fail("unexpected socket routing"))
+    monkeypatch.setattr(orca, "executor_worktree", lambda *a: f.worktree.copy())
+    monkeypatch.setattr(orca, "verify_executor", lambda *a, **kw: None)
+    monkeypatch.setattr(orca, "launch_executor", launch)
+    monkeypatch.setattr(orca, "send_executor", send)
+    monkeypatch.setattr(orca, "wait_executor", wait)
+    monkeypatch.setattr(orca, "executor_address", lambda thread: json.loads(orca.executor_path(thread).read_text()))
+    return f
+
+
+def test_orca_new_issue_serializes_two_dispatchers_and_guards_the_unclaimed_worktree(orca_dispatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dkitchen import orca
+
+    f = orca_dispatch
+    sync = threading.Barrier(2)
+
+    def new(_):
+        sync.wait(timeout=5)
+        return ding.main(f.argv)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(new, [0, 1])) == [0, 1]
+    assert f.launches == [None] and len(f.sends) == 1 and not f.comments
+    assert f.intent()["phase"] == "sent"
+    assert orca.protects_copy(f.cwd) and orca.protects_copy(f.cwd.parent)
+    assert ding.main(["close", "42"]) == 1
+    assert ding.main(["new", "--issue", "42", "--print", "--replace", "--message", "replace"]) == 1
+    assert ding.main(["relay", "42", "--to", "claude:other", "--message", "replace"]) == 1
+    assert not ding.inbox.take("other")
+
+
+@pytest.mark.parametrize("failure", ["missing", "terminal", "retry"])
+def test_orca_new_issue_never_launches_twice_after_lost_response(orca_dispatch, failure):
+    f = orca_dispatch
+    f.failure = failure
+    assert ding.main(f.argv) == 1
+    assert not f.sends and not f.comments
+    f.failure = ""
+    assert ding.main([*f.argv[:-1], "a different assignment"]) == 1
+    f.worktree["instance_id"] = "changed"
+    assert ding.main(f.argv) == 1
+    assert f.launches == [None]
+    f.worktree["instance_id"] = "instance"
+    if failure == "retry":
+        assert ding.main(f.argv) == 0
+        assert f.launches == [None, f.operation] and len(f.sends) == 1
+    else:
+        assert ding.main(f.argv) == 1
+        assert f.launches == [None] and not f.sends
+        assert ding.main(["relay", "42", "--to", "claude:other", "--message", "replace"]) == 1
+
+
+@pytest.mark.parametrize("option", [["--replace"], ["--socket", "/test.sock"], ["--print"], ["--model", "other"]])
+def test_orca_new_issue_rejects_unsupported_options(orca_dispatch, option):
+    f = orca_dispatch
+    assert ding.main([*f.argv, *option]) == 1
+    assert ding.main(["new", "--executor", "codex", "--via", "orca", "--parent", "42", "--message", "go"]) == 1
+    assert not f.path.exists() and not f.launches
+
+
+def test_orca_delivery_reconciles_a_lost_first_send_before_claim(orca_dispatch):
+    f = orca_dispatch
+    f.failure = "lost"
+    assert ding.main(f.argv) == 1
+    assert f.intent()["phase"] == "unconfirmed"
+    assert f.claim() == 1
+    client = f.intent()["client_message_id"]
+    assert ding.main(["delivery", client]) == 0
+    assert f.claim() == 1
+    f.result = "done"
+    assert ding.main(["delivery", client]) == 0
+    assert f.intent()["phase"] == "sent"
+    assert f.claim() == 0
+    assert f.waits == [OTHER_ID, OTHER_ID]
+    assert len(f.comments) == len(f.launches) == len(f.sends) == 1
+
+
+def test_orca_claim_reconciles_a_lost_owner_response_without_reposting(orca_dispatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == 0
+    f.failure = "post"
+    assert f.claim() == 1
+    assert f.intent()["phase"] == "claiming" and json.loads(f.binding.read_text())["pending"]
+    assert f.claim(OTHER_ID) == 1
+    assert f.claim() == f.claim() == 0
+    assert f.intent()["phase"] == "claimed" and not json.loads(f.binding.read_text())["pending"]
+    assert len(f.comments) == 1
+    assert ding.main(f.argv) == 1
+    assert len(f.sends) == 1
+
+
+def test_orca_run_preserves_exit_and_checks_only_the_original_request(orca_dispatch, monkeypatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == f.claim() == 0
+    job = f.cwd / "run.jsonl"
+    commands = []
+    monkeypatch.setattr(ding, "task_exit_code", lambda cmd, **kw: (commands.append(cmd) or 7, None))
+    f.failure = "lost"
+    assert ding.main(["run", THREAD_ID, "--record", str(job), "--message", "update", "--", "task"]) == 7
+    exited, notification = map(json.loads, job.read_text().splitlines())
+    assert exited["exit_code"] == 7 and notification["outcome"] == "unknown"
+    assert notification["request_id"] == OTHER_ID and notification["client_message_id"] == exited["client_message_id"]
+    run, = ding.registered_runs()
+    assert ding.run_state(run, strict=True) == "notify_unknown"
+    f.result = "done"
+    assert ding.main(["delivery", exited["client_message_id"], "--record", str(job)]) == 0
+    assert ding.run_state(run, strict=True) == "exited(7)"
+    assert commands == [["task"]] and len(f.sends) == 2
+
+def test_orca_release_waits_for_reply_and_keeps_worktree(orca_dispatch, monkeypatch, capsys):
+    from dkitchen import orca
+
+    f = orca_dispatch
+    assert ding.main(f.argv) == f.claim() == 0
+    before = json.loads(f.binding.read_text())
+    chat = orca.ExecutorStatus(THREAD_ID, "done", "test", str(f.cwd), None, orca.HANDBACK_REQUIRED)
+    monkeypatch.setattr(orca, "executor_status", lambda *args, **kwargs: chat)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    assert ding.main(["release", "42"]) == 1
+    assert "ding delivery" in capsys.readouterr().err
+    assert json.loads(f.binding.read_text()) == before
+    f.result = "done"
+    assert ding.main(["delivery", f.intent()["client_message_id"]]) == 0
+    assert ding.main(["release", "42"]) == ding.main(["release", "42"]) == 0
+    assert json.loads(f.binding.read_text()) == dict(before, released=True)
+    assert orca.protects_copy(f.cwd) and len(f.sends) == len(f.launches) == 1
+
+
+def test_orca_run_rejects_another_ticket_and_session_before_starting(orca_dispatch, monkeypatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == f.claim() == 0
+    monkeypatch.setattr(ding, "task_exit_code", lambda *a, **kw: pytest.fail("unexpected job"))
+    with pytest.raises(ValueError, match="different ticket"):
+        ding.executor_route(THREAD_ID, "example/other#42")
+    row = json.loads(f.binding.read_text())
+    f.binding.write_text(json.dumps(dict(row, session_id="substituted")))
+    assert ding.main(["run", THREAD_ID, "--record", str(f.cwd / "log"), "--message", "go", "--", "job"]) == 1
+    assert not ding.registered_runs()
+
+
+def test_orca_delivery_cannot_clear_a_different_dispatch(orca_dispatch):
+    f = orca_dispatch
+    f.failure = "lost"
+    assert ding.main(f.argv) == 1
+    changed = dict(f.intent(), session_id="different")
+    f.path.write_text(json.dumps(changed))
+    f.result = "done"
+    assert ding.main(["delivery", changed["client_message_id"]]) == 1
+    assert f.intent() == changed and len(f.sends) == len(f.launches) == 1

@@ -115,10 +115,10 @@ def notify(config: Config, args, ticket: int, url: str, draft: str) -> int:
     message = config.rule.notify.format(ticket=ticket, url=url, first_line=first_line(draft))
     if "{first_line}" not in config.rule.notify:
         message += "\n" + first_line(draft)
-    return deliver(target, config.roles.designer, message, url, hint, bound_role=args.bound_role)
+    return deliver(target, config.roles.designer, message, url, hint, repo=args.repo, bound_role=args.bound_role)
 
 
-def deliver(target: str, sender: str, message: str, url: str, hint: str = "", *, bound_role=None) -> int:
+def deliver(target: str, sender: str, message: str, url: str, hint: str = "", *, repo: str, bound_role=None) -> int:
     """Send `message` about the comment at `url` with `ding send`; `no_listener` counts as queued, and a failure
     leaves the comment and exits 1."""
     try:
@@ -128,7 +128,9 @@ def deliver(target: str, sender: str, message: str, url: str, hint: str = "", *,
                                        message=ding.message_text(message, None, sender))
                 code = ding.send_task(args, bound_role=bound_role)
             else:
-                code = ding.main(["send", target, "--from", sender, "--message", message])
+                # Keep bare ticket numbers in the repository that received the comment, including --repo.
+                address = repo + target if target.startswith("#") else target
+                code = ding.main(["send", address, "--from", sender, "--message", message])
     except SystemExit as error:
         code = error.code or 1
     except (OSError, ValueError, RuntimeError) as error:
@@ -137,8 +139,9 @@ def deliver(target: str, sender: str, message: str, url: str, hint: str = "", *,
         print(f"ding: posted {url}; {ding.no_listener_note(target)}", file=sys.stderr)
         return 0
     if code:
-        return fail(f"posted {url}, but the notification to {target} failed (ding send exit {code}); the comment "
-                    f"stays. Tell the executor yourself.{hint}")
+        return fail(f"posted {url}, but the notification to {target} failed or is unconfirmed (ding send exit {code}). "
+                    f"Do not repost because the comment stays. If a message ID was issued, check it with "
+                    f"`ding delivery ID` before sending again.{hint}")
     return 0
 
 
