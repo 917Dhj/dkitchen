@@ -142,6 +142,10 @@ RENAME_WARNED: set[Path] = set()  # files already warned about [stations] in thi
 BOTH_WARNED: set[Path] = set()  # checkouts already warned that the registry overrides their own .dkitchen.toml
 
 
+def state_root() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "ding"
+
+
 @dataclass(frozen=True)
 class Roles:
     orchestrator: str = "Orchestrator"

@@ -338,12 +338,13 @@ printf '%s\n' 'Short note' | ding send '#42' --message -
 
 The message can also be passed as a positional argument, intermixed with flags (`ding send '#42' 'Short note'`, or `ding send --role Designer 'Short note'` when `--role` or `--issue` names the target); it cannot be combined with `--message` or `--message-file`.
 
-`--from NAME` adds a first line `[from NAME]`, so the receiver knows who is talking. Without `--from`, a session that holds exactly one standing role (`ding role take`) sends as that role, to any target; a session that holds none or several sends unnamed, as before. Message files are read as UTF-8.
+`--from NAME` adds a first line `[from NAME]`, so the receiver knows who is talking. Without `--from`, a session that holds exactly one standing role (`ding role take`) sends as that role, to any target; a native session that holds none or several sends unnamed. Inside Orca, automatic signing requires a unique registered Bot role in the current kitchen. Message files are read as UTF-8.
 
 What happens depends on what the receiver is doing:
 
 | Receiver | Result | Exit code | Meaning |
 | --- | --- | --- | --- |
+| Orca Bot role | `inbox_queued` | 0 | The message is in the local role inbox. The Bot must claim it manually. |
 | Idle (or not loaded) | `started` | 0 | `ding` restored the session if needed, and the message began running within 60 seconds. |
 | Busy | `queued_behind_active` | 0 | The queue accepted the message behind active work. Its position may already have changed. |
 | Became active during submission | `accepted` | 0 | Codex accepted the message. Its queue entry is gone and the matching turn is still unconfirmed. |
@@ -364,7 +365,7 @@ A queued message only runs after a normal turn end. If the receiver is waiting f
 
 Every send is written to `~/.local/state/ding/sent.jsonl` before delivery, with its ID, time, sender, target, and full text. The result is appended when known. Issue targets are logged as `OWNER/REPO#42`.
 
-## Check one Codex message with `ding delivery`
+## Check one Codex or Orca Bot message with `ding delivery`
 
 Use the client message ID printed by `ding send`. For a job notification, take `client_message_id` from the job's exit record and pass that file too.
 
@@ -373,7 +374,9 @@ ding delivery "$message_id"
 ding delivery "$message_id" --record "$exit_record"
 ```
 
-The command reads the local receipt and, when needed, the thread history and queue. It never resumes a thread, updates a receipt, or sends a message. Use `--socket PATH` to select an App Server.
+For an Orca Bot, the command uses the kitchen recorded in the host’s send log, even if the working directory has changed. A message starts as `queued`, becomes `claimed` when the Bot takes its batch and becomes `acknowledged` when the Bot confirms handling it. A handoff can leave a message `handed_over` (printed for a native holder) or `needs_review` (claimed by a previous holder with no acknowledgement). Check with the previous holder before acting on a message that needs review. A missing inbox entry gives `unknown`.
+
+For Codex, the command reads the local receipt and, when needed, the thread history and queue. It never resumes a thread, updates a receipt, or sends a message. Use `--socket PATH` to select an App Server.
 
 The JSON result includes `state` and, for a matching turn, `turn_id`. Turn states are `in_progress`, `completed`, `interrupted`, or `failed`. A completed turn can still leave work outstanding. Other results are `queued` (still in the queue), `superseded` (confirmed deletion), `failed` without a turn ID (delivery failed), and `unknown` (insufficient evidence). Check before resending. Exit code 0 means the query succeeded.
 
@@ -663,13 +666,13 @@ Run `ding watch --help` for the timing options.
 
 ### Role holders: `role`
 
-Session names are not identities: a fork copies the name, and a handover leaves two sessions under it. `ding role take NAME`, run inside the session that takes the role, records that session's id instead (Claude Code session id, Antigravity `agy` conversation id, or Codex thread id). NAME is a standing role, held by one session: the orchestrator, a designer line, or the verifier, by its `[roles]` name or an alias from `[roles.aliases]`. It is stored under its configured name, so `ding role ALIAS` finds the same holder. The executor and the user are refused: executors are one per ticket and found by their claim lines, and the user is not a session. Outside a Claude Code, Antigravity (`agy`), or Codex session it refuses; nobody types an id by hand.
+Session names are not identities: a fork copies the name, and a handover leaves two sessions under it. `ding role take NAME`, run inside the session that takes the role, records that session's id instead (Claude Code session id, Antigravity `agy` conversation id, or Codex thread id). NAME is a standing role, held by one session: the orchestrator, a designer line, or the verifier, by its `[roles]` name or an alias from `[roles.aliases]`. It is stored under its configured name, so `ding role ALIAS` finds the same holder. The executor and the user are refused: executors are one per ticket and found by their claim lines, and the user is not a session. An Orca Bot takes a role explicitly from its owner Home Chat as described below.
 
-To message a standing role, run `ding send --role NAME --message …`. It looks the holder up on each send and routes through the holder's file inbox for Claude Code and `agy` sessions, or the App Server for Codex; `--from` defaults as in [`send`](#send-a-message-send). `ding read`, `ding status`, `ding info`, and `ding run` also accept `--role NAME`, and `ding rule` accepts `--notify-role NAME`.
+To message a standing role, run `ding send --role NAME --message …`. It looks the holder up on each send and routes through the holder's file inbox for Claude Code and `agy` sessions, the App Server for native Codex, or the local role inbox for Orca Bots. `--from` defaults as in [`send`](#send-a-message-send). `ding read`, `ding status`, `ding info`, and `ding run` also accept `--role NAME`, and `ding rule` accepts `--notify-role NAME`.
 
 - **`ding role`** lists every held role with five tab-separated columns: `role`, `kind`, `id`, `status` (`waiting` while a watch or waiter reads a Claude Code / `agy` holder's inbox, else `no-waiter`; `codex` for Codex), and `taken_at`.
-- **`ding role NAME`** prints the holder's bare session id, for scripts and logs.
-- **`ding role NAME --to`** prints the `ding send` target for the holder: `claude:<id>`, `agy:<id>`, or a Codex thread id.
+- **`ding role NAME`** prints the holder's bare session id or its Orca Bot address.
+- **`ding role NAME --to`** prints the `ding send` target for the holder: `claude:<id>`, `agy:<id>`, `orca-bot:<id>`, or a Codex thread id.
 
 A standing role on Claude Code or `agy` receives these messages through its watch: `ding watch`, run in such a session, holds that session's inbox listener for as long as it runs, checks the inbox every second, while a GitHub poll runs as well as between polls, and when a message arrives prints it, marks it read, and exits 0 without advancing its state, so the GitHub items it had not yet reported come in the next batch; a poll a message cuts short is simply dropped. Messages already waiting when it starts end it at once, and messages that arrive with a GitHub batch are printed after it. While no watch runs, messages wait unread and `ding send` exits 3. When a separate `ding inbox --wait` already holds the listener, the watch leaves the inbox to it and says so on stderr.
 
@@ -683,9 +686,37 @@ For a Codex role, a handoff can overlap an App Server request. The new holder se
 
 `ding read --role` on an `agy` holder reads Antigravity's internal transcript (`brain/<id>/.system_generated/logs/transcript.jsonl` under its app data directory). That file is not a published interface; when its place or format changes, `read` says it found no reply, and nothing else depends on it.
 
-Records are appended under a lock to `~/.local/state/ding/roles/OWNER-REPO.jsonl` as `{role, kind, id, taken_at, generation, previous}`; the latest record per role wins and earlier ones stay as history. The ids are only valid on this host, and each repository keeps its own file.
+Records are appended under a lock to `~/.local/state/ding/roles/OWNER-REPO.jsonl` as `{repo, role, kind, id, taken_at, generation, previous}`; the latest record per role wins and earlier ones stay as history. The ids are only valid on this host, and each repository keeps its own file.
 
 `ding watch`, and `ding watch --for NAME` for a standing role, read the holder at start and on each poll. When another session holds the role, the watch refuses to start (exit 3, on stderr), or a running watch prints `role NAME is held by ID since TIME` and exits 3 without advancing its state, which wakes the old session. When nobody has taken the role, or the watch runs with no session id (in tmux, say), it runs as before and says so once on stderr.
+
+### Taking a standing role in an Orca Bot
+
+Choose independently for each standing role. A Bot backed by Claude, Codex or `agy` uses the same local inbox. Native roles need no Orca configuration. Everyone must share a host, a kitchen and a ding state directory. Run these commands in the kitchen checkout from the Bot owner's Home Chat.
+
+```bash
+ding role take Designer --via orca-bot --bot "$BOT"
+ding role
+ding status --role Designer
+```
+
+Use a Bot ID or a unique display name for `BOT`. The Orca CLI must be on PATH and able to identify the caller, an active local Bot and its open owner Home Chat. The registration pins the hostname digest, Bot ID and chat ID. A side chat, group chat, paused Bot or incompatible CLI cannot take the role. A hostname change breaks the binding. Hand the role back before renaming the host. These checks select a mailbox. Project approval rules still apply.
+
+From a native role or another registered Bot, run `ding send --role Designer 'Please check the migration'`. Keep the message ID from stderr for `ding delivery`. Sending can succeed while Orca is offline. `ding role` shows availability and message counts. `ding status --role Designer` also lists open batch IDs and message IDs that need review. Availability means the CLI can find the registered chat.
+
+In the Designer Bot's owner Home Chat, claim pending mail and reply using the recipient's role.
+
+```bash
+ding inbox --role Designer --claim
+ding send --role Verifier 'I checked the migration'
+ding inbox --ack "$BATCH"
+```
+
+The claim returns JSON with `batch_id` and `messages`. Set `BATCH` to that ID and acknowledge only after handling the entire batch. An empty claim returns a null ID and an empty list. Ordinary claims skip open batches. If output was lost, find the ID in `ding status --role Designer` and use `ding inbox --resume "$BATCH"` to inspect it. Acknowledgement is idempotent within the same assignment.
+
+To return to a native holder, run `ding role take Designer` there and restart its normal watch. Read any mail printed during the handoff. When a different Bot takes the role, unclaimed messages stay queued for it. Neither handoff replays previously claimed mail. An old batch cannot be resumed or acknowledged by a new holder, even if the original Bot later takes the role back. `ding role Designer --to` returns an address that expires at handoff.
+
+Bot mail is collected manually. There is no automatic wake or transcript access through `ding watch` or `ding read` for these roles. Bot inboxes refuse `--steer`, `--interrupt` and `--supersede`. Orca sessions never inherit a native session identity for registration or ticket claims.
 
 ### Unanswered waits: `waits`
 
@@ -973,6 +1004,7 @@ Everything lives under `${XDG_STATE_HOME:-~/.local/state}/ding/`, readable only 
 | `github/rate-limit-<resource>.json` | Latest GitHub rate-limit snapshot per resource, such as `core` or `graphql` |
 | `run-locks/<run id>.lock` | Held while a wrapper is alive; this is how `board` tells `running` from `lost` |
 | `copies.jsonl` | The worktrees and directories each ticket owns: `ticket`, `path`, `kind` (`worktree` or `dir`), `recorded_by`; `close` removes them |
+| `orca/<repository digest>.sqlite3` | Local Bot role messages, including full text, batch IDs and acknowledgement state |
 | `inbox/<session>.jsonl` | A Claude Code session's inbox: `message`, `read`, and `withdrawn` events |
 | `inbox/<session>.lock`, `inbox/<session>.waiter.json` | Held by the live `ding inbox --wait`; and what `claim` and the waiters recorded: ticket, claim time, pid, transcript id, working directory, start, heartbeat, stop |
 

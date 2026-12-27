@@ -8556,3 +8556,160 @@ def test_outbound_pushed_branch_single_rev_parse_and_ticket_texts_parallel(tmp_p
     monkeypatch.setattr(outbound, "call", issue_exc_beats_comments_exc)
     with pytest.raises(OSError, match="slot-0 issue failure"):
         outbound.ticket_texts(loaded, 42)
+
+
+@pytest.fixture
+def orca_cli_identity(monkeypatch):
+    from dkitchen import orca
+
+    runtime_id = "runtime-1"
+    bot = {"id": "fixture-bot", "name": "Test Bot", "paused": False, "self": True}
+    home = {"id": "chat-root", "home": True, "homeOf": "owner", "closed": False, "self": True}
+    results = {
+        ("status",): {
+            "target": {"kind": "local"}, "runtime": {"reachable": True, "runtimeId": runtime_id},
+            "caller": {"orcaSessionId": "live-continuation", "live": True},
+        },
+        ("bot", "list"): {"bots": [bot], "unreachable": []},
+        ("bot", "chats", "--bot", "fixture-bot"): {"bot": "Test Bot", "chats": [home]},
+    }
+    responses = {command: {"ok": True, "result": result, "_meta": {"runtimeId": runtime_id}}
+                 for command, result in results.items()}
+    calls = []
+
+    def run(argv, **kwargs):
+        assert argv[0] == "orca" and argv[-3:] == ["--environment", "local", "--json"]
+        assert kwargs["timeout"] > 0 and kwargs["check"]
+        assert kwargs["stderr"] == subprocess.DEVNULL
+        command = tuple(argv[1:-3])
+        calls.append(command)
+        return SimpleNamespace(stdout=json.dumps(responses[command]))
+
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "caller-context")
+    monkeypatch.setattr(orca.subprocess, "run", run)
+    return SimpleNamespace(bot=bot, home=home, results=results, responses=responses, calls=calls)
+
+
+@pytest.mark.parametrize("agent", ["claude", "agy", "codex"])
+def test_orca_identity_registers_an_owner_home_chat_using_the_bot_id(orca_cli_identity, agent):
+    from dkitchen import orca
+
+    orca_cli_identity.bot["agent"] = agent
+    expected = orca.Binding(orca.local_host(), "fixture-bot", "chat-root")
+    assert orca.verify("test bot") == expected
+    assert orca_cli_identity.calls == list(orca_cli_identity.results)
+    assert orca.current() == expected
+    orca.verify_current(expected)
+
+
+def test_orca_identity_availability_uses_local_host_and_survives_runtime_restart(orca_cli_identity, monkeypatch):
+    from dkitchen import orca
+
+    fixture = orca_cli_identity
+    binding = orca.current()
+    fixture.calls.clear()
+    assert not orca.available(orca.Binding("another-host", binding.bot_id, binding.chat_id))
+    assert not fixture.calls
+
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID")
+    fixture.results[("status",)].pop("caller")
+    fixture.results[("status",)]["runtime"]["runtimeId"] = "runtime-2"
+    for response in fixture.responses.values():
+        response["_meta"]["runtimeId"] = "runtime-2"
+    fixture.bot.pop("self")
+    fixture.home["self"] = False
+    assert orca.available(binding)
+
+    fixture.home["id"] = "replacement-chat"
+    assert not orca.available(binding)
+
+
+@pytest.mark.parametrize(("changes", "error"), [
+    ({"closed": True}, "unique open"),
+    ({"home": False}, "unique open"),
+    ({"homeOf": {"accountId": "teammate"}}, "unique open"),
+    ({"homeOf": None}, "unique open"),
+    ({"id": "bot-group-member-fixture"}, "unique open"),
+    ({"self": False}, "selected Orca Bot"),
+])
+def test_orca_identity_refuses_an_unverifiable_owner_chat(orca_cli_identity, changes, error):
+    from dkitchen import orca
+
+    orca_cli_identity.home.update(changes)
+    with pytest.raises(ValueError, match=error):
+        orca.verify("Test Bot")
+
+
+def test_orca_identity_refuses_ambiguous_names_and_home_chats(orca_cli_identity):
+    from dkitchen import orca
+
+    fixture = orca_cli_identity
+    fixture.results[("bot", "list")]["bots"].append(
+        {"name": "TEST BOT", "id": "other-bot", "paused": False}
+    )
+    with pytest.raises(ValueError, match="unique Orca Bot"):
+        orca.verify("Test Bot")
+    assert orca.verify("fixture-bot").bot_id == "fixture-bot"
+
+    fixture.results[("bot", "chats", "--bot", "fixture-bot")]["chats"].append(
+        {**fixture.home, "id": "second-home", "self": False}
+    )
+    with pytest.raises(ValueError, match="unique open"):
+        orca.current()
+
+
+@pytest.mark.parametrize("changes", [{"paused": True}, {"server": {"name": "another-server"}}])
+def test_orca_identity_refuses_bots_that_are_paused_or_on_another_host(orca_cli_identity, changes):
+    from dkitchen import orca
+
+    orca_cli_identity.bot.update(changes)
+    with pytest.raises(ValueError, match="active local"):
+        orca.current()
+
+
+def test_orca_identity_refuses_a_replaced_home_or_runtime(orca_cli_identity):
+    from dkitchen import orca
+
+    fixture = orca_cli_identity
+    binding = orca.current()
+    fixture.home["id"] = "replacement"
+    with pytest.raises(ValueError, match="changed"):
+        orca.verify_current(binding)
+
+    fixture.responses[("bot", "list")]["_meta"]["runtimeId"] = "other-runtime"
+    with pytest.raises(ValueError, match="runtime changed"):
+        orca.current()
+
+
+def test_orca_identity_refuses_native_claim_without_invoking_the_cli(orca_cli_identity, monkeypatch):
+    from dkitchen import orca
+
+    for name in ("ORCA_AGENT_SESSION_ID", "ORCA_STRUCTURED_SESSION"):
+        monkeypatch.delenv(name, raising=False)
+    assert not orca.in_orca()
+    assert orca.in_orca({"ORCA_STRUCTURED_SESSION": "1"})
+    with pytest.raises(ValueError, match="owner Home Chat"):
+        orca.current()
+    assert not orca_cli_identity.calls
+
+
+@pytest.mark.parametrize("failure", ["timeout", "missing", "old", "invalid", "offline"])
+def test_orca_identity_reports_only_safe_cli_errors(orca_cli_identity, monkeypatch, failure):
+    from dkitchen import orca
+
+    def run(argv, **kwargs):
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 5, output="private CLI output")
+        if failure == "missing":
+            raise OSError("private CLI output")
+        if failure == "old":
+            return SimpleNamespace(stdout='{"result":{"host":"private CLI output"}}')
+        if failure == "invalid":
+            return SimpleNamespace(stdout='{"private CLI output":')
+        raise subprocess.CalledProcessError(1, argv, output="private CLI output")
+
+    monkeypatch.setattr(orca.subprocess, "run", run)
+    with pytest.raises(ValueError, match="Orca") as raised:
+        orca.current()
+    assert "private CLI output" not in str(raised.value)
+    assert not orca.available(orca.Binding(orca.local_host(), "fixture-bot", "chat-root"))

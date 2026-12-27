@@ -25,7 +25,7 @@ from typing import Iterator
 
 import fcntl
 
-from dkitchen import inbox
+from dkitchen import inbox, orca
 
 
 SOCKET_DIRECTORY = Path(f"/tmp/codex-daemon-{os.getuid()}")
@@ -935,6 +935,8 @@ def normalize_target(target: str | None, issue: int | None) -> str | None:
 
 def resolve_target(target: str | None, issue: int | None, path: str | None) -> str:
     target = normalize_target(target, issue)
+    if target and target.startswith(orca.PREFIX):
+        raise ValueError("Use an Orca Bot address with send, or select the role with --role")
     if target and SENDMESSAGE_ADDRESS.match(target):
         raise ValueError(f"{target!r} is a SendMessage address, not a ding target; "
                          "use --role NAME, claude:<id>, agy:<id>, or '#N'.")
@@ -1007,6 +1009,12 @@ def registered_run(thread_id: str, record: Path, progress: Path | None = None,
         yield run_id
 
 
+def run_target(target: str) -> str:
+    if target.startswith(orca.PREFIX):
+        return orca.PREFIX + str(UUID(target.removeprefix(orca.PREFIX)))
+    return valid_owner(target)
+
+
 def registered_runs() -> list[dict]:
     """Every valid run_start row of the registry, oldest first."""
     registry = run_registry()
@@ -1024,7 +1032,7 @@ def registered_runs() -> list[dict]:
             if (not isinstance(run, dict) or run.get("event") != "run_start"
                     or any(not isinstance(run.get(key), str) for key in ("run_id", "thread_id", "record", "cwd"))
                     or str(UUID(run["run_id"])) != run["run_id"]
-                    or valid_owner(run["thread_id"]) != run["thread_id"]
+                    or run_target(run["thread_id"]) != run["thread_id"]
                     or not Path(run["record"]).is_absolute() or not Path(run["cwd"]).is_absolute()
                     or type(run.get("pid")) is not int or run["pid"] <= 0
                     or type(run.get("started_ns")) is not int or run["started_ns"] <= 0
@@ -1645,6 +1653,8 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
                 if inbox.is_target(thread_id):
                     # A Claude Code session: App Server knows nothing about it.
                     thread["status"]["type"] = "waiting" if inbox.listener(thread_id) is not None else "no-waiter"
+                elif thread_id.startswith(orca.PREFIX):
+                    thread["status"]["type"] = "orca-bot"
                 elif call:
                     try:
                         thread = thread_metadata(call("thread/read", {"threadId": thread_id, "includeTurns": False}).get("thread"))
@@ -1657,7 +1667,7 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
             rows = []
             for thread in threads:
                 head = ""
-                if include_head and call and not inbox.is_target(thread["id"]):
+                if include_head and call and not inbox.is_target(thread["id"]) and not thread["id"].startswith(orca.PREFIX):
                     try:
                         head = reply_head(read_reply(call, thread["id"]))
                     except NoFinalReply:
@@ -2308,7 +2318,7 @@ def message_queued(call, thread_id: str, client_id: str, message: str) -> bool:
 
 
 def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
-    """Read one Codex delivery without loading the thread or modifying the receipt."""
+    """Look up a delivery without loading the thread or modifying the receipt."""
     receipt = {}
     with record.open(encoding="utf-8") as lines:
         for line in lines:
@@ -2329,9 +2339,13 @@ def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
         raise ValueError(f"No message {client_id} in {record}")
     thread_id = receipt.get("delivery_thread_id", receipt.get("thread_id"))
     if thread_id and inbox.is_target(thread_id):
-        raise ValueError("delivery supports Codex threads only")
+        raise ValueError("delivery supports Codex threads only for native sessions, and Orca Bot inboxes")
     if receipt.get("outcome") in ("failed", "role_moved"):
         return {"state": receipt["outcome"]}
+    if isinstance(thread_id, str) and thread_id.startswith(orca.PREFIX):
+        if not receipt.get("repo"):
+            return {"state": "unknown"}
+        return orca.delivery(receipt["repo"], client_id)
     message = receipt.get("message")
     if not isinstance(thread_id, str) or not thread_id or not isinstance(message, str):
         raise ValueError("Incomplete message receipt")
@@ -2384,11 +2398,19 @@ def send(args, record: Path, client_id: str, sender: str | None, modes: dict, bo
             from dkitchen import config, roles
             assignment = (roles.current_assignment(bound_role.repo, bound_role.role) if bound_role
                           else roles.assignment(role_name, config.load()))
-            event.update(thread_id=assignment.thread_id, **assignment.route)
+        elif args.issue is None and args.thread_id and args.thread_id.startswith(orca.PREFIX):
+            from dkitchen import config, roles
+            assignment = roles.by_address(args.thread_id, config.load())
         else:
             event["target"] = normalize_target(args.thread_id, args.issue)
             event["thread_id"] = resolve_target(event["target"], None, args.socket)
-        if inbox.is_target(event["thread_id"]):
+        if assignment:
+            event.update(thread_id=assignment.thread_id, **assignment.route)
+        if assignment and assignment.binding:
+            for mode in ("interrupt", "steer", "supersede"):
+                if modes.get(mode):
+                    raise ValueError(f"--{mode} is unavailable for Orca Bot inboxes")
+        elif inbox.is_target(event["thread_id"]):
             if modes.get("interrupt"):
                 name = inbox.label(inbox.kind_of(event["thread_id"]))
                 raise ValueError(f"--interrupt cannot stop a {name} session's turn; send without it")
@@ -2405,7 +2427,7 @@ def send(args, record: Path, client_id: str, sender: str | None, modes: dict, bo
         print(f"ding: {event['error']}", file=sys.stderr)
         return event, {"outcome": "failed", "error": event["error"]}
     try:
-        delivery = dispatch_send(record, event, path, assignment, modes)
+        delivery = dispatch_send(record, event, path, assignment, modes, getattr(args, "bot_sender", None))
     except (OSError, ValueError) as exc:
         delivery = {"outcome": "failed", "error": str(exc) or type(exc).__name__}
     event.update(delivery, event="send_result", timestamp_ns=time.time_ns())
@@ -2433,11 +2455,11 @@ def send_task(args, *, bound_role=None) -> int:
     print(f"ding: {event['outcome']}{warning}{detail}; id: {event['client_message_id']}; record: {record}", file=sys.stderr)
     if event["outcome"] == "queued_behind_active" and not modes.get("steer") and not modes.get("interrupt"):
         print("ding: hint: session is active; pass --steer to insert into the current turn", file=sys.stderr)
-    return 0 if event["outcome"] in {"started", "steered", "accepted", "queued_behind_active"} else (
+    return 0 if event["outcome"] in {"started", "steered", "accepted", "queued_behind_active", "inbox_queued"} else (
         130 if event["error"] == "KeyboardInterrupt" else 1)
 
 
-def dispatch_send(record: Path, event: dict, path: str | None, assignment, modes: dict) -> dict:
+def dispatch_send(record: Path, event: dict, path: str | None, assignment, modes: dict, bot_sender=None) -> dict:
     target = event["thread_id"]
     route = assignment.route if assignment else None
     local = inbox.is_target(target)
@@ -2450,6 +2472,10 @@ def dispatch_send(record: Path, event: dict, path: str | None, assignment, modes
             locks.enter_context(inbox.reader_lock(target))
         if assignment:
             locks.enter_context(assignment.locked())
+        if bot_sender:
+            bot_sender.validate()
+        if assignment and assignment.binding:
+            return orca.enqueue(event)
         if local:
             return inbox.deliver(target, event["message"], event["sender"], route=route,
                                  message_id=event["client_message_id"], supersede=bool(modes.get("supersede")))
@@ -2570,6 +2596,8 @@ def run_task(args, command: list[str]) -> int:
                     raise ValueError("choose a run record separate from the sent log")
                 event, delivery = send(args, sent_log(), client_id, "ding run", {}, args.bound_role)
                 notification.update(delivery, delivery_thread_id=event["thread_id"])
+                if "repo" in event:
+                    notification.update(repo=event["repo"], role=event["role"], generation=event["generation"])
             elif inbox.is_target(args.thread_id):
                 notification.update(inbox.deliver(args.thread_id, args.message, "ding run", message_id=client_id))
             else:
@@ -2826,7 +2854,8 @@ def launch_task(args, command: list[str], *, watch_key: list[str | None] | None 
         arguments.extend(["-e", f"{key}={value}"])
     if watch_key:
         # Finish writing the batch before sending its log path to the session.
-        prelude = f"exec {shlex.join(inner)} >> {shlex.quote(str(log))} 2>&1"
+        prelude = ("unset ORCA_AGENT_SESSION_ID ORCA_STRUCTURED_SESSION; "
+                   f"exec {shlex.join(inner)} >> {shlex.quote(str(log))} 2>&1")
     else:
         pipe = shlex.quote(f"cat >> {shlex.quote(str(log))}")
         prelude = (f'{shlex.quote(str(Path(tmux).absolute()))} pipe-pane -o -t "$TMUX_PANE" {pipe} '
@@ -3038,7 +3067,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="ding", description=__doc__)
     parser.add_argument("--version", action=_VersionAction)
     commands = parser.add_subparsers(dest="action", required=True)
-    sub = commands.add_parser("delivery", help="Check one Codex message by client ID without resending")
+    sub = commands.add_parser("delivery", help="Check one Codex or Orca Bot message by client ID without resending")
     sub.add_argument("message_id", type=UUID)
     sub.add_argument("--record", type=Path, help="Job exit record (default: the send log)")
     sub.add_argument("--socket", help="Existing local App Server Unix socket path")
@@ -3174,12 +3203,16 @@ def main(argv=None) -> int:
     sub.add_argument("--comment", help="Comment to leave when closing")
     sub.add_argument("--dry-run", action="store_true", help="Print what would be closed and removed; change nothing")
     sub.add_argument("--socket", help="Existing local App Server Unix socket path")
-    sub = commands.add_parser("inbox", help="Print a Claude Code or Antigravity (agy) session's unread messages; --wait blocks until one arrives",
+    sub = commands.add_parser("inbox", help="Read Claude Code, agy or Orca Bot messages",
                               description="Messages ding sends to a Claude Code or Antigravity (agy) session wait in "
                                           "its inbox. Keep `ding inbox --wait` running as a background task: it exits "
                                           "when messages arrive, which wakes the session; start it again after handling them.")
     sub.add_argument("session", nargs="?", help="Session id (claude:<id>, agy:<id>, or bare id; default: the calling session)")
+    sub.add_argument("--role", help="Orca Bot role to claim for or acknowledge")
     reading = sub.add_mutually_exclusive_group()
+    reading.add_argument("--claim", action="store_true", help="Claim queued messages for --role as one JSON batch")
+    reading.add_argument("--resume", metavar="BATCH", help="Show an open batch again, without claiming new messages")
+    reading.add_argument("--ack", metavar="BATCH", help="Acknowledge a batch after handling its messages")
     reading.add_argument("--wait", action="store_true", help="Wait for a message; hold the session's listener lock")
     reading.add_argument("--all", action="store_true", help="Print every message, read or not, and mark nothing")
     sub = commands.add_parser("relay", help="Send a message to a ticket's executor, then leave it on the ticket")
@@ -3355,14 +3388,16 @@ def main(argv=None) -> int:
                               description="ding role: list every role with a holder (role, kind, id, status, since). "
                                           "ding role NAME: print only NAME's holder id; exit 1 when nobody holds it. "
                                           "ding role NAME --to: print the `ding send` target that reaches the holder "
-                                          "(claude:<id>, agy:<id>, or Codex thread id). "
+                                          "(claude:<id>, agy:<id>, orca-bot:<id>, or Codex thread id). "
                                           "ding role take NAME: record this session as NAME's holder; run it inside "
                                           "that session. NAME is the orchestrator, a designer line, or the verifier, aliases included. "
                                           "Records are per repository, on this host, under "
                                           "~/.local/state/ding/roles/OWNER-REPO.jsonl.")
     sub.add_argument("words", nargs="*", metavar="[take] NAME")
+    sub.add_argument("--via", choices=["orca-bot"], help="Take this role from an Orca Bot owner Home Chat")
+    sub.add_argument("--bot", help="Bot id or unique display name, with --via orca-bot")
     sub.add_argument("--to", action="store_true", help="Print the `ding send` target that reaches NAME's holder "
-                                                       "(claude:<id>, agy:<id>, or Codex thread id)")
+                                                       "(claude:<id>, agy:<id>, orca-bot:<id>, or Codex thread id)")
     sub = commands.add_parser(
         "rule", help="Post the designer's ruling on a ticket after checking it, and tell a session",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -3615,6 +3650,8 @@ def main(argv=None) -> int:
         if args.action in {"relay", "merge", "review", "log", "watch", "waits"}:
             from dkitchen import config, orchestrate, watch
             settings = config.load()
+            if args.action == "watch" and orca.in_orca():
+                raise ValueError("Use ding inbox --role NAME --claim in an Orca Bot Home Chat")
             if args.action == "watch" and not args.watch_worker:
                 if args.background:
                     return background_watch(args, settings, argv[1:])
@@ -3655,6 +3692,13 @@ def main(argv=None) -> int:
             from dkitchen import config, copies
             return getattr(copies, args.action)(args, config.load())
         if args.action == "inbox":
+            if args.claim or args.ack is not None or args.resume is not None or args.role is not None:
+                from dkitchen import config, roles
+                if args.session is not None or (args.ack is None and args.resume is None and not (args.claim and args.role)):
+                    raise ValueError("use ding inbox --role NAME --claim, --resume BATCH or --ack BATCH")
+                result = roles.bot_inbox(config.load(), args.role, args.ack, args.resume)
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
             session = args.session
             kind = None
             if session is None:
@@ -3664,11 +3708,15 @@ def main(argv=None) -> int:
                 kind, session = caller
             return inbox.wait(session, block=args.wait, show_all=args.all, kind=kind)
         if args.action == "send" and args.sender is None:
-            try:
-                from dkitchen import config, roles
-                args.sender = roles.current_role(config.load())
-            except (OSError, ValueError, RuntimeError):
-                pass
+            from dkitchen import config, roles
+            if orca.in_orca():
+                args.bot_sender = roles.bot_sender(config.load())
+                args.sender = args.bot_sender.role
+            else:
+                try:
+                    args.sender = roles.current_role(config.load())
+                except (OSError, ValueError, RuntimeError):
+                    pass
         if args.action in {"send", "run"}:
             args.message = message_text(args.message, args.message_file, args.sender)
         if args.action == "send":
@@ -3680,6 +3728,11 @@ def main(argv=None) -> int:
             from dkitchen import config, roles
             args.bound_role = roles.assignment(role_name, config.load())
             args.thread_id = args.bound_role.thread_id
+            if args.bound_role.binding and args.action != "run":
+                if args.action not in {"status", "info"}:
+                    raise ValueError(f"{args.action} is unavailable for an Orca Bot role")
+                print(json.dumps(roles.bot_status(args.bound_role.binding, **args.bound_role.route)))
+                return 0
         else:
             args.thread_id = resolve_target(args.thread_id, args.issue, args.socket)
         if args.action == "run":

@@ -3,31 +3,31 @@
 - role take NAME: record the calling session (Claude Code session id, Antigravity conversation id, or Codex thread id)
   as NAME's holder, with the previous holder; refuses outside a session, and for a name other than the orchestrator,
   a designer line, or the verifier (aliases included).
+  Orca Bots register explicitly from their owner Home Chat with --via orca-bot --bot ID.
   The new holder receives unread mail addressed to that role in the previous holder's local inbox.
 - role [NAME]: list every role with a holder and its waiter status, or print only NAME's holder id (exit 1 when nobody
   holds it).
-- role NAME --to: print the `ding send` target that reaches NAME's holder: `claude:<id>`, `agy:<id>`, or a Codex
+- role NAME --to: print the `ding send` target that reaches NAME's holder: `claude:<id>`, `agy:<id>`, `orca-bot:<id>`, or a Codex
   thread id.
 Records go to ``$XDG_STATE_HOME/ding/roles/OWNER-REPO.jsonl``, appended under a lock; the latest record per role wins.
 """
 from __future__ import annotations
 
 import hashlib
-import os
 import sys
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
-from dkitchen import ding, inbox
-from dkitchen.config import Config
+from dkitchen import ding, inbox, orca
+from dkitchen.config import Config, state_root
 from dkitchen.watch import designer_roles, role_variants
 
 
 def registry(repo: str) -> Path:
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return state / "ding/roles" / f"{repo.replace('/', '-')}.jsonl"
+    return state_root() / "roles" / f"{repo.replace('/', '-')}.jsonl"
 
 
 def role_lock(repo: str, role: str):
@@ -52,15 +52,25 @@ def canonical(name: str, config: Config) -> str | None:
 
 def holders(repo: str) -> dict[str, dict]:
     """The latest record per role."""
-    return _latest(registry(repo))
+    return {record["role"]: record for record in _latest(registry(repo), repo)}
 
 
-def _latest(path: Path) -> dict[str, dict]:
+def _latest(path: Path, repo: str | None = None) -> list[dict]:
     latest = {}
     for record in inbox.events(path):
-        if isinstance(record.get("role"), str) and isinstance(record.get("id"), str):
-            latest[record["role"]] = record
-    return latest
+        role = record.get("role")
+        if not isinstance(role, str) or not isinstance(record.get("id"), str):
+            continue
+        # Old rows have no repo. Different owner/repo pairs can share the same dashed filename.
+        kitchen = record.get("repo", repo)
+        if kitchen is not None and not isinstance(kitchen, str):
+            continue
+        if repo is not None and kitchen != repo:
+            continue
+        if kitchen is not None:
+            latest.pop((None, role), None)
+        latest[kitchen, role] = record
+    return list(latest.values())
 
 
 def holder(role: str, repo: str) -> dict | None:
@@ -74,11 +84,11 @@ def holder_ids(repo: str) -> set[str]:
 
 def all_holder_ids() -> set[str]:
     """Session ids currently holding a standing role in any repository's registry on this host."""
-    return {record["id"] for path in sorted(registry("_").parent.glob("*.jsonl")) for record in _latest(path).values()}
+    return {record["id"] for path in sorted(registry("_").parent.glob("*.jsonl")) for record in _latest(path)}
 
 
 def current_role(config: Config, caller: tuple[str, str] | None = None) -> str | None:
-    """The standing role the calling session uniquely holds in `config`'s repo, or None."""
+    """The standing role the native session uniquely holds in `config`'s repo, or None."""
     caller = inbox.current_session() if caller is None else caller
     if caller is None:
         return None
@@ -87,12 +97,21 @@ def current_role(config: Config, caller: tuple[str, str] | None = None) -> str |
     return matched[0] if len(matched) == 1 else None
 
 
+def bot_binding(record: dict) -> orca.Binding | None:
+    if record.get("kind") != "orca-bot":
+        return None
+    if not all(isinstance(record.get(k), str) and record[k] for k in ("host", "bot_id", "chat_id")):
+        raise ValueError("Incomplete Orca Bot role registration")
+    return orca.Binding(record["host"], record["bot_id"], record["chat_id"])
+
+
 @dataclass(frozen=True)
 class Assignment:
     repo: str
     role: str
     generation: int
     thread_id: str
+    binding: orca.Binding | None = None
 
     @property
     def route(self) -> dict:
@@ -101,7 +120,7 @@ class Assignment:
     def validate(self) -> None:
         current = holder(self.role, self.repo)
         if (not current or current.get("generation", 0) != self.generation
-                or address(self.role, current) != self.thread_id):
+                or address(self.role, current) != self.thread_id or bot_binding(current) != self.binding):
             raise ValueError(f"{self.role} changed hands; message not delivered")
 
     @contextmanager
@@ -122,14 +141,55 @@ def current_assignment(repo: str, role: str) -> Assignment:
     record = holder(role, repo)
     if record is None:
         raise ValueError(f"nobody has taken {role}; its session runs `ding role take {role}`")
-    return Assignment(repo, role, record.get("generation", 0), address(role, record))
+    binding = bot_binding(record)
+    if binding and binding.host != orca.local_host():
+        raise ValueError("Orca role is registered on a different host")
+    return Assignment(repo, role, record.get("generation", 0), address(role, record), binding)
 
 
-def take(name: str, config: Config) -> int:
+def bot_sender(config: Config) -> Assignment:
+    binding = orca.current()
+    repo = config.repository()
+    matches = [record for record in holders(repo).values() if bot_binding(record) == binding]
+    if len(matches) != 1:
+        raise ValueError("No unique standing role for this Orca Bot in this kitchen")
+    record = matches[0]
+    return Assignment(repo, record["role"], record["generation"], record["id"], binding)
+
+
+def by_address(target: str, config: Config) -> Assignment:
+    repo = config.repository()
+    for role, record in holders(repo).items():
+        if record["id"] == target and bot_binding(record):
+            found = current_assignment(repo, role)
+            if found.thread_id == target:
+                return found
+    raise ValueError("Unknown or expired Orca Bot address in this kitchen")
+
+
+def bot_inbox(config: Config, role: str | None, ack: str | None, resume: str | None) -> dict:
+    if role is not None:
+        owner = assignment(role, config)
+    else:
+        repo = config.repository()
+        owner = current_assignment(repo, orca.batch_role(repo, ack if ack is not None else resume))
+    if not owner.binding:
+        raise ValueError("Only an Orca Bot role can claim or acknowledge a batch")
+    orca.verify_current(owner.binding)
+    with role_lock(owner.repo, owner.role), owner.locked():
+        if ack is not None:
+            return orca.acknowledge(**owner.route, batch=ack)
+        return orca.claim(**owner.route, resume=resume)
+
+
+def take(name: str, config: Config, *, bot: str | None = None) -> int:
     role = canonical(name, config)
     if role is None:
         raise ValueError(f"{name!r} is not a role here; choose one of: {', '.join(standing(config))}")
-    caller = inbox.current_session()
+    binding = orca.verify(bot) if bot is not None else None
+    if not binding and orca.in_orca():
+        raise ValueError("From an Orca Bot, take a role with --via orca-bot --bot ID")
+    caller = ("orca-bot", orca.PREFIX + str(uuid4())) if binding else inbox.current_session()
     if caller is None:
         raise ValueError("role take runs inside the session that takes the role; "
                          "no Claude Code, Antigravity (agy), or Codex session id is set here")
@@ -137,15 +197,26 @@ def take(name: str, config: Config) -> int:
     repo = config.repository()
     with role_lock(repo, role):
         before = holder(role, repo)
-        same = before is not None and (before["kind"], before["id"]) == caller
+        old_bot = bot_binding(before) if before else None
+        if old_bot and old_bot.host != orca.local_host():
+            raise ValueError("Orca role is registered on a different host")
+        same = (binding == old_bot if binding else
+                before is not None and (before["kind"], before["id"]) == caller)
+        if binding and same:
+            session = before["id"]
         generation = before.get("generation", 0) if before else 0
         previous = ({k: before[k] for k in ("kind", "id", "taken_at")} if before else None)
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        record = {"role": role, "kind": kind, "id": session, "taken_at": stamp,
+        record = {"repo": repo, "role": role, "kind": kind, "id": session, "taken_at": stamp,
                   "generation": generation if same else generation + 1, "previous": previous}
 
         old = before["id"] if before and not same and before["kind"] in inbox.PREFIXES else None
-        publish(repo, role, record, old)
+        if binding:
+            record.update(asdict(binding))
+        publish(repo, role, record, old, from_bot=bool(old_bot and not binding))
+        if old_bot and not same:
+            for key in orca.outstanding(repo, role, record["generation"])["review_ids"]:
+                print(f"Previous claim needs review. Check `ding delivery {key}` before resending.")
     print(f"{role} is now held by {kind} session {session}")
     if not previous:
         print("no previous holder")
@@ -159,7 +230,7 @@ def take(name: str, config: Config) -> int:
     return 0
 
 
-def publish(repo: str, role: str, record: dict, old: str | None) -> None:
+def publish(repo: str, role: str, record: dict, old: str | None, *, from_bot: bool) -> None:
     """Allow new sends during output, then recheck for unread mail before publishing the holder."""
     path = registry(repo)
     with inbox.reader_lock(old) if old else nullcontext():
@@ -169,12 +240,17 @@ def publish(repo: str, role: str, record: dict, old: str | None) -> None:
                 if old:
                     keep = any(r != role and other["id"] == old for r, other in holders(repo).items())
                     messages = [m for m in inbox.pending(old) if inbox.for_role(m, repo, role, legacy=not keep)]
+                elif from_bot:
+                    messages = orca.pending(repo, role)
                 if not messages:
                     ding.append_jsonl(path, record)
                     return
             print(f"{len(messages)} unread message(s) the previous holder never read, now yours:")
             print(inbox.render(messages), flush=True)
-            inbox.mark_read(old, messages)
+            if from_bot:
+                orca.handed_over(repo, messages)
+            else:
+                inbox.mark_read(old, messages)
 
 
 def address(role: str, record: dict) -> str:
@@ -184,10 +260,20 @@ def address(role: str, record: dict) -> str:
     return record["id"]
 
 
+def bot_status(binding: orca.Binding, repo: str, role: str, generation: int) -> dict:
+    state = "available" if orca.available(binding) else "unavailable"
+    counts = orca.outstanding(repo, role, generation)
+    return {"type": state, "kind": "orca-bot", "generation": generation, **asdict(binding), **counts}
+
+
 def holder_status(record: dict) -> str:
     kind = record.get("kind")
     if kind in inbox.PREFIXES:
         return "waiting" if inbox.listener(record["id"]) is not None else "no-waiter"
+    if kind == "orca-bot":
+        status = bot_status(bot_binding(record), record["repo"], record["role"], record["generation"])
+        return (f"{status['type']} pending={status['pending']} claimed={status['claimed']} "
+                f"needs_review={status['needs_review']}")
     return kind or "unknown"
 
 
@@ -215,10 +301,13 @@ def show(name: str | None, config: Config, *, to: bool = False) -> int:
 
 def role(args, config: Config) -> int:
     words, to = args.words, getattr(args, "to", False)
+    via, bot = getattr(args, "via", None), getattr(args, "bot", None)
+    if (via or bot is not None) and not (via == "orca-bot" and bot and words and words[0] == "take"):
+        raise ValueError("usage: ding role take NAME --via orca-bot --bot ID")
     if words and words[0] == "take":
         if len(words) != 2 or to:
             raise ValueError("usage: ding role take NAME")
-        return take(words[1], config)
+        return take(words[1], config, bot=bot)
     if len(words) > 1:
         raise ValueError("usage: ding role [NAME [--to]] | ding role take NAME")
     return show(words[0] if words else None, config, to=to)

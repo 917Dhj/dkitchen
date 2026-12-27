@@ -196,6 +196,7 @@ def launch_tmux(*, cwd: Path, message: str, issue: int | None = None, name: str 
         agy_argv += ["--add-dir", str(extra)]
     runner = (
         "unset CLAUDE_CODE_HOST_SESSION_ID CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID "
+        "ORCA_AGENT_SESSION_ID ORCA_STRUCTURED_SESSION "
         "ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CSRF_TOKEN ANTIGRAVITY_PROJECT_ID; "
         'prompt=$(cat "$1") && rm -f "$1" && shift && exec "$@" -i "$prompt"'
     )

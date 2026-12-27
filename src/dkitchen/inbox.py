@@ -39,7 +39,8 @@ SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 
 
 def state_root() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "ding/inbox"
+    from dkitchen.config import state_root as ding_state_root
+    return ding_state_root() / "inbox"
 
 
 def valid_id(value: str) -> bool:
@@ -135,6 +136,9 @@ def current_session(environ: dict | None = None) -> tuple[str, str] | None:
     """The calling session as (kind, id): ("codex", thread id), ("claude", session id), or ("agy", conversation id)."""
     from_os = environ is None
     environ = os.environ if from_os else environ
+    from dkitchen import orca
+    if orca.in_orca(environ):
+        return None
     found: dict[str, str] = {}
     try:
         found["codex"] = str(UUID(environ.get("CODEX_THREAD_ID", "")))
