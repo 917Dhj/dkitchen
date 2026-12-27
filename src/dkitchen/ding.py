@@ -18,7 +18,7 @@ import time
 import unicodedata
 from uuid import UUID, uuid4
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterator
@@ -933,10 +933,7 @@ def normalize_target(target: str | None, issue: int | None) -> str | None:
     return target
 
 
-def resolve_target(target: str | None, issue: int | None, path: str | None, *, role: str | None = None) -> str:
-    if role is not None:
-        from dkitchen import config, roles
-        return roles.target(role, config.load())
+def resolve_target(target: str | None, issue: int | None, path: str | None) -> str:
     target = normalize_target(target, issue)
     if target and SENDMESSAGE_ADDRESS.match(target):
         raise ValueError(f"{target!r} is a SendMessage address, not a ding target; "
@@ -2236,24 +2233,50 @@ def new_task(args) -> int:
         return 130 if isinstance(exc, KeyboardInterrupt) else 1
 
 
-def queued_sends(record: Path, thread_id: str, sender: str) -> dict[str, str]:
-    """Queued submission ID -> client message ID for this sender's sends to this session that were queued."""
-    found = {}
+def sent_events(record: Path, thread_id: str, *fields: str) -> Iterator[dict]:
     try:
-        lines = record.read_text(encoding="utf-8").splitlines()
+        with record.open(encoding="utf-8") as lines:
+            for line in lines:
+                if thread_id not in line or not all(field in line for field in fields):
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("thread_id") == thread_id:
+                    yield event
     except FileNotFoundError:
-        return found
-    for line in lines:
-        if '"send_result"' not in line or thread_id not in line or '"queued_submission_id"' not in line:
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if (isinstance(event, dict) and event.get("event") == "send_result" and event.get("thread_id") == thread_id
-                and event.get("sender") == sender and isinstance(event.get("queued_submission_id"), str)):
+        return
+
+
+def queued_sends(record: Path, thread_id: str, sender: str, route: dict | None = None,
+                 *, before: int | None = None) -> dict[str, str]:
+    destination = route or {"role": None}
+    found = {}
+    for event in sent_events(record, thread_id, '"send_result"', '"queued_submission_id"'):
+        if (event.get("event") == "send_result" and event.get("sender") == sender
+                and (before is None or event.get("timestamp_ns", 0) < before)
+                and isinstance(event.get("queued_submission_id"), str)
+                and all(event.get(k) == v for k, v in destination.items())):
             found[event["queued_submission_id"]] = event.get("client_message_id")
     return found
+
+
+def unconfirmed_sends(assignment) -> set[str]:
+    pending = set()
+    record = run_registry().with_name("sent.jsonl")
+    for event in sent_events(record, assignment.thread_id, '"generation"'):
+        if not assignment.route.items() <= event.items():
+            continue
+        if event.get("event") == "superseded":
+            for item in event["removed"]:
+                if item["deleted"]:
+                    pending.discard(item.get("client_message_id"))
+        elif event.get("outcome") in {"pending", "unknown", "queued", "queued_behind_active", "accepted"}:
+            pending.add(event["client_message_id"])
+        else:
+            pending.discard(event["client_message_id"])
+    return pending
 
 
 def queue_items(call, thread_id: str) -> list[dict]:
@@ -2304,7 +2327,7 @@ def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
                 receipt.update(event)
     if not receipt:
         raise ValueError(f"No message {client_id} in {record}")
-    thread_id = receipt.get("thread_id")
+    thread_id = receipt.get("delivery_thread_id", receipt.get("thread_id"))
     if thread_id and inbox.is_target(thread_id):
         raise ValueError("delivery supports Codex threads only")
     if receipt.get("outcome") in ("failed", "role_moved"):
@@ -2338,24 +2361,30 @@ def supersede_queued(thread_id: str, path: str, sent: dict[str, str]) -> list[di
     return removed
 
 
-def send_task(args) -> int:
+def sent_log() -> Path:
     record = run_registry().with_name("sent.jsonl")
     record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with writer(record, blocking=True):
         record.chmod(0o600)
+    return record
+
+
+def send(args, record: Path, client_id: str, sender: str | None, modes: dict, bound_role=None) -> tuple[dict, dict]:
     role_name = getattr(args, "role", None)
     event = {
-        "event": "send_intent", "client_message_id": str(uuid4()), "sender": args.sender,
+        "event": "send_intent", "client_message_id": client_id, "sender": sender,
         "target": f"role:{role_name}" if role_name is not None else (
             args.thread_id if args.issue is None else f"#{args.issue}"),
         "thread_id": None, "message": args.message, "outcome": "failed", "error": None,
     }
-    modes = {name: True for name in ("steer", "supersede", "interrupt") if getattr(args, name, False)}
     event.update(modes)
-    path = None
+    path = assignment = None
     try:
         if role_name is not None:
-            event["thread_id"] = resolve_target(None, None, args.socket, role=role_name)
+            from dkitchen import config, roles
+            assignment = (roles.current_assignment(bound_role.repo, bound_role.role) if bound_role
+                          else roles.assignment(role_name, config.load()))
+            event.update(thread_id=assignment.thread_id, **assignment.route)
         else:
             event["target"] = normalize_target(args.thread_id, args.issue)
             event["thread_id"] = resolve_target(event["target"], None, args.socket)
@@ -2374,56 +2403,9 @@ def send_task(args) -> int:
         append_jsonl(record, event)
     if event["error"]:
         print(f"ding: {event['error']}", file=sys.stderr)
-        return 1
-    if inbox.is_target(event["thread_id"]):
-        return send_to_inbox(args, event, record, modes)
-    if modes.pop("supersede", False):
-        superseded = {"event": "superseded", "client_message_id": event["client_message_id"],
-                      "sender": args.sender, "thread_id": event["thread_id"], "removed": [], "error": None}
-        try:
-            superseded["removed"] = supersede_queued(event["thread_id"], path,
-                                                     queued_sends(record, event["thread_id"], args.sender))
-        except (OSError, ValueError, RuntimeError) as exc:
-            superseded["error"] = str(exc) or type(exc).__name__
-            print(f"ding: could not remove earlier queued messages ({superseded['error']}); sending anyway",
-                  file=sys.stderr)
-        superseded["timestamp_ns"] = time.time_ns()
-        with writer(record, blocking=True):
-            append_jsonl(record, superseded)
-        deleted = [item["queued_submission_id"] for item in superseded["removed"] if item["deleted"]]
-        if deleted:
-            print(f"ding: removed {len(deleted)} earlier queued message(s) from {args.sender}: "
-                  f"{', '.join(deleted)}", file=sys.stderr)
-    delivery = deliver_message(event["thread_id"], args.message, path, event["client_message_id"], **modes)
-    event.update(delivery, event="send_result", timestamp_ns=time.time_ns())
+        return event, {"outcome": "failed", "error": event["error"]}
     try:
-        with writer(record, blocking=True):
-            append_jsonl(record, event)
-    except OSError as exc:
-        print(f"ding: sent log failed ({record}); delivery outcome: {event['outcome']}; "
-              f"do not blindly resend: {exc}", file=sys.stderr)
-        return 1
-    warning = "; do not blindly resend" if event["outcome"] in {"queued", "unknown"} else ""
-    detail = f"; {event['error']}" if event["error"] else ""
-    print(f"ding: {event['outcome']}{warning}{detail}; id: {event['client_message_id']}; record: {record}", file=sys.stderr)
-    if event["outcome"] == "queued_behind_active" and not modes.get("steer") and not modes.get("interrupt"):
-        print("ding: hint: session is active; pass --steer to insert into the current turn", file=sys.stderr)
-    return 0 if event["outcome"] in {"started", "steered", "accepted", "queued_behind_active"} else (
-        130 if event["error"] == "KeyboardInterrupt" else 1)
-
-
-def send_to_inbox(args, event: dict, record: Path, modes: dict) -> int:
-    """Deliver to an inbox-backed session (Claude Code or Antigravity).
-
-    Exits NO_LISTENER_EXIT (3) when no waiter is listening unless --allow-no-listener is passed.
-    """
-    if modes.get("steer"):
-        name = inbox.label(inbox.kind_of(event["thread_id"]))
-        print(f"ding: a {name} session reads its inbox between turns; --steer queues the message there",
-              file=sys.stderr)
-    try:
-        delivery = inbox.deliver(event["thread_id"], args.message, args.sender,
-                                 message_id=event["client_message_id"], supersede=bool(modes.get("supersede")))
+        delivery = dispatch_send(record, event, path, assignment, modes)
     except (OSError, ValueError) as exc:
         delivery = {"outcome": "failed", "error": str(exc) or type(exc).__name__}
     event.update(delivery, event="send_result", timestamp_ns=time.time_ns())
@@ -2433,7 +2415,72 @@ def send_to_inbox(args, event: dict, record: Path, modes: dict) -> int:
     except OSError as exc:
         print(f"ding: sent log failed ({record}); delivery outcome: {event['outcome']}; "
               f"do not blindly resend: {exc}", file=sys.stderr)
+        event["log_error"] = str(exc)
+        delivery["log_error"] = str(exc)
+    return event, delivery
+
+
+def send_task(args, *, bound_role=None) -> int:
+    record = sent_log()
+    modes = {name: True for name in ("steer", "supersede", "interrupt") if getattr(args, name, False)}
+    event, _ = send(args, record, str(uuid4()), args.sender, modes, bound_role)
+    if event["event"] != "send_result" or "log_error" in event:
         return 1
+    if inbox.is_target(event["thread_id"]):
+        return report_inbox(args, event, record)
+    warning = "; do not blindly resend" if event["outcome"] in {"queued", "unknown"} else ""
+    detail = f"; {event['error']}" if event["error"] else ""
+    print(f"ding: {event['outcome']}{warning}{detail}; id: {event['client_message_id']}; record: {record}", file=sys.stderr)
+    if event["outcome"] == "queued_behind_active" and not modes.get("steer") and not modes.get("interrupt"):
+        print("ding: hint: session is active; pass --steer to insert into the current turn", file=sys.stderr)
+    return 0 if event["outcome"] in {"started", "steered", "accepted", "queued_behind_active"} else (
+        130 if event["error"] == "KeyboardInterrupt" else 1)
+
+
+def dispatch_send(record: Path, event: dict, path: str | None, assignment, modes: dict) -> dict:
+    target = event["thread_id"]
+    route = assignment.route if assignment else None
+    local = inbox.is_target(target)
+    if local and modes.get("steer"):
+        name = inbox.label(inbox.kind_of(target))
+        print(f"ding: a {name} session reads its inbox between turns; --steer queues the message there",
+              file=sys.stderr)
+    with assignment.locked() if assignment else nullcontext():
+        if local:
+            return inbox.deliver(target, event["message"], event["sender"], route=route,
+                                 message_id=event["client_message_id"], supersede=bool(modes.get("supersede")))
+    replace = modes.pop("supersede", False)
+    if replace and not assignment:
+        remove_queued(record, event, path, route)
+    delivery = deliver_message(target, event["message"], path, event["client_message_id"], **modes)
+    if replace and assignment and delivery["outcome"] in {"started", "steered", "accepted", "queued_behind_active"}:
+        remove_queued(record, event, path, route)
+    return delivery
+
+
+def remove_queued(record: Path, event: dict, path: str, route: dict | None) -> None:
+    superseded = {"event": "superseded", "client_message_id": event["client_message_id"],
+                  "sender": event["sender"], "thread_id": event["thread_id"], "removed": [], "error": None, **(route or {})}
+    try:
+        earlier = queued_sends(record, event["thread_id"], event["sender"], route, before=event["timestamp_ns"])
+        superseded["removed"] = supersede_queued(event["thread_id"], path, earlier)
+    except (OSError, ValueError, RuntimeError) as exc:
+        superseded["error"] = str(exc) or type(exc).__name__
+        print(f"ding: could not remove earlier queued messages ({superseded['error']})",
+              file=sys.stderr)
+    superseded["timestamp_ns"] = time.time_ns()
+    try:
+        with writer(record, blocking=True):
+            append_jsonl(record, superseded)
+    except OSError as exc:
+        print(f"ding: could not log superseded messages: {exc}", file=sys.stderr)
+    deleted = [item["queued_submission_id"] for item in superseded["removed"] if item["deleted"]]
+    if deleted:
+        print(f"ding: removed {len(deleted)} earlier queued message(s) from {event['sender']}: "
+              f"{', '.join(deleted)}", file=sys.stderr)
+
+
+def report_inbox(args, event: dict, record: Path) -> int:
     if event.get("withdrawn"):
         print(f"ding: withdrew {len(event['withdrawn'])} earlier unread message(s) from {args.sender}",
               file=sys.stderr)
@@ -2513,6 +2560,12 @@ def run_task(args, command: list[str]) -> int:
         try:
             if watch_log and code == watch.ROLE_MOVED:
                 notification["outcome"] = "role_moved"
+            elif getattr(args, "bound_role", None):
+                log = run_registry().with_name("sent.jsonl")
+                if log.exists() and record.samefile(log):
+                    raise ValueError("choose a run record separate from the sent log")
+                event, delivery = send(args, sent_log(), client_id, "ding run", {}, args.bound_role)
+                notification.update(delivery, delivery_thread_id=event["thread_id"])
             elif inbox.is_target(args.thread_id):
                 notification.update(inbox.deliver(args.thread_id, args.message, "ding run", message_id=client_id))
             else:
@@ -3338,7 +3391,7 @@ def main(argv=None) -> int:
     tell.add_argument("--notify", help="Session to tell, as for `ding send` (UUID, claude:<id>, agy:<id>, name, '#N', ticket URL); "
                                        "default for a type in [rule] notify_types: '#N'")
     tell.add_argument("--notify-role", metavar="NAME",
-                      help="Standing role to tell, resolved via `ding role` before posting")
+                      help="Standing role to check before posting and look up again on delivery")
     tell.add_argument("--no-notify", action="store_true",
                       help="Tell nobody, although the type notifies the ticket's executor by default")
     sub.add_argument("--edit-body", action="store_true", help="Replace the ticket body, not add a comment; needs --base")
@@ -3619,8 +3672,12 @@ def main(argv=None) -> int:
                 parser.error("--supersede needs --from, to tell whose queued messages to delete")
             return send_task(args)
         role_name = getattr(args, "role", None)
-        args.thread_id = (resolve_target(args.thread_id, args.issue, args.socket, role=role_name)
-                          if role_name is not None else resolve_target(args.thread_id, args.issue, args.socket))
+        if role_name is not None:
+            from dkitchen import config, roles
+            args.bound_role = roles.assignment(role_name, config.load())
+            args.thread_id = args.bound_role.thread_id
+        else:
+            args.thread_id = resolve_target(args.thread_id, args.issue, args.socket)
         if args.action == "run":
             return run_task(args, command)
         if inbox.is_target(args.thread_id):

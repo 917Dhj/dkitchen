@@ -6,9 +6,9 @@ Steps, each stopping the command before anything is sent when it fails:
 - with --reply-to, no comment came after the one answered (--force posts anyway); without it, the latest
   comment is shown as a hint;
 - with --edit-body, the ticket body still equals the baseline file (--base).
-Then it posts with gh and prints only the URL gh returns, and tells a session: the one --notify names, or, for a
-comment whose type is among `[rule] notify_types` (default: the first type), the ticket's executor unless
---no-notify is given. A failed notification is reported but never undoes the comment.
+Then it posts with gh, prints only the URL, and notifies the session named by --notify or the current holder of
+--notify-role. By default, a comment whose type is among `[rule] notify_types` (default: the first type) notifies
+the ticket's executor unless --no-notify is given. A failed notification never undoes the comment.
 """
 from __future__ import annotations
 
@@ -52,15 +52,6 @@ def format_problem(draft: str, config: Config) -> str | None:
 def ruling_type(draft: str, config: Config) -> str:
     """The type on line 2 of a draft whose first two lines `format_problem` accepts."""
     return draft.split("\n")[1][len(config.rule.type_label) + len(config.roles.separator):].strip()
-
-
-def notify_target(args, config: Config, ticket: int, draft: str, *, role_target: str | None = None) -> str | None:
-    """Who hears about the ruling: --notify-role / --notify, else the ticket's executor for a notifying type."""
-    if role_target is not None:
-        return role_target
-    if args.notify is not None or args.no_notify or args.edit_body:
-        return args.notify
-    return f"#{ticket}" if ruling_type(draft, config) in config.rule.default_notify_types else None
 
 
 def comments_of(config: Config, repo: str, ticket: int, *, since: str | None = None) -> list[dict]:
@@ -112,28 +103,36 @@ def guard_reply(config: Config, repo: str, ticket: int, args) -> int | None:
                 "Nothing posted")
 
 
-def notify(config: Config, args, target: str | None, ticket: int, url: str, draft: str) -> int:
+def notify(config: Config, args, ticket: int, url: str, draft: str) -> int:
+    target = args.notify_role if args.notify_role is not None else args.notify
+    hint = ""
     if target is None:
-        return 0
+        if args.no_notify or args.edit_body or ruling_type(draft, config) not in config.rule.default_notify_types:
+            return 0
+        target = f"#{ticket}"
+        hint = (f" It went to {target} because the ruling's type notifies by default; when a ruling of this type is "
+                "not for the ticket's executor, pass --no-notify.")
     message = config.rule.notify.format(ticket=ticket, url=url, first_line=first_line(draft))
     if "{first_line}" not in config.rule.notify:
         message += "\n" + first_line(draft)
-    explicit = args.notify is not None or getattr(args, "notify_role", None) is not None
-    hint = ("" if explicit else
-            f" It went to {target} because the ruling's type notifies by default; when a ruling of this type is "
-            "not for the ticket's executor, pass --no-notify.")
-    return deliver(target, config.roles.designer, message, url, hint)
+    return deliver(target, config.roles.designer, message, url, hint, bound_role=args.bound_role)
 
 
-def deliver(target: str, sender: str, message: str, url: str, hint: str = "") -> int:
+def deliver(target: str, sender: str, message: str, url: str, hint: str = "", *, bound_role=None) -> int:
     """Send `message` about the comment at `url` with `ding send`; `no_listener` counts as queued, and a failure
     leaves the comment and exits 1."""
-    send = ["send", target, "--from", sender, "--message", message]
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            code = ding.main(send)
+            if bound_role:
+                args = SimpleNamespace(role=target, sender=sender, socket=None,
+                                       message=ding.message_text(message, None, sender))
+                code = ding.send_task(args, bound_role=bound_role)
+            else:
+                code = ding.main(["send", target, "--from", sender, "--message", message])
     except SystemExit as error:
         code = error.code or 1
+    except (OSError, ValueError, RuntimeError) as error:
+        return fail(f"posted {url}, but the notification to {target} failed: {error}. The comment stays.")
     if code == ding.NO_LISTENER_EXIT:
         print(f"ding: posted {url}; {ding.no_listener_note(target)}", file=sys.stderr)
         return 0
@@ -147,7 +146,7 @@ def normal(text: str) -> str:
     return text.replace("\r\n", "\n").rstrip("\r\n")
 
 
-def edit_body(config: Config, repo: str, ticket: int, args, draft: str, *, role_target: str | None = None) -> int:
+def edit_body(config: Config, repo: str, ticket: int, args, draft: str) -> int:
     """Replace the ticket body when it still equals the --base file, then check what was written back."""
     path = f"repos/{repo}/issues/{ticket}"
 
@@ -174,7 +173,7 @@ def edit_body(config: Config, repo: str, ticket: int, args, draft: str, *, role_
     if current().rstrip("\n").encode("utf-8") != draft.rstrip("\n").encode("utf-8"):
         return fail(f"edited {url}, but the body read back differs from the draft; check the ticket before relying on it")
     print(url)
-    return notify(config, args, role_target if role_target is not None else args.notify, ticket, url, draft)
+    return notify(config, args, ticket, url, draft)
 
 
 def rule(args, config: Config) -> int:
@@ -182,14 +181,13 @@ def rule(args, config: Config) -> int:
     if args.notify and CLAUDE_ADDRESS.search(args.notify):
         return fail(f"--notify {args.notify}: that is a SendMessage address; give the ticket, --notify-role NAME, "
                     "or the session id, whose inbox ding can reach. Nothing posted")
-    role_target = None
-    notify_role = getattr(args, "notify_role", None)
-    if notify_role is not None:
+    args.bound_role = None
+    if args.notify_role is not None:
         from dkitchen import roles
         try:
-            role_target = roles.target(notify_role, config)
+            args.bound_role = roles.assignment(args.notify_role, config)
         except ValueError as error:
-            return fail(f"--notify-role {notify_role}: {error}. Nothing posted")
+            return fail(f"--notify-role {args.notify_role}: {error}. Nothing posted")
     try:
         with open(args.draft, encoding="utf-8") as handle:
             draft = handle.read()
@@ -201,14 +199,13 @@ def rule(args, config: Config) -> int:
         problem = format_problem(draft, config)
         if problem:
             return fail(f"{args.draft}: {problem}. Nothing posted")
-    target = notify_target(args, config, ticket, draft, role_target=role_target)
     try:
         repo = args.repo or config.repository()
         args.repo = repo
         if refs.check_refs(_refs_args(args), emit_json=False):
             return fail("check-refs found wrong or unreadable references; fix the draft. Nothing posted")
         if args.edit_body:
-            return edit_body(config, repo, ticket, args, draft, role_target=role_target)
+            return edit_body(config, repo, ticket, args, draft)
         stop = guard_reply(config, repo, ticket, args)
         if stop is not None:
             return stop
@@ -221,7 +218,7 @@ def rule(args, config: Config) -> int:
     if not COMMENT_URL.match(url):
         return fail(f"gh did not print a comment link (got {url!r}); look at the ticket before posting again")
     print(url)
-    return notify(config, args, target, ticket, url, draft)
+    return notify(config, args, ticket, url, draft)
 
 
 def _refs_args(args):

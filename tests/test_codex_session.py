@@ -2397,6 +2397,7 @@ def test_active_delivery_acknowledged_immediately(tmp_path, monkeypatch, capsys,
         return 7, None
 
     monkeypatch.setattr(ding, "task_exit_code", child)
+    monkeypatch.setattr(ding, "time", SimpleNamespace(**vars(ding.time)))
     monkeypatch.setattr(ding.time, "sleep", lambda seconds: pytest.fail("active delivery must not wait"))
 
     def call(method, params):
