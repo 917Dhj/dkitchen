@@ -2337,9 +2337,19 @@ def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
                 receipt.update(event)
     if not receipt:
         raise ValueError(f"No message {client_id} in {record}")
+    if (receipt.get("role") and "delivery_thread_id" not in receipt
+            and receipt["event"] in {"task_exit", "notification"} and receipt.get("outcome", "unknown") == "unknown"):
+        # The role may have moved since launch. Only the send log knows which holder was contacted.
+        log = run_registry().with_name("sent.jsonl")
+        if log.exists() and not record.samefile(log):
+            try:
+                return check_delivery(client_id, log, explicit)
+            except ValueError:
+                pass
+        return {"state": "unknown"}
     thread_id = receipt.get("delivery_thread_id", receipt.get("thread_id"))
     if thread_id and inbox.is_target(thread_id):
-        raise ValueError("delivery supports Codex threads only for native sessions, and Orca Bot inboxes")
+        raise ValueError("delivery supports Codex threads and Orca Bot inboxes")
     if receipt.get("outcome") in ("failed", "role_moved"):
         return {"state": receipt["outcome"]}
     if isinstance(thread_id, str) and thread_id.startswith(orca.PREFIX):
@@ -2580,6 +2590,7 @@ def run_task(args, command: list[str]) -> int:
         client_id = str(uuid4())
         append_jsonl(record, {
             "event": "task_exit", "run_id": run_id, "thread_id": args.thread_id,
+            **(args.bound_role.route if getattr(args, "bound_role", None) else {}),
             "client_message_id": client_id, "message": args.message,
             "exit_code": code, "error": error, "timestamp_ns": time.time_ns(),
         })
@@ -2594,7 +2605,9 @@ def run_task(args, command: list[str]) -> int:
                 log = run_registry().with_name("sent.jsonl")
                 if log.exists() and record.samefile(log):
                     raise ValueError("choose a run record separate from the sent log")
-                event, delivery = send(args, sent_log(), client_id, "ding run", {}, args.bound_role)
+                log = sent_log()
+                notification["outcome"] = "unknown"
+                event, delivery = send(args, log, client_id, "ding run", {}, args.bound_role)
                 notification.update(delivery, delivery_thread_id=event["thread_id"])
                 if "repo" in event:
                     notification.update(repo=event["repo"], role=event["role"], generation=event["generation"])

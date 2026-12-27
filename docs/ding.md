@@ -374,7 +374,7 @@ ding delivery "$message_id"
 ding delivery "$message_id" --record "$exit_record"
 ```
 
-For an Orca Bot, the command uses the kitchen recorded in the host’s send log, even if the working directory has changed. A message starts as `queued`, becomes `claimed` when the Bot takes its batch and becomes `acknowledged` when the Bot confirms handling it. A handoff can leave a message `handed_over` (printed for a native holder) or `needs_review` (claimed by a previous holder with no acknowledgement). Check with the previous holder before acting on a message that needs review. A missing inbox entry gives `unknown`.
+For an Orca Bot, the command uses the kitchen recorded in the host’s send log, even if the working directory has changed. A message starts as `queued`, becomes `claimed` when the Bot takes its batch and becomes `acknowledged` when the Bot confirms handling it. A handoff can leave a message `handed_over` (printed for a native holder) or `needs_review` (an interrupted transfer or an unacknowledged claim by a previous holder). Check with the previous holder before acting on a message that needs review. A missing inbox entry gives `unknown`.
 
 For Codex, the command reads the local receipt and, when needed, the thread history and queue. It never resumes a thread, updates a receipt, or sends a message. Use `--socket PATH` to select an App Server.
 
@@ -713,6 +713,10 @@ ding inbox --ack "$BATCH"
 ```
 
 The claim returns JSON with `batch_id` and `messages`. Set `BATCH` to that ID and acknowledge only after handling the entire batch. An empty claim returns a null ID and an empty list. Ordinary claims skip open batches. If output was lost, find the ID in `ding status --role Designer` and use `ding inbox --resume "$BATCH"` to inspect it. Acknowledgement is idempotent within the same assignment.
+
+Older registrations omit the repository name. If the owner or repository contains a hyphen, two kitchens can share the same legacy filename. In that case the native holder must run `ding role take NAME` once in the original kitchen with this version before a Bot can take over.
+
+If a native handoff fails during output, check `review_ids` in the role status. Use `ding delivery` for the batch ID. The current Bot can still inspect that batch with `--resume` before retrying the handoff. Resolve it with the recipient before acknowledging. An ordinary claim never repeats a transfer that may already have printed.
 
 To return to a native holder, run `ding role take Designer` there and restart its normal watch. Read any mail printed during the handoff. When a different Bot takes the role, unclaimed messages stay queued for it. Neither handoff replays previously claimed mail. An old batch cannot be resumed or acknowledged by a new holder, even if the original Bot later takes the role back. `ding role Designer --to` returns an address that expires at handoff.
 

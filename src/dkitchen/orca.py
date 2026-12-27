@@ -181,27 +181,23 @@ def enqueue(event: dict) -> dict:
     return {"outcome": "inbox_queued", "message_id": key}
 
 
-def pending(repo: str, role: str) -> list[dict]:
-    with _queue(repo) as db:
-        return [dict(row) for row in db.execute(
-            "SELECT * FROM messages WHERE role=? AND state='queued' ORDER BY rowid", (role,))]
-
-
-def handed_over(repo: str, messages: list[dict]) -> None:
+def handed_over(repo: str, batch: str) -> None:
     with _queue(repo, write=True) as db:
-        db.executemany("UPDATE messages SET state='handed_over' WHERE id=? AND state='queued'",
-                       [(m["id"],) for m in messages])
+        db.execute("UPDATE messages SET state='handed_over' WHERE batch_id=? AND state='needs_review'", (batch,))
 
 
-def claim(repo: str, role: str, generation: int, *, resume: str | None = None) -> dict:
+def claim(repo: str, role: str, generation: int, *, resume: str | None = None, handoff: bool = False) -> dict:
+    """Reserve before output. An interrupted native handoff must never reappear in a fresh claim."""
     with _queue(repo, write=resume is None) as db:
         batch = resume if resume is not None else str(uuid4())
         if resume is None:
-            db.execute("""UPDATE messages SET state='claimed', batch_id=?, claim_generation=?
-                          WHERE role=? AND state='queued'""", (batch, generation, role))
+            state = "needs_review" if handoff else "claimed"
+            db.execute("""UPDATE messages SET state=?, batch_id=?, claim_generation=?
+                          WHERE role=? AND state='queued'""", (state, batch, generation, role))
         messages = [dict(row) for row in db.execute(
             """SELECT id, sender, text, time_ns FROM messages
-               WHERE batch_id=? AND role=? AND claim_generation=? AND state='claimed' ORDER BY rowid""",
+               WHERE batch_id=? AND role=? AND claim_generation=?
+               AND state IN ('claimed','needs_review') ORDER BY rowid""",
             (batch, role, generation))]
         if resume is not None and not messages:
             raise ValueError("No open batch for this role and generation")
@@ -219,31 +215,34 @@ def batch_role(repo: str, batch: str) -> str:
 def acknowledge(repo: str, role: str, generation: int, batch: str) -> dict:
     with _queue(repo, write=True) as db:
         changed = db.execute("""UPDATE messages SET state='acknowledged'
-                                WHERE batch_id=? AND role=? AND claim_generation=?""", (batch, role, generation))
+                                WHERE batch_id=? AND role=? AND claim_generation=?
+                                AND state IN ('claimed','needs_review','acknowledged')""", (batch, role, generation))
         if not changed.rowcount:
             raise ValueError("Orca batch does not belong to this role and generation")
     return {"state": "acknowledged", "batch_id": batch}
 
 
 def delivery(repo: str, message_id: str) -> dict:
-    from dkitchen.roles import holder
-    with _queue(repo) as db:
+    from dkitchen import ding, roles
+    with ding.writer(roles.registry(repo), blocking=True), _queue(repo) as db:
         row = db.execute("SELECT role, state, batch_id, claim_generation FROM messages WHERE id=?",
                          (message_id,)).fetchone()
-    if not row:
-        return {"state": "unknown"}
-    result = dict(row)
-    if row["state"] == "claimed" and (holder(row["role"], repo) or {}).get("generation") != row["claim_generation"]:
-        result["state"] = "needs_review"
-    return result
+        if not row:
+            return {"state": "unknown"}
+        result = dict(row)
+        if row["state"] == "claimed":
+            owner = roles.holder(row["role"], repo)
+            if not owner or owner.get("generation") != row["claim_generation"]:
+                result["state"] = "needs_review"
+        return result
 
 
 def outstanding(repo: str, role: str, generation: int) -> dict:
     with _queue(repo) as db:
         queued = db.execute("SELECT count(*) FROM messages WHERE role=? AND state='queued'", (role,)).fetchone()[0]
-        claims = db.execute("SELECT id, batch_id, claim_generation FROM messages WHERE role=? AND state='claimed'",
-                            (role,)).fetchall()
-    active = [row["batch_id"] for row in claims if row["claim_generation"] == generation]
-    review = [row["id"] for row in claims if row["claim_generation"] != generation]
+        claims = db.execute("""SELECT id, batch_id, claim_generation, state FROM messages
+                               WHERE role=? AND state IN ('claimed','needs_review')""", (role,)).fetchall()
+    active = [row["batch_id"] for row in claims if row["claim_generation"] == generation and row["state"] == "claimed"]
+    review = [row["id"] for row in claims if row["claim_generation"] != generation or row["state"] == "needs_review"]
     return {"pending": queued, "claimed": len(active), "batches": sorted(set(active)),
             "needs_review": len(review), "review_ids": review}

@@ -1776,3 +1776,102 @@ def test_orca_concurrent_claims_do_not_split_or_replay_mail(orca_bot):
         empty, claimed = sorted((f.result(timeout=10) for f in results), key=len)
     assert empty == []
     assert [m["text"] for m in claimed] == ["[from Verifier]\nfirst", "[from Verifier]\nsecond"]
+
+
+def test_orca_interrupted_handoff_requires_review_without_replay(orca_bot, monkeypatch, capsys):
+    from dkitchen import orca
+
+    assert ding.main(["send", "--role", "Verifier", "transfer"]) == 0
+    key = inbox.events(ding.sent_log())[-1]["message_id"]
+
+    def interrupted(repo, batch):
+        raise OSError("handoff interrupted")
+
+    capsys.readouterr()
+    with monkeypatch.context() as patch:
+        patch.delenv("ORCA_AGENT_SESSION_ID")
+        patch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+        patch.setattr(orca, "handed_over", interrupted)
+        assert ding.main(["role", "take", "Verifier"]) == 1
+    assert key in capsys.readouterr().out
+    assert not orca_json(capsys, "inbox", "--role", "Verifier", "--claim")["messages"]
+    assert orca_json(capsys, "status", "--role", "Verifier")["review_ids"] == [key]
+    receipt = orca_json(capsys, "delivery", key)
+    assert receipt["state"] == "needs_review"
+    batch = receipt["batch_id"]
+    replay, = orca_json(capsys, "inbox", "--resume", batch)["messages"]
+    assert replay["id"] == key
+    assert ding.main(["inbox", "--ack", batch]) == 0
+    assert orca_json(capsys, "delivery", key)["state"] == "acknowledged"
+
+
+@pytest.mark.parametrize("failure", ["after_enqueue", "notification_record"])
+def test_orca_run_recovers_delivery_after_partial_notification(orca_bot, tmp_path, monkeypatch, capsys, failure):
+    from dkitchen import orca
+
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID")
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    original, enqueue = ding.append_jsonl, orca.enqueue
+
+    def finish(command, env):
+        orca_bot("receiver", "Designer")
+        return 0, None
+
+    def append(path, event):
+        if failure == "notification_record" and event.get("event") == "notification":
+            raise OSError("log unavailable")
+        original(path, event)
+
+    def interrupt(event):
+        enqueue(event)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ding, "task_exit_code", finish)
+    monkeypatch.setattr(ding, "append_jsonl", append)
+    if failure == "after_enqueue":
+        monkeypatch.setattr(orca, "enqueue", interrupt)
+    record = tmp_path / "notification.jsonl"
+    assert ding.main(["run", "--role", "Designer", "--message", "done", "--record", str(record), "--", "true"]) == 0
+    key = inbox.events(record)[0]["client_message_id"]
+    assert orca_json(capsys, "delivery", key, "--record", str(record))["state"] == "queued"
+    message, = orca_json(capsys, "inbox", "--role", "Design", "--claim")["messages"]
+    assert message["id"] == key
+
+
+def test_orca_status_rejects_a_handoff_during_the_probe(orca_bot, monkeypatch, capsys):
+    from dkitchen import orca
+
+    def takeover(binding):
+        orca_bot("new")
+        return True
+
+    monkeypatch.setattr(orca, "available", takeover)
+    assert ding.main(["status", "--role", "Verifier"]) == 1
+    assert "changed hands" in capsys.readouterr().err
+
+
+def test_orca_blocks_ambiguous_legacy_transfer_across_kitchens(tmp_path, monkeypatch, capsys):
+    from dkitchen import orca, roles
+
+    original = "example/isolated-fixture"
+    other = "example-isolated/fixture"
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    settings = tmp_path / ".dkitchen.toml"
+    settings.write_text(f'repo = "{other}"\n')
+    ding.append_jsonl(roles.registry(original), {"role": "Designer", "kind": "claude", "id": CLAUDE_ID,
+                                               "taken_at": "earlier", "generation": 7})
+    path = inbox.paths(CLAUDE_ID)[0]
+    ding.append_jsonl(path, {"event": "message", "id": "legacy", "text": "private"})
+    monkeypatch.setattr(orca, "verify", lambda bot: orca.Binding(orca.local_host(), bot, "home"))
+    take = ["role", "take", "Designer", "--via", "orca-bot", "--bot", "bot"]
+    assert ding.main(take) == 1 and "private" not in capsys.readouterr().out
+    settings.write_text(f'repo = "{original}"\n')
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    settings.write_text(f'repo = "{other}"\n')
+    assert ding.main(take) == 0 and "private" not in capsys.readouterr().out
+    assert roles.holder("Designer", other)["generation"] == 1
+    assert roles.holder("Designer", original)["generation"] == 7
+    assert CLAUDE_ID in roles.all_holder_ids()
+    assert inbox.take(CLAUDE_ID)[0]["text"] == "private"

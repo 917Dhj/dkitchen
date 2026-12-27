@@ -62,13 +62,13 @@ def _latest(path: Path, repo: str | None = None) -> list[dict]:
         if not isinstance(role, str) or not isinstance(record.get("id"), str):
             continue
         # Old rows have no repo. Different owner/repo pairs can share the same dashed filename.
-        kitchen = record.get("repo", repo)
-        if kitchen is not None and not isinstance(kitchen, str):
-            continue
-        if repo is not None and kitchen != repo:
-            continue
+        kitchen = record.get("repo")
         if kitchen is not None:
+            if not isinstance(kitchen, str):
+                continue
             latest.pop((None, role), None)
+            if repo is not None and kitchen != repo:
+                continue
         latest[kitchen, role] = record
     return list(latest.values())
 
@@ -197,6 +197,9 @@ def take(name: str, config: Config, *, bot: str | None = None) -> int:
     repo = config.repository()
     with role_lock(repo, role):
         before = holder(role, repo)
+        if binding and before and "repo" not in before and "-" in repo:
+            raise ValueError(f"Ambiguous legacy registration. Have the native holder run ding role take {role} "
+                             "in its original kitchen before switching to a Bot")
         old_bot = bot_binding(before) if before else None
         if old_bot and old_bot.host != orca.local_host():
             raise ValueError("Orca role is registered on a different host")
@@ -241,14 +244,15 @@ def publish(repo: str, role: str, record: dict, old: str | None, *, from_bot: bo
                     keep = any(r != role and other["id"] == old for r, other in holders(repo).items())
                     messages = [m for m in inbox.pending(old) if inbox.for_role(m, repo, role, legacy=not keep)]
                 elif from_bot:
-                    messages = orca.pending(repo, role)
+                    transfer = orca.claim(repo, role, record["generation"] - 1, handoff=True)
+                    messages = transfer["messages"]
                 if not messages:
                     ding.append_jsonl(path, record)
                     return
             print(f"{len(messages)} unread message(s) the previous holder never read, now yours:")
             print(inbox.render(messages), flush=True)
             if from_bot:
-                orca.handed_over(repo, messages)
+                orca.handed_over(repo, transfer["batch_id"])
             else:
                 inbox.mark_read(old, messages)
 
@@ -262,7 +266,11 @@ def address(role: str, record: dict) -> str:
 
 def bot_status(binding: orca.Binding, repo: str, role: str, generation: int) -> dict:
     state = "available" if orca.available(binding) else "unavailable"
-    counts = orca.outstanding(repo, role, generation)
+    with ding.writer(registry(repo), blocking=True):
+        current = holder(role, repo)
+        if not current or current.get("generation") != generation or bot_binding(current) != binding:
+            raise ValueError(f"{role} changed hands during the availability check. Check its status again")
+        counts = orca.outstanding(repo, role, generation)
     return {"type": state, "kind": "orca-bot", "generation": generation, **asdict(binding), **counts}
 
 
