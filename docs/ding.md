@@ -17,6 +17,7 @@ It talks to Codex sessions through the Codex App Server. Claude Code and Antigra
 - [Wrap a command yourself: `run`](#wrap-a-command-yourself-run)
 - [Kitchen commands](#kitchen-commands)
 - [Taking a standing role in an Orca Bot](#taking-a-standing-role-in-an-orca-bot)
+- [Waking an Orca Bot with a background command](#waking-an-orca-bot-with-a-background-command)
 - [Scheduling an Orca Bot wake](#scheduling-an-orca-bot-wake)
 - [A kitchen in its own repo](#a-kitchen-in-its-own-repo)
 - [Files `ding` keeps](#files-ding-keeps)
@@ -346,7 +347,7 @@ What happens depends on what the receiver is doing:
 
 | Receiver | Result | Exit code | Meaning |
 | --- | --- | --- | --- |
-| Orca Bot role | `inbox_queued` | 0 | The local role inbox holds the message until the Bot claims it manually or on a [scheduled wake](#scheduling-an-orca-bot-wake). |
+| Orca Bot role | `inbox_queued` | 0 | The local inbox holds the message until the Bot claims it manually, on [command completion](#waking-an-orca-bot-with-a-background-command) or on a [scheduled wake](#scheduling-an-orca-bot-wake). |
 | Idle (or not loaded) | `started` | 0 | `ding` restored the session if needed, and the message began running within 60 seconds. |
 | Busy | `queued_behind_active` | 0 | The queue accepted the message behind active work. Its position may already have changed. |
 | Became active during submission | `accepted` | 0 | Codex accepted the message. Its queue entry is gone and the matching turn is still unconfirmed. |
@@ -536,6 +537,7 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | `ding night open\|show\|close` | Orchestrator opens/closes; any role reads | Records night orders on `[log] issue`, shows the open orders and their link, or closes them. Orders expire at `--until`. Calls no model. |
 | `ding watch [--background] [--for NAME]` | A native role, in the background | Waits for GitHub activity, prints it as one batch, and exits. `--for NAME` selects requests and explicit handoffs to that role. See [Watches](../kitchen/team/watch.md). |
 | `ding watch --via orca-bot --for NAME [--background]` | Local operator | Keeps collecting matching events into the Bot's role inbox. Use `--stop` to request a graceful stop. |
+| `ding watch --via orca-bot --for NAME --until-ready --generation N` | Assigned Bot's owner Home Chat | Exits with `ORCA_INBOX_READY` when the role has queued mail. The Bot claims the batch separately. |
 | `ding ready --role NAME [--generation N]` | Scheduled [Bot precheck](#scheduling-an-orca-bot-wake) | Checks for claimable work without claiming it. |
 | `ding role take NAME`<br>`ding role [NAME]`<br>`ding role NAME --to` | The holder or a peer | `take` records the holder for this host and repository. Use `--via orca-bot --bot ID` for a Bot. List holders with `ding role`, print one holder's id with NAME (exit 1 if vacant), or get its send target with `--to`. See [Role holders](#role-holders-role). |
 | `ding waits [--for NAME] [--minutes N] [--stalled-hours H] [--json]` | Any role | Lists overdue unanswered waits from the latest executor comment on each open ticket, oldest first, then under `stalled:` the lines that name no wait yet have not moved for H hours. Read-only; no model calls or watch state changes. |
@@ -678,7 +680,7 @@ To message a standing role, run `ding send --role NAME --message …`. It looks 
 - **`ding role NAME`** prints the holder's bare session id or its Orca Bot address.
 - **`ding role NAME --to`** prints the `ding send` target for the holder: `claude:<id>`, `agy:<id>`, `orca-bot:<id>`, or a Codex thread id.
 
-A standing role on Claude Code or `agy` receives these messages through its watch: `ding watch`, run in such a session, holds that session's inbox listener for as long as it runs, checks the inbox every second, while a GitHub poll runs as well as between polls, and when a message arrives prints it, marks it read, and exits 0 without advancing its state, so the GitHub items it had not yet reported come in the next batch; a poll a message cuts short is simply dropped. Messages already waiting when it starts end it at once, and messages that arrive with a GitHub batch are printed after it. While no watch runs, messages wait unread and `ding send` exits 3. When a separate `ding inbox --wait` already holds the listener, the watch leaves the inbox to it and says so on stderr.
+For a native Claude Code or `agy` role, `ding watch` holds the session's inbox listener and checks it every second, even during a GitHub poll. When a message arrives, the watch prints it, marks it read and exits 0. An interrupted poll leaves the cursor in place so the next watch can collect the same GitHub activity. Messages already waiting when it starts end it at once, and messages that arrive with a GitHub batch are printed after it. While no watch runs, messages wait unread and `ding send` exits 3. When a separate `ding inbox --wait` already holds the listener, the watch leaves the inbox to it and says so on stderr.
 
 On a handoff, `ding role take` prints and marks as read the previous holder's unread inbox messages for that role and repository. Direct messages and mail for other roles stay in the original inbox. Older messages without a role field transfer only when the previous holder has no other role here.
 
@@ -736,11 +738,35 @@ If a native handoff fails during output, the current Bot can inspect the transfe
 
 Bot mail is collected manually by default. `ding read` cannot read Bot transcripts. Bot inboxes refuse `--steer`, `--interrupt` and `--supersede`. Orca sessions never inherit a native session identity for registration or ticket claims.
 
-### Scheduling an Orca Bot wake
-
 For an existing default watch cursor from an older installation, start the updated native watch once in the original kitchen before switching, so it records the repository. This is required when the old filename is ambiguous because the owner or repository contains a hyphen or `.for-`. New watches record their kitchen and use separate paths if two kitchens share the same legacy filename. Native and Bot watches reuse a single default cursor across aliases and width variants. If several matching cursors exist, reconcile the last handled items before choosing one. Keep backups of the other cursors outside the watch directory.
 
-After registration, you can opt into a persistent watch and a scheduled Automation for this role. The watch uses the native role filters and batching rules. It saves each wake with its cursor and queues it as mail from `ding watch`. Mail sent to the role joins the same inbox. Check a watch message ID with `ding delivery` from the kitchen that received it. Only the Automation starts Bot turns, subject to the usual approvals and costs.
+Both Bot watch modes use the native role filters and batching rules. The watch saves each batch with its cursor and queues it as mail from `ding watch`. Direct role mail joins the same inbox. Check a watch message ID with `ding delivery` from the kitchen that received it. Only one watch can run per kitchen and role. [Stop the previous watch](#pausing-and-handing-back-a-bot-role) and disable any Automation for this role before switching modes.
+
+### Waking an Orca Bot with a background command
+
+For an `agy` Bot, use a daemon task to leave the chat idle between batches. Its completion notification can start a new turn without a scheduled Automation or a new user message. For another provider, first verify that its background task survives the turn and wakes the idle chat on exit. Otherwise use manual collection or [scheduled wakes](#scheduling-an-orca-bot-wake).
+
+1. In the assigned Bot's owner Home Chat, enter the kitchen. Check the Bot, chat and `generation` with `ding status --role Designer`. Replace `1` in both commands below with that generation.
+2. In `agy`, use `run_command` with `IsDaemon: true` and `WaitMsBeforeAsync: 500` to run this command alone.
+
+   ```bash
+   ding watch --via orca-bot --for Designer --until-ready --generation 1
+   ```
+
+   Omit `--background`, `--stop`, shell `&` and redirection. When the tool returns a task ID, end the turn. Leave the task running without polling.
+3. If the command finishes immediately, check its result. Otherwise check the task's completion notification. Proceed only on exit 0 with `ORCA_INBOX_READY` on a line by itself. The watch leaves the mail queued. Claim it in the same chat.
+
+   ```bash
+   ding inbox --role Designer --claim --generation 1
+   ```
+
+4. [Handle and acknowledge the batch](#taking-a-standing-role-in-an-orca-bot). After a successful acknowledgement, repeat step 2 with the same generation. On a missing marker, error, empty claim or change of holder, stop and check `ding status --role Designer` before proceeding.
+
+To verify the setup, check that the chat turn ends while `watch.state` is `running`. After the next approved message, check its ID with `ding delivery` and confirm the Bot starts another watch.
+
+### Scheduling an Orca Bot wake
+
+For scheduled wakes, run a persistent watch and a separate Automation. The watch continues across batches. The Automation starts Bot turns, subject to the usual approvals and costs.
 
 Set the top-level `repo = "owner/name"` in `.dkitchen.toml` so the precheck can identify the kitchen offline. Use a trusted local Bash shell in the kitchen root, outside Orca. The shell, Automation and Home Chat need the same `ding`, local `orca` and state directory (`XDG_STATE_HOME` if set).
 
@@ -781,11 +807,11 @@ Inspect `orca automations runs --environment local --id "$AUTO" --json`. Schedul
 
 ### Pausing and handing back a Bot role
 
-Disable just this schedule with `orca automations edit --environment local --id "$AUTO" --disabled`. Check for runs already in progress. Queued mail survives a pause. To resume the same assignment, check the binding and watch, then re-enable the existing Automation.
+For a scheduled Bot, disable just this schedule with `orca automations edit --environment local --id "$AUTO" --disabled`. Check for runs already in progress. Queued mail survives a pause. To resume the same assignment, check the binding and watch, then re-enable the existing Automation.
 
-For a handoff, also request `ding watch --via orca-bot --for Designer --stop` from the local shell and confirm the stop in `ding status --role Designer`. The watch also exits on a change of holder. Reconcile open actions before the transfer. Preserve the state directory and list unresolved IDs and evidence separately.
+To pause a daemon task or hand off either watch, run `ding watch --via orca-bot --for Designer --stop` from the local shell and confirm the stop in `ding status --role Designer`. A stop can trigger a completion notification. Leave the watch stopped. The watch also exits on a change of holder. Reconcile open actions before the transfer. Preserve the state directory and list unresolved IDs and evidence separately.
 
-To return to a native holder, run `ding role take Designer` there and restart its normal watch. Read any mail printed during the handoff and check `ding role`. When a different Bot takes the role, unclaimed messages stay queued for it. Neither handoff replays previously claimed mail. An old batch cannot be resumed or acknowledged by a new holder, even if the original Bot later takes the role back. `ding role Designer --to` returns an address that expires at handoff. A new assignment needs its own verified chat and generation in both the precheck and prompt.
+To return to a native holder, run `ding role take Designer` there and restart its normal watch. Read any mail printed during the handoff and check `ding role`. When a different Bot takes the role, unclaimed messages stay queued for it. Neither handoff replays previously claimed mail. An old batch cannot be resumed or acknowledged by a new holder, even if the original Bot later takes the role back. `ding role Designer --to` returns an address that expires at handoff. Verify the new chat and generation before starting a new daemon task or updating the Automation's precheck and prompt.
 
 ### Unanswered waits: `waits`
 

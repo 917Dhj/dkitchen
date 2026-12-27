@@ -3354,7 +3354,11 @@ def main(argv=None) -> int:
                                             "Read-only; calls no model.")
     sub.add_argument("--for", dest="role", type=str.strip, metavar="NAME",
                      help="Wake on requests, explicit mentions or review:<NAME> labels, even for an unconfigured NAME; skip issue labels, newly opened PR events and stale/idle checks")
-    sub.add_argument("--via", choices=["orca-bot"], help="Continuously queue GitHub activity for this Bot role")
+    sub.add_argument("--via", choices=["orca-bot"], help="Queue GitHub activity in this Bot role's inbox")
+    sub.add_argument("--until-ready", action="store_true",
+                     help="In the Bot's owner Home Chat, print ORCA_INBOX_READY and exit when mail is queued. "
+                          "Use with --via orca-bot and --generation, without --background")
+    sub.add_argument("--generation", type=int, help="Require this role generation with --until-ready")
     sub.add_argument("--background", action="store_true", help="Start a detached Bot watch or a native Codex tmux watch")
     sub.add_argument("--stop", action="store_true", help="Request a graceful stop for this Bot watch")
     sub.add_argument("--bot-worker", help=argparse.SUPPRESS)
@@ -3685,7 +3689,8 @@ def main(argv=None) -> int:
             settings = config.load()
             if args.action == "watch" and args.via == "orca-bot":
                 return watch.bot_watch(args, settings, argv[1:])
-            if args.action == "watch" and (args.stop or args.bot_worker):
+            if args.action == "watch" and (args.stop or args.bot_worker is not None
+                                           or args.until_ready or args.generation is not None):
                 raise ValueError("Use --via orca-bot for Bot watches")
             if args.action == "watch" and orca.in_orca():
                 raise ValueError("Use ding inbox --role NAME --claim in an Orca Bot Home Chat")

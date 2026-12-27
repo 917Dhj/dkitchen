@@ -1,5 +1,5 @@
 """Watch for role activity without model calls. Native watches print one batch and exit.
-Orca Bot watches keep polling and queue each batch in the role inbox.
+Orca Bot watches queue each batch in the role inbox. With --until-ready they exit on queued mail.
 
 Wakes on:
 - executor comments whose status is not "in progress", or whose "waiting on" names a role or the user;
@@ -81,6 +81,7 @@ WAITER_LOOKBACK_DAYS = 7  # older inbox records are not rechecked; a silent exec
 TICKET_NAMED = re.compile(r"(?<![A-Za-z0-9_/#])#([1-9]\d*)(?!\d)")
 RECENT: ContextVar[dict[tuple, object] | None] = ContextVar("RECENT", default=None)
 CACHE_TTL: ContextVar[float] = ContextVar("CACHE_TTL", default=0.0)
+BOT_NOTIFICATION: ContextVar[bool] = ContextVar("BOT_NOTIFICATION", default=False)
 ISSUE_AUTHOR_TTL = 7 * 86400
 T = TypeVar("T")
 
@@ -94,6 +95,11 @@ def poll_scope(ttl: float = 0.0):
     finally:
         CACHE_TTL.reset(ttl_token)
         RECENT.reset(recent_token)
+
+
+def poll_warning(message: str, summary: str) -> None:
+    # agy includes stderr in task notifications. Keep command output and API errors local.
+    print(summary if BOT_NOTIFICATION.get() else message, file=sys.stderr)
 
 
 def cache_ttl(interval: float) -> float:
@@ -1340,7 +1346,8 @@ def missing_waiters(config: Config, repo: str, reported: set[int], skip: set[int
             raise
         except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             # One unreadable ticket in an old record must not stop the watch.
-            print(f"ding: could not check #{number} for {label} session {entry['id']}: {error}", file=sys.stderr)
+            poll_warning(f"ding: could not check #{number} for {label} session {entry['id']}: {error}",
+                         f"ding: could not check #{number}")
             continue
         owner = owner or next(reversed(owner_references(issue.get("body"))), None)
         if (last is None or owner != inbox.target(entry["id"], kind) or last["id"] in reported
@@ -1468,8 +1475,8 @@ def job_tickets(runs: list[dict], repo: str) -> dict[str, str]:
     try:
         owned = _issue_map(repo, raise_errors=True)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
-        print(f"ding: job ticket lookup failed; reporting jobs on the next poll: {' '.join(str(exc).split())}",
-              file=sys.stderr)
+        summary = "ding: job ticket lookup failed; reporting jobs on the next poll"
+        poll_warning(f"{summary}: {' '.join(str(exc).split())}", summary)
         return {}
     return {run["run_id"]: ", ".join(f"#{number}" for number in sorted(owned.get(run["thread_id"], set())))
             or "no ticket found" for run in runs}
@@ -1611,8 +1618,9 @@ def command_wakes(commands: list, checkout: Path, last: dict[str, str], due: dic
         except RuntimeError as error:
             if command.run not in failed:
                 failed.add(command.run)
-                print(f"{now()} watch command {command.run!r} failed: {error}; "
-                      f"retrying every {command.every_minutes:g} minutes", file=sys.stderr)
+                retry = f"retrying every {command.every_minutes:g} minutes"
+                poll_warning(f"{now()} watch command {command.run!r} failed: {error}; {retry}",
+                             f"ding: watch command failed; {retry}")
             continue
         failed.discard(command.run)
         if output and output != pending.get(command.run):
@@ -1841,8 +1849,9 @@ def _stop_requested(path: Path, run_id: str) -> bool:
 
 
 class BotWatch:
-    def __init__(self, owner):
+    def __init__(self, owner, *, until_ready: bool = False):
         self.owner = owner
+        self.until_ready = until_ready
         self.path = _health_path(owner.repo, owner.role)
         self.status = {"run_id": str(uuid4()), "pid": os.getpid(), "generation": owner.generation,
                        "state": "starting", "last_error": None, "heartbeat_ns": 0}
@@ -1861,6 +1870,18 @@ class BotWatch:
         if time.time_ns() - self.status["heartbeat_ns"] >= 10 * 10**9:
             self.update(self.status["state"], self.status["last_error"])
         return None
+
+    def notify_ready(self) -> bool:
+        from dkitchen import ding, orca, roles
+
+        if not self.until_ready or not orca.has_mail(self.owner.repo, self.owner.role):
+            return False
+        # Serialize the final check with handoff, stop and claim. An idle watch never takes this lock.
+        with ding.writer(roles.registry(self.owner.repo), blocking=True):
+            if self.moved() or not orca.has_mail(self.owner.repo, self.owner.role):
+                return False
+            print("ORCA_INBOX_READY", flush=True)
+            return True
 
     def commit(self, path: Path, state: dict, lines: list[str]) -> None:
         if lines:
@@ -1885,18 +1906,24 @@ class BotWatch:
 
 
 def bot_watch(args, config: Config, options: list[str]) -> int:
-    from dkitchen import ding, roles
+    from dkitchen import ding, orca, roles
 
+    if args.until_ready != (args.generation is not None):
+        raise ValueError("Use --until-ready and --generation together")
+    if args.until_ready and (args.background or args.stop or args.bot_worker is not None):
+        raise ValueError("--until-ready runs in the Bot's owner Home Chat without --background, --stop or --bot-worker")
     if args.state or args.socket or args.watch_worker or (args.stop and args.background):
         raise ValueError("Bot watches use the role's default cursor and no Codex socket. Choose --stop or --background")
     if not math.isfinite(args.interval) or args.interval <= 0 or not math.isfinite(args.settle) or args.settle < 0:
         raise ValueError("Use a positive poll interval and a nonnegative settle time")
     owner = roles.assignment(args.role or config.roles.orchestrator, config)
-    roles.bot_owner(owner)
+    roles.bot_owner(owner, args.generation)
+    if args.until_ready:
+        orca.verify_current(owner.binding)
     if args.bot_worker and args.bot_worker != owner.thread_id:
         raise ValueError("Bot assignment changed before watch startup")
     args.role = owner.role
-    bot = BotWatch(owner)
+    bot = BotWatch(owner, until_ready=args.until_ready)
     if args.stop:
         with owner.locked():
             health = bot_health(**owner.route)
@@ -1933,7 +1960,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
         discarded = os.path.samestat(os.fstat(sys.stdout.fileno()), os.stat(os.devnull))
     except (AttributeError, OSError, ValueError):
         discarded = False
-    if discarded and not bot:
+    if discarded and (not bot or bot.until_ready):
         print("ding: watch stdout is /dev/null; use a pipe or a file so its batch is not lost", file=sys.stderr)
         return 3
     repo = bot.owner.repo if bot else config.repository()
@@ -2006,25 +2033,27 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     print(f"Watching {repo}{f' and its code repo {config.code_repo()}' if config.split else ''}: {detail}{also}",
           file=sys.stderr)
 
-    def nap(seconds: float) -> list[dict]:
-        """Sleep, but return early with any messages that reach this session's inbox meanwhile."""
+    def nap(seconds: float) -> int | None:
+        """Sleep until the next poll or return the watch exit code on an inbox wake."""
         if background:
             deadline = time.monotonic() + seconds
             while seconds > 0:
+                if bot and bot.notify_ready():
+                    return 0
                 time.sleep(min(seconds, INBOX_POLL_SECONDS))
                 seconds = deadline - time.monotonic()
                 if moved():
                     break
-            return []
+            return None
         if own is None:
             time.sleep(seconds)
-            return []
+            return None
         remaining = seconds
         while True:
             if messages := own[1]():
-                return messages
+                return woken_by_inbox(messages)
             if remaining <= 0:
-                return []
+                return None
             step = min(INBOX_POLL_SECONDS, remaining)
             before = time.monotonic()
             time.sleep(step)
@@ -2060,13 +2089,15 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             except BaseException as error:  # re-raised in the watch's own thread
                 outcome["error"] = error
         context = copy_context()
+        if bot and bot.until_ready:
+            context.run(BOT_NOTIFICATION.set, True)
         worker = threading.Thread(target=run, name="ding-watch-poll", daemon=True)
         worker.start()
         while True:
             worker.join(INBOX_POLL_SECONDS)
             if not worker.is_alive():
                 break
-            if background and moved():
+            if background and (moved() or (bot and bot.notify_ready())):
                 return None, []
             if own and (messages := own[1]()):
                 return None, messages
@@ -2091,6 +2122,8 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
         if message := moved():
             print(f"{message}; this watch exits without advancing its state")
             return moved_exit
+        if bot and bot.notify_ready():
+            return 0
         polled = now()
         RECENT.get().clear()
 
@@ -2183,26 +2216,27 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             step = max(args.interval, 30.0) if args.interval > 0 else remaining
             while remaining > 0:
                 chunk = min(remaining, step)
-                if messages := nap(chunk):
-                    return woken_by_inbox(messages)
+                if (exit_code := nap(chunk)) is not None:
+                    return exit_code
                 remaining -= chunk
                 if remaining > 0 and (message := moved()):
                     print(f"{message}; this watch exits without advancing its state")
                     return moved_exit
             continue
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
-            if background and moved():
+            if background and (moved() or (bot and bot.notify_ready())):
                 return moved_exit
             errors += 1
             if bot:
                 bot.update("error", f"Poll {errors} failed ({type(error).__name__})")
-            print(f"{polled} poll failed {errors}/{args.max_errors}: {error}", file=sys.stderr)
+            detail = type(error).__name__ if bot and bot.until_ready else error
+            print(f"{polled} poll failed {errors}/{args.max_errors}: {detail}", file=sys.stderr)
             if errors >= args.max_errors:
                 print(f"{errors} polls failed in a row; the watch exits without advancing its state. "
                       "Rerun the same command once fixed.")
                 return 2
-            if messages := nap(min(args.interval, idle_every)):
-                return woken_by_inbox(messages)
+            if (exit_code := nap(min(args.interval, idle_every))) is not None:
+                return exit_code
             continue
         if messages:
             return woken_by_inbox(messages)
@@ -2290,7 +2324,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                     tmp.replace(path)
         if wakes and not bot:
             return 0
-        if messages := nap(min(args.interval, max(0, next_stale - time.monotonic()),
-                               max(0, next_idle - time.monotonic()),
-                               *(max(0, command_due[command.run] - time.monotonic()) for command in commands))):
-            return woken_by_inbox(messages)
+        delay = min(args.interval, max(0, next_stale - time.monotonic()), max(0, next_idle - time.monotonic()),
+                    *(max(0, command_due[command.run] - time.monotonic()) for command in commands))
+        if (exit_code := nap(delay)) is not None:
+            return exit_code

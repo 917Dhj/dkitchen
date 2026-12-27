@@ -51,7 +51,7 @@ Write it to `/tmp/dkitchen-handoff/<repo name>/<role>-<UTC time>.md`, outside th
 
 ### 4. Leave the role
 
-Stop your watch. For a Bot watch, have the operator run `ding watch --via orca-bot --for <role> --stop` from a trusted local shell and check `ding status --role <role>`. Preserve inbox and watch state. A running watch also exits when the holder changes.
+Stop your watch. For a Bot watch, have the operator run `ding watch --via orca-bot --for <role> --stop` from a trusted local shell and check `ding status --role <role>`. If a daemon task reports completion during handoff, leave queued mail for the new holder and do not rearm. Preserve inbox and watch state. A running watch also exits when the holder changes.
 
 Give the user the note's path and ask them to run `/shift-change take over <path>` in the new native session (Claude Code, Codex or `agy`) or the chosen Bot's owner Home Chat.
 
@@ -61,7 +61,7 @@ Done when the note exists, your watch is stopped, and the user has the path.
 
 1. **Read** the note, then `docs/agents/roles.md` and the files it points to for your role. The note is a snapshot: before acting on a ticket it lists, read that ticket's latest comments.
 2. **Sign in** from the kitchen. Native holders run `ding role take <role>` and handle printed unread mail. For an explicitly chosen Bot, run `ding role take <role> --via orca-bot --bot <id>` from its owner's Home Chat and check queued mail. Review the outgoing holder's unresolved actions before proceeding. A new holder cannot resume or acknowledge old claims.
-3. **Start your watch** as `docs/agents/watch.md` says, and check `ding night show`. Wait for the previous watch to exit if it still holds the lock. For an approved [scheduled Bot](../../docs/ding.md#scheduling-an-orca-bot-wake), verify the new assignment, start its persistent watch and pin the new Home Chat and generation before enabling the Automation. Manual collection needs no schedule.
+3. **Start your watch** as `docs/agents/watch.md` says, and check `ding night show`. Wait for the previous watch to exit if it still holds the lock. For a Bot, verify the new Home Chat and generation with `ding status --role <role>`. If using a [daemon task](../../docs/ding.md#waking-an-orca-bot-with-a-background-command), pin that generation in the watch and claim commands. For [scheduled wakes](../../docs/ding.md#scheduling-an-orca-bot-wake), start the persistent watch and pin the new chat and generation before enabling the Automation. Manual collection needs no schedule.
 4. **Pick up the open work** in the note's order, each ticket from its latest comment. Use `ding send --role <peer> --message …` to reach the current holder.
 
 Done when `ding role` shows the intended holder, you have checked unread mail and the chosen watch or manual inbox, and you have read the latest state of every ticket the note lists.

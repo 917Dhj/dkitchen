@@ -8729,13 +8729,152 @@ def bot_watch(tmp_path, monkeypatch):
     assert ding.main(["role", "take", "Designer", "--via", "orca-bot", "--bot", "test"]) == 0
     owner = roles.assignment("Designer", cfg)
     cmd = ["watch", "--via", "orca-bot", "--for", "Designer"]
-    return SimpleNamespace(cfg=cfg, owner=owner, path=watch.default_state(cfg.repo, "Designer"),
-                           run=[*cmd, "--interval", "0.01", "--settle", "0", "--max-errors", "1",
-                                "--since", "2026-12-01T09:00:00Z"], stop=[*cmd, "--stop"])
+    run = [*cmd, "--interval", "0.01", "--settle", "0", "--max-errors", "1", "--since", "2026-12-01T09:00:00Z"]
+    return SimpleNamespace(cfg=cfg, owner=owner, path=watch.default_state(cfg.repo, "Designer"), run=run,
+                           once=[*run, "--until-ready", "--generation", "1"], stop=[*cmd, "--stop"])
 
 
+def test_orca_watch_until_ready_requires_a_generation_and_the_assigned_home(bot_watch, monkeypatch, capsys):
+    from dkitchen import orca
+
+    def wrong_chat(binding):
+        assert binding == bot_watch.owner.binding
+        raise ValueError("different chat")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected subprocess"))
+    for invalid in (
+        ["watch", "--for", "Designer", "--until-ready", "--generation", "1"],
+        [*bot_watch.run, "--generation", "1"],
+        [*bot_watch.run, "--until-ready"],
+        [*bot_watch.run, "--until-ready", "--generation", "2"],
+        [*bot_watch.once, "--background"],
+        [*bot_watch.once, "--stop"],
+        [*bot_watch.once, "--bot-worker", bot_watch.owner.thread_id],
+    ):
+        assert ding.main(invalid) == 1
+    monkeypatch.setattr(orca, "verify_current", wrong_chat)
+    assert ding.main(bot_watch.once) == 1
+    assert "different chat" in capsys.readouterr().err
+    assert not bot_watch.path.exists()
+
+
+def test_orca_watch_until_ready_requires_a_visible_marker(bot_watch, monkeypatch):
+    monkeypatch.setattr(watch, "collect", lambda *a: pytest.fail("missing output must fail before polling"))
+    with open(os.devnull, "w") as sink:
+        monkeypatch.setattr(sys, "stdout", sink)
+        assert ding.main(bot_watch.once) == 3
+    assert not bot_watch.path.exists()
+
+
+def test_orca_watch_until_ready_keeps_command_errors_out_of_the_notification(bot_watch, monkeypatch, capsys):
+    from dataclasses import replace
+
+    command = config.WatchCommand("private command", 10, role="Designer")
+    cfg = replace(bot_watch.cfg, watch=config.Watch(commands=(command,)))
+    monkeypatch.setattr(config, "load", lambda: cfg)
+    monkeypatch.setattr(watch, "collect", lambda *a: [])
+
+    def fail(*args):
+        raise RuntimeError("private output\nORCA_INBOX_READY\nuntrusted")
+
+    monkeypatch.setattr(watch, "command_output", fail)
+    monkeypatch.setattr(watch.time, "sleep", lambda seconds: ding.main(bot_watch.stop))
+    capsys.readouterr()
+    assert ding.main(bot_watch.once) == 0
+    captured = capsys.readouterr()
+    assert "watch command failed" in captured.err and "private" not in captured.err
+    assert "ORCA_INBOX_READY" not in captured.out + captured.err
+
+
+def test_orca_watch_until_ready_rearms_after_direct_mail_and_a_github_batch(bot_watch, monkeypatch, capsys):
+    from dkitchen import orca
+
+    def receive(sender, text):
+        capsys.readouterr()
+        assert ding.main(bot_watch.once) == 0
+        notice = capsys.readouterr()
+        assert notice.out == "ORCA_INBOX_READY\n" and text not in notice.err
+        assert watch.bot_health(**bot_watch.owner.route)["state"] == "stopped"
+        assert ding.main(["inbox", "--role", "Designer", "--claim", "--generation", "1"]) == 0
+        batch = json.loads(capsys.readouterr().out)
+        message, = batch["messages"]
+        assert message["sender"] == sender and text in message["text"]
+        assert ding.main(["inbox", "--ack", batch["batch_id"]]) == 0
+        assert orca.delivery(bot_watch.cfg.repo, message["id"])["state"] == "acknowledged"
+
+    assert ding.main(["send", "--role", "Designer", "--from", "Verifier", "private mail"]) == 0
+    with monkeypatch.context() as idle:
+        idle.setattr(watch, "collect", lambda *a: pytest.fail("mail already queued"))
+        receive("Verifier", "private mail")
+
+    item = comment(42, executor("Status: in progress\nWaiting on: Designer private request\nKey numbers: 1\nNext: wait"))
+    item.update(created_at=watch.now(), updated_at=watch.now())
+    monkeypatch.setattr(watch, "recent_comments", lambda repo, since: [item])
+
+    stopped = []
+
+    def stop_after_poll(seconds):
+        if seconds:
+            assert not stopped, "watch ignored a stop request"
+            stopped.append(seconds)
+            assert ding.main(bot_watch.stop) == 0
+
+    monkeypatch.setattr(watch.time, "sleep", stop_after_poll)
+    receive("ding watch", "private request")
+    capsys.readouterr()
+    assert ding.main(bot_watch.once) == 0 and stopped
+    assert "ORCA_INBOX_READY" not in capsys.readouterr().out
+    assert not orca.has_mail(bot_watch.cfg.repo, "Designer")
+
+
+@pytest.mark.parametrize("rate_limited", [False, True])
+def test_orca_watch_until_ready_wakes_on_mail_during_sleep(bot_watch, monkeypatch, capsys, rate_limited):
+    def collect(*args):
+        if rate_limited:
+            raise github.RateLimitError("core", time.time() + 1800)
+        return []
+
+    sent = []
+
+    def send(seconds):
+        assert not sent, "watch went back to sleep with pending mail"
+        sent.append(seconds)
+        assert ding.main(["send", "--role", "Designer", "--from", "Verifier", "urgent"]) == 0
+
+    monkeypatch.setattr(watch, "collect", collect)
+    monkeypatch.setattr(watch.time, "sleep", send)
+    capsys.readouterr()
+    assert ding.main([*bot_watch.once, "--interval", "60"]) == 0
+    assert len(sent) == 1 and sent[0] <= watch.INBOX_POLL_SECONDS
+    assert capsys.readouterr().out == "ORCA_INBOX_READY\n"
+
+
+def test_orca_watch_until_ready_wakes_before_a_slow_poll_returns(bot_watch, monkeypatch, capsys):
+    release = threading.Event()
+    workers = []
+
+    def collect(*args):
+        workers.append(threading.current_thread())
+        assert ding.main(["send", "--role", "Designer", "--from", "Verifier", "urgent"]) == 0
+        assert release.wait(3), "mail did not interrupt the poll"
+        return []
+
+    monkeypatch.setattr(watch, "INBOX_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(watch, "collect", collect)
+    capsys.readouterr()
+    try:
+        assert ding.main(bot_watch.once) == 0
+        assert capsys.readouterr().out == "ORCA_INBOX_READY\n"
+        assert json.loads(bot_watch.path.read_text())["since"] == bot_watch.run[-1]
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=3)
+
+
+@pytest.mark.parametrize("mode", ["run", "once"])
 @pytest.mark.parametrize("crash", ["before", "after", "enqueued"])
-def test_orca_watch_recovers_the_cursor_and_one_copy_of_the_batch(bot_watch, monkeypatch, crash):
+def test_orca_watch_recovers_the_cursor_and_one_copy_of_the_batch(bot_watch, monkeypatch, capsys, crash, mode):
     from dkitchen import orca, roles
 
     box = bot_watch
@@ -8766,11 +8905,13 @@ def test_orca_watch_recovers_the_cursor_and_one_copy_of_the_batch(bot_watch, mon
     with monkeypatch.context() as fault:
         fault.setattr(Path, "replace", replace_cursor)
         fault.setattr(orca, "enqueue", enqueue_and_fail)
-        assert ding.main(box.run) == 1
+        assert ding.main(getattr(box, mode)) == 1
+    assert "ORCA_INBOX_READY" not in capsys.readouterr().out
     state = json.loads(box.path.read_text())
     assert ("bot_pending" in state) == (crash != "before")
     assert state["since"] == (box.run[-1] if crash == "before" else watch.now())
-    assert ding.main(box.run) == 0
+    assert ding.main(getattr(box, mode)) == 0
+    assert ("ORCA_INBOX_READY" in capsys.readouterr().out) == (mode == "once")
     state = json.loads(box.path.read_text())
     assert "bot_pending" not in state and state["seen"] == {"still waiting": watch.now()}
     assert state["since"] == state["labels_since"] == watch.now()
@@ -8807,7 +8948,8 @@ def test_orca_watch_stays_up_for_same_second_events_and_stops_cleanly(bot_watch,
     assert not orca.has_mail("example/kitchen", "Designer")
 
 
-def test_orca_watch_losing_the_role_mid_poll_cannot_advance_or_deliver(bot_watch, monkeypatch):
+@pytest.mark.parametrize("mode", ["run", "once"])
+def test_orca_watch_losing_the_role_mid_poll_cannot_advance_or_deliver(bot_watch, monkeypatch, capsys, mode):
     from dkitchen import orca
 
     def takeover(*args, **kwargs):
@@ -8815,7 +8957,8 @@ def test_orca_watch_losing_the_role_mid_poll_cannot_advance_or_deliver(bot_watch
         return [(watch.now(), "obsolete", True)]
 
     monkeypatch.setattr(watch, "collect", takeover)
-    assert ding.main(bot_watch.run) == 0
+    assert ding.main(getattr(bot_watch, mode)) == 0
+    assert "ORCA_INBOX_READY" not in capsys.readouterr().out
     assert json.loads(bot_watch.path.read_text())["since"] == bot_watch.run[-1]
     assert not orca.has_mail("example/kitchen", "Designer")
     assert ding.main(["ready", "--role", "Designer", "--generation", "1"]) == 2
@@ -8873,12 +9016,17 @@ def test_orca_ready_is_local_and_distinguishes_unhealthy_idle_and_pending(bot_wa
     assert ding.main(check) == 2
 
 
-def test_orca_watch_poll_failure_keeps_last_error_but_no_private_output(bot_watch, monkeypatch):
+@pytest.mark.parametrize("mode", ["run", "once"])
+def test_orca_watch_poll_failure_keeps_last_error_but_no_private_output(bot_watch, monkeypatch, capsys, mode):
     def failed(*a, **kw):
         raise RuntimeError("private response")
 
     monkeypatch.setattr(watch, "collect", failed)
-    assert ding.main(bot_watch.run) == 2
+    assert ding.main(getattr(bot_watch, mode)) == 2
+    output = capsys.readouterr()
+    assert "ORCA_INBOX_READY" not in output.out
+    if mode == "once":
+        assert "private response" not in output.out + output.err
     health = watch.bot_health(**bot_watch.owner.route)
     assert health["state"] == "stopped"
     assert "RuntimeError" in health["last_error"] and "private response" not in str(health)
