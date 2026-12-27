@@ -738,7 +738,7 @@ Bot mail is collected manually by default. `ding read` cannot read Bot transcrip
 
 ### Scheduling an Orca Bot wake
 
-For an existing default watch cursor from an older installation, start the updated native watch once in the original kitchen before switching, so it records the repository. This is required when the old filename is ambiguous because the owner or repository contains a hyphen or `.for-`. New watches record their kitchen and use separate paths if two kitchens share the same legacy filename.
+For an existing default watch cursor from an older installation, start the updated native watch once in the original kitchen before switching, so it records the repository. This is required when the old filename is ambiguous because the owner or repository contains a hyphen or `.for-`. New watches record their kitchen and use separate paths if two kitchens share the same legacy filename. Native and Bot watches reuse a single default cursor across aliases and width variants. If several matching cursors exist, reconcile the last handled items before choosing one. Keep backups of the other cursors outside the watch directory.
 
 After registration, you can opt into a persistent watch and a scheduled Automation for this role. The watch uses the native role filters and batching rules. It saves each wake with its cursor and queues it as mail from `ding watch`. Mail sent to the role joins the same inbox. Check a watch message ID with `ding delivery` from the kitchen that received it. Only the Automation starts Bot turns, subject to the usual approvals and costs.
 

@@ -2439,7 +2439,7 @@ def test_idle_observation_survives_restart_without_advancing_since(idle_ticket, 
     assert state["since"] == "2026-10-28T10:00:00Z"
     assert state["idle_observed"]["26"]["since"] == "2026-10-28T12:00:00Z"
     assert state["labels_since"] == "2026-10-28T10:00:00Z"
-    def resumed_collect(config, repo, since, labels_since, seen, skip):
+    def resumed_collect(config, repo, since, labels_since, seen, skip, role, versions):
         assert since == labels_since == "2026-10-28T10:00:00Z"
         return []
     monkeypatch.setattr(watch, "collect", resumed_collect)
@@ -8951,3 +8951,110 @@ def test_orca_background_watch_starts_stops_and_restarts(orca_cli_identity, tmp_
                 if worker.poll() is None:
                     worker.terminate()
                     worker.wait(timeout=10)
+
+
+def test_orca_watch_recognizes_old_comment_lines_and_distinguishes_full_revisions(bot_watch, monkeypatch):
+    item = comment(42, executor("Status: in progress\nWaiting on: Designer\nKey numbers: 1\nNext: review"))
+    item.update(created_at="2026-12-01T09:55:00Z", updated_at=watch.now())
+    monkeypatch.setattr(watch, "recent_comments", lambda repo, since: [item])
+    versions = {}
+    args = (bot_watch.cfg, bot_watch.cfg.repo, watch.now(), "")
+
+    def poll(seen):
+        return watch.collect(*args, seen, set(), "Designer", versions)
+
+    stamp, line, _ = poll({})[0]
+    legacy = line.replace(" edited a comment", " comment")
+    assert legacy != line and not poll({legacy: stamp})
+    seen = {versions[line]: stamp}
+    assert not poll(seen)
+    item["body"] = item["body"].replace("numbers: 1", "numbers: 2")
+    assert poll(seen) == [(stamp, line, True)]
+    seen[versions[line]] = stamp
+    assert not poll(seen)
+    item["updated_at"] = "2026-12-01T10:01:00Z"
+    assert poll(seen) and poll({line: stamp})
+
+
+def test_orca_watch_preserves_initial_label_window_from_native_cursor_on_failure(bot_watch, monkeypatch):
+    path = bot_watch.path
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"since": bot_watch.run[-1], "seen": []}))
+    bounds = []
+
+    def fail(config, repo, since, labels_since, *args):
+        bounds.append(labels_since)
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(watch, "collect", fail)
+    assert ding.main(bot_watch.run) == 2
+    initial = watch.now()
+    monkeypatch.setattr(watch, "now", lambda: "2026-12-01T10:05:00Z")
+    assert ding.main(bot_watch.run) == 2
+    assert bounds == [initial, initial]
+
+
+def test_orca_watch_command_alone_commits_before_the_next_github_read(bot_watch, monkeypatch):
+    from dataclasses import replace
+    from dkitchen import roles
+
+    command = config.WatchCommand("check", 10, role="Designer")
+    cfg = replace(bot_watch.cfg, watch=config.Watch(commands=(command,)))
+    monkeypatch.setattr(config, "load", lambda: cfg)
+    monkeypatch.setattr(watch, "command_output", lambda *a: "transient")
+    polls = []
+
+    def collect(*args):
+        polls.append(1)
+        if len(polls) == 1:
+            return []
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(watch, "collect", collect)
+    assert ding.main(bot_watch.run) == 2
+    state = json.loads(bot_watch.path.read_text())
+    assert state["since"] == bot_watch.run[-1]
+    assert state["command_output"] == {"check": "transient"}
+    claim = roles.bot_inbox(cfg, "Designer", None, None)
+    assert [message["text"] for message in claim["messages"]] == ["transient"]
+
+
+def test_watch_command_never_waits_for_a_reference_only_comment(command_watch, monkeypatch, capsys):
+    monkeypatch.setattr(watch, "collect", lambda *a: [(watch.now(), "reference", False)])
+    assert command_watch(config.WatchCommand("printf ready", 10), extra=["--settle", "300"]) == 0
+    assert "ready" in capsys.readouterr().out
+
+
+def test_watch_keeps_the_first_default_cursor_when_native_hands_off_mid_poll(tmp_path, monkeypatch):
+    from dkitchen import roles
+
+    cfg = config.Config(root=tmp_path, repo="o/r")
+    monkeypatch.setattr(config, "load", lambda: cfg)
+    monkeypatch.setattr(watch.inbox, "current_session", lambda: ("codex", FIRST))
+    record = {"kind": "codex", "id": FIRST, "generation": 1}
+    monkeypatch.setattr(roles, "holder", lambda *a: record)
+    monkeypatch.setattr(watch, "pr_wakes", lambda *a: ([], {}))
+
+    def transfer(*args):
+        record.update(kind="orca-bot", id="new", generation=2)
+        return [(watch.now(), "pending", True)]
+
+    monkeypatch.setattr(watch, "collect", transfer)
+    since = "2026-12-01T09:00:00Z"
+    assert ding.main(["watch", "--for", "Designer", "--since", since, "--settle", "0"]) == 3
+    state = json.loads(watch.default_state(cfg.repo, "Designer").read_text())
+    assert state["since"] == since and state["seen"] == [] and state["watch_repo"] == cfg.repo
+
+
+def test_watch_reuses_width_variant_cursor_across_native_and_bot_handoffs(tmp_path):
+    name, legacy = "总设计（训练）", "总设计(训练)"
+    cfg = config.Config(root=tmp_path, repo="o/r", roles=config.Roles(designer=name))
+    path = watch.default_state(cfg.repo, legacy)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"since": watch.now(), "seen": []}))
+    for spelling in (legacy, name):
+        args = SimpleNamespace(role=spelling, state=None)
+        assert watch.target(args, cfg, cfg.repo) == (name, path)
+    watch.default_state(cfg.repo, name).write_text(path.read_text())
+    with pytest.raises(ValueError, match="Multiple legacy"):
+        watch.role_state(cfg, cfg.repo, name)

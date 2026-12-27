@@ -45,6 +45,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import itertools
 import json
 import math
@@ -61,7 +62,7 @@ import time
 from types import SimpleNamespace
 from typing import TypeVar
 import unicodedata
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from uuid import uuid4
 
 from dkitchen import github, inbox, kitchens, truncate
@@ -191,7 +192,13 @@ def issue_author(code: str, number: int) -> str:
     return _cached(("author", code, number), fetch)
 
 
-def outside_comments(config: Config, since: str) -> list[tuple[str, str, bool]]:
+def comment_version(comment: dict) -> str:
+    # Two edits can have the same one-second timestamp and the same truncated summary.
+    body = (comment.get("body") or "").encode()
+    return f"{comment['html_url']}@{comment['updated_at']}:{hashlib.sha256(body).hexdigest()}"
+
+
+def outside_comments(config: Config, since: str, versions: dict[str, str] | None = None) -> list[tuple[str, str, bool]]:
     """Comments by other people, since `since`, on code repo PRs and issues the kitchen's account opened.
 
     They wake the orchestrator; they never count as the user's words, even when they come from the user's login."""
@@ -227,8 +234,10 @@ def outside_comments(config: Config, since: str) -> list[tuple[str, str, bool]]:
             continue
         edited = " (edited)" if comment["created_at"] < comment["updated_at"] else ""
         first = next((line.strip() for line in (comment.get("body") or "").splitlines() if line.strip()), "")
-        found.append((comment["updated_at"], f"{code}#{number} code repo comment by @{author}{edited}: "
-                      f"{truncate(first, 120)} {comment['html_url']}", True))
+        line = f"{code}#{number} code repo comment by @{author}{edited}: {truncate(first, 120)} {comment['html_url']}"
+        if versions is not None:
+            versions[line] = comment_version(comment)
+        found.append((comment["updated_at"], line, True))
     return found
 
 
@@ -452,9 +461,11 @@ def summary(body: str, config: Config) -> str:
     return truncate("; ".join(picked), 160)
 
 
-def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[str],
-            skip: set[int], role: str | None = None) -> list[tuple[str, str, bool]]:
-    """(time, line, wakes) for every item after the given times; comment and PR times use `since`."""
+def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[str] | dict[str, str],
+            skip: set[int], role: str | None = None, versions: dict[str, str] | None = None) -> list[tuple[str, str, bool]]:
+    """Return (time, line, wakes) and record full comment identities for the cursor."""
+    if versions is None:
+        versions = {}
     awaiting = config.labels.awaiting_user
     if role is None:
         prefetch = [
@@ -490,14 +501,14 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
                 continue
         elif not (who in {verifier, user} or (who == executor and executor_wakes(body, number in waiting, config))):
             continue
-        # A boundary-second edit must have the same seen key on both sides of a cursor advance.
         kind = f"{who} edited a comment" if comment["created_at"] < comment["updated_at"] else f"{who} comment"
         listed = who == verifier and role is None
         changes = listed and changes_verdict(body, config)
         note = (f" ({config.review.verdict_changes})" if changes else
                 f" ({verifier.lower()} reports separately; for reference)" if listed else "")
-        found.append((comment["updated_at"], f"#{number} {kind}{note}: {summary(body, config)} {comment['html_url']}",
-                      changes or not listed))
+        line = f"#{number} {kind}{note}: {summary(body, config)} {comment['html_url']}"
+        versions[line] = comment_version(comment)
+        found.append((comment["updated_at"], line, changes or not listed))
     if role is None:
         for event in recent_events(repo, labels_since):
             label = (event.get("label") or {}).get("name", "")
@@ -506,9 +517,19 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
         for pull in newer(f"repos/{repo}/pulls?state=all&sort=created&direction=desc", "created_at", since, pages=1):
             found.append((pull["created_at"], f"PR #{pull['number']} opened: {truncate(pull['title'], 80)} {pull['html_url']}", True))
         if config.split:
-            found += outside_comments(config, since)
-    # Times have one-second resolution: the boundary second is rechecked and its reported lines skipped.
-    return sorted({item for item in found if item[1] not in seen})
+            found += outside_comments(config, since, versions)
+
+    def reported(stamp: str, line: str) -> bool:
+        if line in versions and versions[line] in seen:
+            return True
+        # Old cursors stored rendered lines. A first poll could label an edit as a new comment.
+        legacy = line
+        if line in versions:
+            legacy = line.replace(" edited a comment", " comment", 1).replace(" (edited): ", ": ", 1)
+        return any(key in seen and (not isinstance(seen, dict) or not seen[key] or seen[key] == stamp)
+                   for key in (line, legacy))
+
+    return sorted({item for item in found if not reported(item[0], item[1])})
 
 
 def board_tickets(cells: list[str], sessions: Sessions, repo: str) -> set[int]:
@@ -1617,13 +1638,14 @@ def role_state(config: Config, repo: str, role: str | None) -> Path:
     if role is None or role == config.roles.orchestrator:
         return default_state(repo)
     path = default_state(repo, role)
-    if path.exists() or not config.roles.aliases:
-        return path
-    # Older foreground watches used the alias as the cursor filename.
+    # Old foreground watches used the exact spelling of --for, including width variants.
     variants = role_variants(role, config)
-    aliases = {default_state(repo, alias) for key, names in config.roles.aliases.items()
-               for alias in [key, *names] if normalized(alias) in variants}
-    existing = [candidate for candidate in aliases if candidate.exists()]
+    prefix = repo.replace("/", "-") + ".for-"
+    existing = []
+    for candidate in path.parent.glob(f"{prefix}*.json"):
+        alias = unquote(candidate.stem[len(prefix):])
+        if normalized(alias) in variants and default_state(repo, alias) == candidate:
+            existing.append(candidate)
     if len(existing) > 1:
         raise ValueError(f"Multiple legacy watch cursors for {role}. Reconcile them before starting the watch")
     return existing[0] if existing else path
@@ -1769,8 +1791,6 @@ def recover_bot_mail(config: Config, repo: str, role: str, generation: int) -> N
 
 
 def _health_path(repo: str, role: str) -> Path:
-    import hashlib
-
     from dkitchen.config import state_root
 
     key = hashlib.sha256(f"{repo}\0{role}".encode()).hexdigest()
@@ -1911,7 +1931,6 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     role, path = target(args, config, repo)
     background = bot is not None or getattr(args, "watch_worker", False)
     moved_exit = 0 if bot else ROLE_MOVED if background else 3
-    collect_options = {"role": role} if role is not None else {}
     moved = bot.moved if bot else holder_check(config, repo, role)
     if message := moved():
         print(f"ding: {message}; this watch is not started", file=sys.stderr)
@@ -1934,7 +1953,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     if state.get("watch_repo", repo) != repo:
         raise ValueError("Watch cursor belongs to another kitchen. Retry with the default state path")
     since, seen, reported = state["since"], state["seen"], set(state.get("stale", []))
-    seen = seen if isinstance(seen, dict) else dict.fromkeys(seen, since)
+    seen = seen if isinstance(seen, dict) else dict.fromkeys(seen, "")
     observed, idle_reported = state.get("idle_observed", {}), set(state.get("idle_reported", []))
     design_reported = set(state.get("design_reported", []))
     unrouted_reported = set(state.get("unrouted_reported", []))
@@ -1957,33 +1976,21 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     skip = set(args.skip_issue) | ({config.log.issue} if config.log.issue else set())
     # Label changes made while the orchestrator was handling the last batch are its own; skip them.
     labels_since = state.get("labels_since", max(since, started) if path.exists() else since)
-    if not args.state and not state.get("watch_repo"):
-        if bot and path.exists() and ("-" in repo or ".for-" in repo):
-            raise ValueError("Ambiguous legacy cursor. Start a native watch in the original kitchen first")
-        state["watch_repo"] = repo
-        if not bot and path.exists():
-            with commit_lock():
-                if moved():
-                    return moved_exit
-                _replace(path, state, durable=True)
-    if bot:
+    # Pin the starting point before the first poll. The holder can change while a batch settles.
+    if bot or (not args.state and not state.get("watch_repo")) or (background and not path.exists()):
         with commit_lock():
             if moved():
                 return moved_exit
-            _publish_pending(path, state, **bot.owner.route)
-            if not path.exists():
-                state["labels_since"] = labels_since
-            _replace(path, state, durable=True)
-            bot.update("running")
-    elif background and not path.exists():
-        # A handoff can interrupt the first poll before the first batch is committed.
-        with commit_lock():
-            if moved():
-                return moved_exit
+            if not args.state and not state.get("watch_repo"):
+                if bot and path.exists() and "-" in repo:
+                    raise ValueError("Ambiguous legacy cursor. Start a native watch in the original kitchen first")
+                state["watch_repo"] = repo
+            if bot:
+                _publish_pending(path, state, **bot.owner.route)
             state["labels_since"] = labels_since
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state, ensure_ascii=False))
-            tmp.replace(path)
+            _replace(path, state, durable=True)
+            if bot:
+                bot.update("running")
     detail = (f"comments and PRs since {since}, labels since {labels_since}" if role is None
               else f"requests and handoffs to {role!r} since {since}")
     also = " and this session's inbox" if own else ""
@@ -2081,7 +2088,8 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
         def poll(polled_at=polled, since=since, labels_since=labels_since, seen=seen,
                  observed=observed, pr_observed=pr_observed, stalled_reported=stalled_reported,
                  command_observed=command_observed, next_stale=next_stale, next_idle=next_idle) -> SimpleNamespace:
-            found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
+            versions = {}
+            found = collect(config, repo, since, labels_since, seen, skip, role, versions)
             pr_found, pr_pending = pr_wakes(config, config.code_repo(), role, pr_reported, pr_observed,
                                             set() if config.split else skip)
             quiet, idle_found, design_found, pending, stale_ids = [], [], [], observed, set()
@@ -2116,9 +2124,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                 role_inbox_found = unread_roles(config, repo, role_inbox_reported) if role is None else []
                 quiet += role_inbox_found
             actionable = pr_found + wait_found + close_found + job_stall_found + job_overrun_found
-            command_found, command_pending = command_wakes(commands, checkout, command_observed, command_due,
-                                                           command_failed)
-            if any(wakes for _, _, wakes in found) or quiet or actionable or command_found:
+            if any(wakes for _, _, wakes in found) or quiet or actionable:
                 # A waking poll advances `since` to `polled_at`, so its listing must be read after that moment: a
                 # cached one may predate it and would drop comments made in between. Settle batches comments only
                 # when nothing found here can be acted on at once.
@@ -2126,13 +2132,19 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                     time.sleep(args.settle)
                 polled_at = now()
                 with poll_scope(0.0):
-                    found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
+                    versions.clear()
+                    found = collect(config, repo, since, labels_since, seen, skip, role, versions)
                     if bot and role is None:
                         wait_found = finished_waits(config, repo, since, wait_reported, wait_checked, skip)
                         close_found = closable_tickets(config, repo, since, close_reported, close_checked, skip)
+            else:
+                # A command alone can wake immediately, but a cached GitHub listing cannot advance the cursor.
+                polled_at = since
+            command_found, command_pending = command_wakes(commands, checkout, command_observed, command_due,
+                                                           command_failed)
             quiet += pr_found + wait_found + close_found + job_stall_found + job_overrun_found + command_found
             return SimpleNamespace(
-                polled=polled_at, found=found, quiet=quiet, pending=pending, pr_pending=pr_pending,
+                polled=polled_at, versions=versions, found=found, quiet=quiet, pending=pending, pr_pending=pr_pending,
                 command_pending=command_pending, stale_ids=stale_ids, stalled_found=stalled_found,
                 stalled_current=stalled_current, idle_found=idle_found, design_found=design_found,
                 unrouted_found=unrouted_found, waiter_found=waiter_found, role_inbox_found=role_inbox_found,
@@ -2221,7 +2233,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             if wakes:
                 batch = [line for _, line in sorted((stamp, line) for stamp, line, _ in found + quiet)]
                 if bot:
-                    labels_since = polled
+                    labels_since = max(labels_since, polled)
                     state["labels_since"] = labels_since
                 else:
                     for line in batch:
@@ -2232,7 +2244,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                           "After handling them, start the watch again with the same command.")
                     state.pop("labels_since", None)
                 # A line stamped after the poll stays in the next query window, so it stays seen until the clock passes it.
-                lines = {**seen, **{line: time_ for time_, line, _ in found}}
+                lines = {**seen, **{result.versions.get(line, line): time_ for time_, line, _ in found}}
                 since, seen = polled, {line: stamp for line, stamp in lines.items() if stamp >= polled}
                 reported.update(stale_ids)
                 state.update(since=since, seen=seen, stale=sorted(reported))
