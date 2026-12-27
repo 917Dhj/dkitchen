@@ -12,12 +12,13 @@ Records go to ``$XDG_STATE_HOME/ding/roles/OWNER-REPO.jsonl``, appended under a 
 """
 from __future__ import annotations
 
+import hashlib
+import os
+import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import os
 from pathlib import Path
-import sys
 
 from dkitchen import ding, inbox
 from dkitchen.config import Config
@@ -29,8 +30,9 @@ def registry(repo: str) -> Path:
     return state / "ding/roles" / f"{repo.replace('/', '-')}.jsonl"
 
 
-def registry_lock(repo: str):
-    return ding.writer(registry(repo), blocking=True)
+def role_lock(repo: str, role: str):
+    key = hashlib.sha256(f"{repo}\0{role}".encode()).hexdigest()
+    return ding.writer(registry(repo).parent / "locks" / key, blocking=True)
 
 
 def standing(config: Config) -> list[str]:
@@ -104,7 +106,7 @@ class Assignment:
 
     @contextmanager
     def locked(self):
-        with registry_lock(self.repo):
+        with role_lock(self.repo, self.role):
             self.validate()
             yield
 
@@ -134,9 +136,8 @@ def take(name: str, config: Config) -> int:
     kind, session = caller
     repo = config.repository()
     path = registry(repo)
-    with registry_lock(repo):
-        current = holders(repo)
-        before = current.get(role)
+    with role_lock(repo, role):
+        before = holder(role, repo)
         same = before is not None and (before["kind"], before["id"]) == caller
         generation = before.get("generation", 0) if before else 0
         previous = ({k: before[k] for k in ("kind", "id", "taken_at")} if before else None)
@@ -144,15 +145,12 @@ def take(name: str, config: Config) -> int:
         record = {"role": role, "kind": kind, "id": session, "taken_at": stamp,
                   "generation": generation if same else generation + 1, "previous": previous}
 
-        transfer = nullcontext([])
-        if before and not same and before["kind"] in inbox.PREFIXES:
-            keep = any(r != role and other["id"] == before["id"] for r, other in current.items())
-            transfer = inbox.consume(before["id"], select=lambda m: inbox.for_role(m, repo, role, legacy=not keep))
-        with transfer as messages:
-            if messages:
-                print(f"{len(messages)} unread message(s) the previous holder never read, now yours:")
-                print(inbox.render(messages), flush=True)
-        ding.append_jsonl(path, record)
+        transfer = before and not same and before["kind"] in inbox.PREFIXES
+        with inbox.locked(before["id"]) if transfer else nullcontext() as old:
+            if old is not None:
+                hand_over_inbox(old, before["id"], repo, role)
+            with ding.writer(path, blocking=True):
+                ding.append_jsonl(path, record)
     print(f"{role} is now held by {kind} session {session}")
     if not previous:
         print("no previous holder")
@@ -164,6 +162,14 @@ def take(name: str, config: Config) -> int:
         for client_id in sorted(ding.unconfirmed_sends(Assignment(repo, role, generation, previous["id"]))):
             print(f"Unconfirmed delivery to the previous holder. Check `ding delivery {client_id}` before resending.")
     return 0
+
+
+def hand_over_inbox(locked_inbox: Path, session_id: str, repo: str, role: str) -> None:
+    keep = any(r != role and other["id"] == session_id for r, other in holders(repo).items())
+    with inbox.consume(locked_inbox, lambda m: inbox.for_role(m, repo, role, legacy=not keep)) as messages:
+        if messages:
+            print(f"{len(messages)} unread message(s) the previous holder never read, now yours:")
+            print(inbox.render(messages), flush=True)
 
 
 def address(role: str, record: dict) -> str:

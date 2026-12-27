@@ -1746,7 +1746,13 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     close_reported, close_checked = set(state.get("close_reported", [])), set()
     pr_reported, pr_observed = set(state.get("pr_reported", [])), state.get("pr_observed", {})
     stalled_reported = state.get("stalled_reported", {})
+    from dkitchen import roles
     watched = role if role is not None else config.roles.orchestrator
+    standing = roles.canonical(watched, config)
+
+    def commit_lock():
+        return roles.role_lock(repo, standing) if standing else nullcontext()
+
     commands = [command for command in config.watch.commands
                 if role_variants(command.role or config.roles.orchestrator, config) & role_variants(watched, config)]
     command_observed, command_due, command_failed = state.get("command_output", {}), {}, set()
@@ -1756,10 +1762,13 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     labels_since = state.get("labels_since", max(since, started) if path.exists() else since)
     if background and not path.exists():
         # A handoff can interrupt the first poll before the first batch is committed.
-        state["labels_since"] = labels_since
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False))
-        tmp.replace(path)
+        with commit_lock():
+            if moved():
+                return moved_exit
+            state["labels_since"] = labels_since
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False))
+            tmp.replace(path)
     detail = (f"comments and PRs since {since}, labels since {labels_since}" if role is None
               else f"requests and handoffs to {role!r} since {since}")
     also = " and this session's inbox" if own else ""
@@ -1789,10 +1798,6 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             before = time.monotonic()
             time.sleep(step)
             remaining -= max(step, time.monotonic() - before)
-
-    def commit_lock():
-        from dkitchen import roles
-        return roles.registry_lock(repo) if roles.registry(repo).exists() else nullcontext()
 
     def woken_by_inbox(messages: list[dict]) -> int:
         with commit_lock():

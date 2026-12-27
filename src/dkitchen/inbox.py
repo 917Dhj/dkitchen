@@ -309,31 +309,34 @@ def for_role(message: dict, repo: str, role: str, *, legacy: bool) -> bool:
 
 
 @contextmanager
-def consume(session_id: str, root: Path | None = None, *,
-            select: Callable[[dict], bool] | None = None) -> Iterator[list[dict]]:
+def locked(session_id: str, root: Path | None = None) -> Iterator[Path]:
     inbox, _, _ = paths(session_id, root)
     with _locked(inbox):
-        found = [item for item in unread(inbox) if select is None or select(item)]
-        yield found
-        if found:
-            _append(inbox, {"event": "read", "ids": [item["id"] for item in found], "time_ns": time.time_ns()})
+        yield inbox
+
+
+@contextmanager
+def consume(locked_inbox: Path, select: Callable[[dict], bool] | None = None) -> Iterator[list[dict]]:
+    found = [item for item in unread(locked_inbox) if select is None or select(item)]
+    yield found
+    if found:
+        _append(locked_inbox, {"event": "read", "ids": [item["id"] for item in found], "time_ns": time.time_ns()})
 
 
 def take(session_id: str, root: Path | None = None) -> list[dict]:
-    with consume(session_id, root) as messages:
+    with locked(session_id, root) as path, consume(path) as messages:
         return messages
 
 
 def pending(session_id: str, root: Path | None = None) -> list[dict]:
-    inbox, _, _ = paths(session_id, root)
-    with _locked(inbox):
-        return unread(inbox)
+    with locked(session_id, root) as path:
+        return unread(path)
 
 
 def show(session_id: str, messages: list[dict], out, root: Path | None = None, *, heading: bool = False) -> bool:
     """Flush before marking read, so a failed write leaves the messages for the next reader."""
     ids = {message["id"] for message in messages}
-    with consume(session_id, root, select=lambda item: item["id"] in ids) as current:
+    with locked(session_id, root) as path, consume(path, lambda item: item["id"] in ids) as current:
         if not current:
             return False
         if heading:
