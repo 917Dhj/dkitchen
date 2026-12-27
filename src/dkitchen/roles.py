@@ -106,7 +106,7 @@ class Assignment:
 
     @contextmanager
     def locked(self):
-        with role_lock(self.repo, self.role):
+        with ding.writer(registry(self.repo), blocking=True):
             self.validate()
             yield
 
@@ -135,7 +135,6 @@ def take(name: str, config: Config) -> int:
                          "no Claude Code, Antigravity (agy), or Codex session id is set here")
     kind, session = caller
     repo = config.repository()
-    path = registry(repo)
     with role_lock(repo, role):
         before = holder(role, repo)
         same = before is not None and (before["kind"], before["id"]) == caller
@@ -145,12 +144,8 @@ def take(name: str, config: Config) -> int:
         record = {"role": role, "kind": kind, "id": session, "taken_at": stamp,
                   "generation": generation if same else generation + 1, "previous": previous}
 
-        transfer = before and not same and before["kind"] in inbox.PREFIXES
-        with inbox.locked(before["id"]) if transfer else nullcontext() as old:
-            if old is not None:
-                hand_over_inbox(old, before["id"], repo, role)
-            with ding.writer(path, blocking=True):
-                ding.append_jsonl(path, record)
+        old = before["id"] if before and not same and before["kind"] in inbox.PREFIXES else None
+        publish(repo, role, record, old)
     print(f"{role} is now held by {kind} session {session}")
     if not previous:
         print("no previous holder")
@@ -164,12 +159,22 @@ def take(name: str, config: Config) -> int:
     return 0
 
 
-def hand_over_inbox(locked_inbox: Path, session_id: str, repo: str, role: str) -> None:
-    keep = any(r != role and other["id"] == session_id for r, other in holders(repo).items())
-    with inbox.consume(locked_inbox, lambda m: inbox.for_role(m, repo, role, legacy=not keep)) as messages:
-        if messages:
+def publish(repo: str, role: str, record: dict, old: str | None) -> None:
+    """Allow new sends during output, then recheck for unread mail before publishing the holder."""
+    path = registry(repo)
+    with inbox.reader_lock(old) if old else nullcontext():
+        while True:
+            with ding.writer(path, blocking=True):
+                messages = []
+                if old:
+                    keep = any(r != role and other["id"] == old for r, other in holders(repo).items())
+                    messages = [m for m in inbox.pending(old) if inbox.for_role(m, repo, role, legacy=not keep)]
+                if not messages:
+                    ding.append_jsonl(path, record)
+                    return
             print(f"{len(messages)} unread message(s) the previous holder never read, now yours:")
             print(inbox.render(messages), flush=True)
+            inbox.mark_read(old, messages)
 
 
 def address(role: str, record: dict) -> str:

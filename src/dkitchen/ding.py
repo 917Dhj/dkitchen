@@ -18,7 +18,7 @@ import time
 import unicodedata
 from uuid import UUID, uuid4
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterator
@@ -2445,7 +2445,11 @@ def dispatch_send(record: Path, event: dict, path: str | None, assignment, modes
         name = inbox.label(inbox.kind_of(target))
         print(f"ding: a {name} session reads its inbox between turns; --steer queues the message there",
               file=sys.stderr)
-    with assignment.locked() if assignment else nullcontext():
+    with ExitStack() as locks:
+        if local and modes.get("supersede"):
+            locks.enter_context(inbox.reader_lock(target))
+        if assignment:
+            locks.enter_context(assignment.locked())
         if local:
             return inbox.deliver(target, event["message"], event["sender"], route=route,
                                  message_id=event["client_message_id"], supersede=bool(modes.get("supersede")))

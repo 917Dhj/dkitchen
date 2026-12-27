@@ -308,40 +308,42 @@ def for_role(message: dict, repo: str, role: str, *, legacy: bool) -> bool:
     return message["role"] == role and message.get("repo") == repo
 
 
-@contextmanager
-def locked(session_id: str, root: Path | None = None) -> Iterator[Path]:
-    inbox, _, _ = paths(session_id, root)
-    with _locked(inbox):
-        yield inbox
+def reader_lock(session_id: str, root: Path | None = None):
+    path, _, _ = paths(session_id, root)
+    return _locked(path.with_suffix(".reader"))
 
 
-@contextmanager
-def consume(locked_inbox: Path, select: Callable[[dict], bool] | None = None) -> Iterator[list[dict]]:
-    found = [item for item in unread(locked_inbox) if select is None or select(item)]
-    yield found
-    if found:
-        _append(locked_inbox, {"event": "read", "ids": [item["id"] for item in found], "time_ns": time.time_ns()})
+def mark_read(session_id: str, messages: list[dict], root: Path | None = None) -> None:
+    if messages:
+        path, _, _ = paths(session_id, root)
+        with _locked(path):
+            _append(path, {"event": "read", "ids": [item["id"] for item in messages], "time_ns": time.time_ns()})
 
 
 def take(session_id: str, root: Path | None = None) -> list[dict]:
-    with locked(session_id, root) as path, consume(path) as messages:
+    with reader_lock(session_id, root):
+        messages = pending(session_id, root)
+        mark_read(session_id, messages, root)
         return messages
 
 
 def pending(session_id: str, root: Path | None = None) -> list[dict]:
-    with locked(session_id, root) as path:
-        return unread(path)
+    inbox, _, _ = paths(session_id, root)
+    with _locked(inbox):
+        return unread(inbox)
 
 
 def show(session_id: str, messages: list[dict], out, root: Path | None = None, *, heading: bool = False) -> bool:
     """Flush before marking read, so a failed write leaves the messages for the next reader."""
     ids = {message["id"] for message in messages}
-    with locked(session_id, root) as path, consume(path, lambda item: item["id"] in ids) as current:
+    with reader_lock(session_id, root):
+        current = [item for item in pending(session_id, root) if item["id"] in ids]
         if not current:
             return False
         if heading:
             print(f"{len(current)} message(s) in this session's inbox (ding send):", file=out)
         print(render(current), file=out, flush=True)
+        mark_read(session_id, current, root)
         return True
 
 
