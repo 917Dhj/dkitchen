@@ -9058,3 +9058,28 @@ def test_watch_reuses_width_variant_cursor_across_native_and_bot_handoffs(tmp_pa
     watch.default_state(cfg.repo, name).write_text(path.read_text())
     with pytest.raises(ValueError, match="Multiple legacy"):
         watch.role_state(cfg, cfg.repo, name)
+
+
+def test_orca_watch_recovers_an_alias_after_a_different_kitchen_takes_the_default_path(tmp_path):
+    from dkitchen import orca
+
+    repo, other = "one/two-three", "one-two/three"
+    cfg = config.Config(root=tmp_path, repo=repo, roles=config.Roles(aliases={"Designer": ("Design",)}))
+    old = watch.default_state(repo, "Design")
+    old.parent.mkdir(parents=True)
+    pending = {"repo": repo, "role": "Designer", "generation": 1, "id": "wake", "text": "decision needed",
+               "sender": "ding watch"}
+    old.write_text(json.dumps({"since": watch.now(), "seen": [], "watch_repo": repo, "bot_pending": pending}))
+    foreign = watch.default_state(other, "Designer")
+    foreign.write_text(json.dumps({"watch_repo": other}))
+    scoped = watch.default_state(repo, "Designer")
+    assert scoped.parent != old.parent
+    assert watch.role_state(cfg, repo, "Designer") == old
+    watch.recover_bot_mail(cfg, repo, "Designer", 1)
+    assert [m["id"] for m in orca.claim(repo, "Designer", 1)["messages"]] == ["wake"]
+    assert "bot_pending" not in json.loads(old.read_text())
+    assert json.loads(foreign.read_text()) == {"watch_repo": other}
+    scoped.parent.mkdir(parents=True)
+    scoped.write_text(json.dumps({"watch_repo": repo}))
+    with pytest.raises(ValueError, match="Multiple legacy"):
+        watch.role_state(cfg, repo, "Designer")

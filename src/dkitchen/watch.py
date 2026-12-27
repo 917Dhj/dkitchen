@@ -1621,13 +1621,22 @@ def command_wakes(commands: list, checkout: Path, last: dict[str, str], due: dic
     return found, pending
 
 
-def default_state(repo: str, role: str | None = None) -> Path:
+def _cursor_paths(repo: str, role: str | None) -> tuple[Path, Path]:
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     suffix = ".for-" + quote(role, safe="") if role is not None else ""
     path = state / "ding/watch" / f"{repo.replace('/', '-')}{suffix}.json"
+    return path, path.parent / "scoped" / quote(repo, safe="") / path.name
+
+
+def default_state(repo: str, role: str | None = None) -> Path:
     # OWNER-REPO is ambiguous when either part contains a hyphen.
+    path, scoped = _cursor_paths(repo, role)
     if path.exists() and json.loads(path.read_text()).get("watch_repo", repo) != repo:
-        return path.parent / "scoped" / quote(repo, safe="") / path.name
+        return scoped
+    if scoped.exists():
+        if path.exists():
+            raise ValueError(f"Multiple legacy watch cursors for {repo}. Reconcile them before starting the watch")
+        return scoped
     return path
 
 
@@ -1637,18 +1646,18 @@ ROLE_MOVED = 79  # Private watch worker exit, distinct from lock and stdout erro
 def role_state(config: Config, repo: str, role: str | None) -> Path:
     if role is None or role == config.roles.orchestrator:
         return default_state(repo)
-    path = default_state(repo, role)
-    # Old foreground watches used the exact spelling of --for, including width variants.
+    # An alias and the canonical spelling can collide with different kitchens.
     variants = role_variants(role, config)
     prefix = repo.replace("/", "-") + ".for-"
     existing = []
-    for candidate in path.parent.glob(f"{prefix}*.json"):
-        alias = unquote(candidate.stem[len(prefix):])
-        if normalized(alias) in variants and default_state(repo, alias) == candidate:
-            existing.append(candidate)
+    for path in _cursor_paths(repo, role):
+        for candidate in path.parent.glob(f"{prefix}*.json"):
+            alias = unquote(candidate.stem[len(prefix):])
+            if normalized(alias) in variants and json.loads(candidate.read_text()).get("watch_repo", repo) == repo:
+                existing.append(candidate)
     if len(existing) > 1:
         raise ValueError(f"Multiple legacy watch cursors for {role}. Reconcile them before starting the watch")
-    return existing[0] if existing else path
+    return existing[0] if existing else default_state(repo, role)
 
 
 def target(args, config: Config, repo: str) -> tuple[str | None, Path]:
