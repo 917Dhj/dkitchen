@@ -78,6 +78,8 @@ Antigravity（`agy` CLI 与 Antigravity App 通用）：
 agy plugin install https://github.com/917Dhj/dkitchen
 ```
 
+agy 插件会在 `run_command` 执行前运行一个本地 Python 钩子，只为 [Orca Bot 的收信监听](docs/ding.md#waking-an-orca-bot-with-a-background-command)自动设置守护模式。所有命令仍按原有规则检查权限。
+
 ### 3. 搭你自己的厨房
 
 在你的仓库里打开 Claude Code 或 Antigravity（`agy`），运行：

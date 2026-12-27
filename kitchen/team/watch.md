@@ -26,7 +26,8 @@ In the assigned Bot's owner Home Chat, enter the kitchen. Verify the Bot and cha
 
 **Daemon task (recommended for agy).** Have the operator disable any Automation for this role and stop its persistent watch before switching.
 
-1. Use `run_command` with `IsDaemon: true` and `WaitMsBeforeAsync: 500` to run `ding watch --via orca-bot --for <role> --until-ready --generation <N>` alone. Omit `--background`, `--stop`, `&` and redirection.
+1. Use `run_command` to run `ding watch --via orca-bot --for <role> --until-ready --generation <N>` alone, exactly as shown. Single-quote names with spaces or parentheses. Use a simple alias for names with special characters. Omit `--background`, `--stop`, `&` and redirection.
+   Pass the required `WaitMsBeforeAsync` field. The dkitchen agy plugin sets it to `500` and enables `IsDaemon` automatically. Without the hook, set `IsDaemon: true` and `WaitMsBeforeAsync: 500` explicitly.
 2. When the tool returns a task ID, end the turn without polling. Claim only if the task's completion notification or immediate result reports exit 0 and a line containing only `ORCA_INBOX_READY`. Otherwise stop and check the assignment and watch state.
 3. After acknowledging the batch, start the same task again. Never rearm after a stop or handoff.
 
