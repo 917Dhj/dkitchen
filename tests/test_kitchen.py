@@ -8052,6 +8052,24 @@ def test_tmux_issues_propagates_rate_limit_error(launched_job, kitchen, monkeypa
     assert post_lookup.value.resource == "core" and post_lookup.value.reset_at == reset_at
 
 
+def test_background_watch_cannot_create_initial_state_after_handoff(tmp_path, monkeypatch):
+    from dkitchen import roles
+    monkeypatch.setattr(config, "load", lambda: config.Config(root=tmp_path, repo="o/r"))
+    monkeypatch.setattr(watch.inbox, "current_session", lambda: ("codex", FIRST))
+    current = {"kind": "codex", "id": FIRST, "generation": 1}
+    monkeypatch.setattr(roles, "holder", lambda *a: current)
+
+    def handoff():
+        current.update(id=SECOND, generation=2)
+        return "2026-01-02T00:00:00Z"
+
+    monkeypatch.setattr(watch, "now", handoff)
+    state = tmp_path / "watch.json"
+    assert ding.main(["watch", "--background", "--watch-worker", "--for", "Designer",
+                      "--state", str(state), "--since", "2026-01-01T00:00:00Z"]) == watch.ROLE_MOVED
+    assert not state.exists()
+
+
 @pytest.mark.parametrize("first", [True, False])
 def test_codex_watch_drops_in_flight_batch_on_handoff(tmp_path, monkeypatch, first):
     from dkitchen import roles
