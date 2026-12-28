@@ -1875,3 +1875,90 @@ def test_orca_blocks_ambiguous_legacy_transfer_across_kitchens(tmp_path, monkeyp
     assert roles.holder("Designer", original)["generation"] == 7
     assert CLAUDE_ID in roles.all_holder_ids()
     assert inbox.take(CLAUDE_ID)[0]["text"] == "private"
+
+
+def test_orca_automation_and_manual_run_share_one_external_attempt(orca_bot, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dkitchen import config, roles
+
+    assert ding.main(["send", "--role", "Verifier", "external check"]) == 0
+    claimed = orca_json(capsys, "inbox", "--role", "Verifier", "--claim", "--generation", "1")
+    batch = claimed["batch_id"]
+    message, = claimed["messages"]
+    cfg = config.load()
+    barrier = threading.Barrier(2)
+
+    def attempt():
+        barrier.wait(timeout=5)
+        try:
+            return roles.bot_inbox(cfg, None, None, None, review=batch)["state"]
+        except ValueError:
+            return "blocked"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(attempt) for _ in range(2)]
+        assert sorted(f.result(timeout=10) for f in results) == ["blocked", "needs_review"]
+    orca_bot()
+    assert ding.main(["inbox", "--review", batch]) == 1
+    assert ding.main(["inbox", "--ack", batch]) == 1
+    assert ding.main(["inbox", "--ack", batch, "--receipt", " "]) == 1
+    assert not orca_json(capsys, "inbox", "--role", "Verifier", "--claim")["messages"]
+    assert orca_json(capsys, "inbox", "--resume", batch) == claimed
+    status = orca_json(capsys, "status", "--role", "Verifier")
+    assert status["review_ids"] == [message["id"]] and status["review_batches"] == [batch]
+    assert orca_json(capsys, "delivery", message["id"])["state"] == "needs_review"
+    assert ding.main(["inbox", "--ack", batch, "--receipt", "ticket#42"]) == 0
+    assert ding.main(["inbox", "--ack", batch, "--receipt", "ticket#43"]) == 1
+    receipt = orca_json(capsys, "delivery", message["id"])
+    assert receipt["state"] == "acknowledged" and receipt["receipt"] == "ticket#42"
+
+
+def test_orca_review_does_not_authorize_an_old_generation_or_a_new_holder(orca_bot, monkeypatch, capsys):
+    assert ding.main(["send", "--role", "Verifier", "unconfirmed"]) == 0
+    batch = orca_json(capsys, "inbox", "--role", "Verifier", "--claim")
+    assert ding.main(["inbox", "--review", batch["batch_id"]]) == 0
+    assert ding.main(["send", "--role", "Verifier", "still pending"]) == 0
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    capsys.readouterr()
+    assert ding.main(["role", "take", "Verifier"]) == 0
+    output = capsys.readouterr().out
+    assert batch["messages"][0]["id"] in output and "still pending" in output and "unconfirmed" not in output
+    orca_bot()
+    assert ding.main(["inbox", "--ack", batch["batch_id"], "--receipt", "late"]) == 1
+    assert ding.main(["inbox", "--resume", batch["batch_id"]]) == 1
+    assert ding.main(["inbox", "--role", "Verifier", "--claim", "--generation", "1"]) == 1
+    assert not orca_json(capsys, "inbox", "--role", "Verifier", "--claim", "--generation", "3")["messages"]
+
+
+def test_orca_role_delivery_uses_watch_id_without_a_send_log(orca_bot, capsys):
+    from dkitchen import config, roles, watch
+
+    owner = roles.assignment("Verifier", config.load())
+    path = watch.default_state(owner.repo, owner.role)
+    path.parent.mkdir(parents=True)
+    watch.BotWatch(owner).commit(path, {"since": watch.now(), "seen": {}, "stale": []}, ["watch event"])
+    assert not ding.run_registry().with_name("sent.jsonl").exists()
+    batch = orca_json(capsys, "inbox", "--role", "Verifier", "--claim")
+    message, = batch["messages"]
+    assert message["text"] == "watch event"
+    assert orca_json(capsys, "delivery", message["id"])["state"] == "claimed"
+    assert ding.main(["inbox", "--ack", batch["batch_id"]]) == 0
+    assert orca_json(capsys, "delivery", message["id"])["state"] == "acknowledged"
+
+
+def test_orca_alias_handoff_uses_the_existing_native_cursor(orca_bot):
+    from dkitchen import config, watch
+
+    cfg = config.load()
+    options = SimpleNamespace(role="Design", state=None)
+    name, canonical = watch.target(options, cfg, cfg.repo)
+    assert name == "Designer" and canonical == watch.default_state(cfg.repo, "Designer")
+    old = watch.default_state(cfg.repo, "Design")
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"since": watch.now(), "seen": []}))
+    assert watch.role_state(cfg, cfg.repo, "Designer") == old
+    assert watch.target(options, cfg, cfg.repo) == (name, old)
+    options.state = old.with_name("custom.json")
+    assert watch.target(options, cfg, cfg.repo)[1] == options.state

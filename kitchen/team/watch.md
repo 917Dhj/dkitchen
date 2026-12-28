@@ -1,6 +1,8 @@
 # Watches
 
-The orchestrator, every designer, and the verifier each keep a watch running in the background. `ding watch` reads GitHub, `ding board`, tmux, and this session's `ding` inbox, and calls no model. It exits when something needs its role, including a message a peer role sent with `ding send --role`, and its exit wakes the session. Start yours at session start. After handling a batch, start it again: that is the last step of every round. On Claude Code and agy, messages to your role wait in the inbox while no watch runs. Codex receives direct messages through the App Server.
+## Native sessions
+
+The orchestrator, every designer, and the verifier each keep a watch running in the background. `ding watch` polls for work without calling a model. Start it at session start and rearm it after handling each batch. On Claude Code and agy, mail from `ding send --role` wakes the watch or waits in the inbox until it restarts. Codex receives direct messages through the App Server.
 
 | Role | Command |
 | --- | --- |
@@ -18,9 +20,19 @@ A host reboot stops all watches. On Claude Code and agy, closing the session als
 
 Watches on the same host share a GitHub poll cache with ETag revalidation under `~/.local/state/ding/github/`, and the orchestrator watch persists `last_idle_at` and `last_stale_at` so restarts do not repeat recent scans. On a GitHub rate limit, a watch prints one line on stderr and sleeps until the UTC reset plus jitter without counting toward `--max-errors`. Messages in its inbox still wake it at once. `ding waits` prints the remaining GitHub core API budget on stderr without changing stdout, and rate-limited `ding send` or `ding new` calls report the UTC reset time.
 
+## Orca Bot inbox
+
+Only use this path for a standing role assigned to an Orca Bot. In its owner's Home Chat, enter the kitchen and run `ding inbox --role <role> --claim --generation <N>` with the assigned generation. Stop on error or a null `batch_id`. Handle the messages, including events from `ding watch`, under the usual approvals.
+
+- For read-only work, run `ding inbox --ack <batch>` after completing the whole batch.
+- Before an external action, run `ding inbox --review <batch>` once. Stop if it fails. When all outcomes are verified, run `ding inbox --ack <batch> --receipt <reference>` with a nonsecret evidence reference.
+- If interrupted, inspect open IDs with `ding status --role <role>` and `ding inbox --resume <batch>`. Check external records. Report unresolved IDs and leave them open. Never repeat an action on a timeout.
+
+For scheduled wakes, the operator starts `ding watch --via orca-bot --for <role> --background` once from a trusted local shell. It keeps running across batches. A separate Automation targets the assigned Home Chat and runs `ding ready --role <role> --generation <N>` in the kitchen before scheduled turns. Exit 0 means work, 1 healthy idle, and 2 an error. Manual turns skip this check. After a reboot, check the watch in `ding status --role <role>` and restart it if stopped.
+
 ## What wakes the orchestrator
 
-The watch exits about 5 minutes after the first of these appears, so related changes arrive as one batch:
+The watch groups related changes into a batch. The default settling time for comments is 5 minutes.
 
 - an executor comment whose Status is not `in progress`, or whose *Waiting on* names a role or the user;
 - a comment from the user;

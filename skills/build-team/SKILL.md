@@ -37,7 +37,9 @@ Summarize what is present and what is missing in a short list, ending with your 
 
 Ask the sections as rounds, as [Installing](../../kitchen/README.md#installing) says, and skip any section that exploration already settled. B's details for each extra line wait for B's answer, and E and F wait for D, since the modules chosen decide which gaps and scripts exist.
 
-**A. Roles.** The kitchen has an orchestrator, a designer, a verifier, and executors. Ask which tool (Codex, Claude Code, or Antigravity `agy`) and model each standing role runs; the defaults are the strongest available model for the orchestrator and designer and a cheaper one for the verifier.
+**A. Roles.** The kitchen has an orchestrator, a designer, a verifier, and executors. Ask which tool and model each standing role runs. Mix native Codex, Claude Code and Antigravity (`agy`) by default. Recommend the strongest available model for the orchestrator and designer and a cheaper one for the verifier.
+
+Only when the user chooses an Orca Bot for a standing role, identify its local Bot and owner Home Chat. Settle manual collection or [scheduled wakes](../../docs/ding.md#scheduling-an-orca-bot-wake) separately. Confirm that the shell, Bot and any Automation can use the same host, kitchen and ding state. Keep executors native and preserve the project's approval rules.
 
 **B. Design lines.** One designer holds every design area in one context. When the areas from exploration would crowd that context, recommend a separate design line for each area that has its own decisions and tickets, such as "a training designer owns the training data, training configs, and the evaluation of trained models". When the user agrees, settle for each extra line:
 
@@ -71,6 +73,7 @@ Show the user:
 - the files to create or change, with the full text of each new `docs/agents/` file and a diff for each existing file;
 - the team's `.dkitchen.toml` keys: the vocabulary, including `[merge] review_pass`, `review_changes`, `[review] verdict_pass`, `verdict_changes`, `notify`, `[watch] handoff`, and `[outbound] user_decision` for a language other than English; each design line's name in `[roles.aliases]` and `[rule] signatures`; `[merge] review_check = "review"`, so that merges need the reviewer's verdict; and `[merge] required_checks` with the CI checks a merge needs. A shared code repo needs neither `[merge]` key: its verdicts go on tickets and its team merges;
 - the adapted repo scripts;
+- for each approved Bot role, its [registration](../../docs/ding.md#taking-a-standing-role-in-an-orca-bot) and handoff instructions. For scheduled wakes, show the explicit kitchen `repo`, watch, interval, pinned chat and generation, precheck, prompt, model costs and rollback. Keep credentials out of the draft. Installing rules alone leaves Bots and Automations untouched.
 - the GitHub changes: the four `status:*` labels from [issue-tracker.md](../../kitchen/team/issue-tracker.md), in the kitchen repo;
 - an optional `.claude/settings.json` allow list for the commands the roles run all day: `ding *`, `gh issue *`, `gh pr *`, and the repo scripts.
 
@@ -81,6 +84,7 @@ Done when the user approves the draft, including each GitHub change by name.
 Apply exactly the approved draft.
 
 - **Rules**: render with `--templates team` and the chosen modules, plus `split` and `shared` as [Installing](../../kitchen/README.md#installing) says, then fill and translate. Write each design line into the Design lines section of `roles.md` and a row per line into the table in `watch.md`; with one designer, remove that section.
+- For a mixed team, adapt the installed watch pointers and `messaging.md` to distinguish native watches from the Bot inbox. A Bot's `inbox_queued` confirms local storage only. Keep the approved setup instructions in `watch.md`.
 - **Pointer blocks**, **settings**, and **scripts**: write them as approved.
 - **Rule size**: in a kitchen that already has `[check]` rule caps (`rule_bytes_total`, `rule_bytes_file`), the rule text this change adds is paired with text it retires, so `ding check` still passes. Cut the generic text the new role or module makes redundant; do not raise a cap.
 - **GitHub**: create the labels with `gh label create` in the kitchen repo.
@@ -101,8 +105,8 @@ Done when every check passes, or the user has been told exactly which one fails 
 
 Tell the user, briefly:
 
-1. which sessions to open: the orchestrator, each designer line, and the verifier in Codex, Claude Code, or Antigravity (`agy`); executors in Codex, one per ticket, each in its own worktree. In a kitchen of its own, the standing roles open in the kitchen's checkout (with `--add-dir <code checkout>` for `agy` if desired) and executors in worktrees of the code repo;
-2. that the first session in each role runs `ding role take <role>` before starting its watch, so peers reach it with `ding send --role <role>`; the session names can go into the table at the top of `docs/agents/roles.md` for people to read;
-3. that each standing role starts its watch at session start, as `docs/agents/watch.md` says; on Codex, use `ding watch --background` with the appropriate role options at the end of every round. Claude Code and agy run plain `ding watch` as a background task;
-4. how to start: describe the first piece of work to the designer, who writes it as a ticket with `write-ticket`;
-5. that `/shift-change` hands a role over to a fresh session when its context fills up.
+1. Which sessions to open for the orchestrator, each designer line and the verifier in the kitchen checkout. Dispatch each native executor in its own worktree, in the code repo when the kitchen is separate.
+2. How native holders run `ding role take <role>` and start the watch in `docs/agents/watch.md`. Codex uses `ding watch --background` with the appropriate role options at the end of every round. Claude Code and agy run plain `ding watch` as a background task.
+3. How to reach every holder with `ding send --role <role>`. For an approved Bot, register from its owner's Home Chat. If scheduling was approved, check the persistent watch and disabled Automation before enabling. Verify a scheduled wake from the run history and acknowledged batch. A manual run skips the precheck.
+4. How to start by describing the first piece of work to the designer, who writes it as a ticket with `write-ticket`.
+5. How `/shift-change` hands a role over to a fresh session when its context fills up.

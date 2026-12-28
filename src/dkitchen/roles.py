@@ -167,18 +167,47 @@ def by_address(target: str, config: Config) -> Assignment:
     raise ValueError("Unknown or expired Orca Bot address in this kitchen")
 
 
-def bot_inbox(config: Config, role: str | None, ack: str | None, resume: str | None) -> dict:
+def bot_owner(owner: Assignment, generation: int | None = None) -> None:
+    if not owner.binding:
+        raise ValueError(f"{owner.role} is not held by an Orca Bot")
+    if generation is not None and generation != owner.generation:
+        raise ValueError("Orca Bot assignment has changed. Check the role generation")
+
+
+def ready(config: Config, role: str, generation: int | None) -> int:
+    from dkitchen import watch
+
+    if not config.repo:
+        raise ValueError("Set repo in .dkitchen.toml for local readiness checks")
+    owner = assignment(role, config)
+    bot_owner(owner, generation)
+    pending = orca.has_mail(owner.repo, owner.role)
+    if pending and not orca.available(owner.binding):
+        raise ValueError("The registered Orca Bot or its Home Chat is unavailable")
+    with owner.locked():
+        if pending and orca.has_mail(owner.repo, owner.role):
+            return 0
+        health = watch.bot_health(**owner.route)
+        if health["state"] != "running":
+            raise ValueError(f"{owner.role} watch is {health['state']}. Check ding status --role")
+    return 1
+
+
+def bot_inbox(config: Config, role: str | None, ack: str | None, resume: str | None, *,
+              generation: int | None = None, review: str | None = None, receipt: str | None = None) -> dict:
     if role is not None:
         owner = assignment(role, config)
     else:
         repo = config.repository()
-        owner = current_assignment(repo, orca.batch_role(repo, ack if ack is not None else resume))
-    if not owner.binding:
-        raise ValueError("Only an Orca Bot role can claim or acknowledge a batch")
+        batch = next(value for value in (ack, resume, review) if value is not None)
+        owner = current_assignment(repo, orca.batch_role(repo, batch))
+    bot_owner(owner, generation)
     orca.verify_current(owner.binding)
     with role_lock(owner.repo, owner.role), owner.locked():
+        if review is not None:
+            return orca.review(**owner.route, batch=review)
         if ack is not None:
-            return orca.acknowledge(**owner.route, batch=ack)
+            return orca.acknowledge(**owner.route, batch=ack, receipt=receipt)
         return orca.claim(**owner.route, resume=resume)
 
 
@@ -216,6 +245,9 @@ def take(name: str, config: Config, *, bot: str | None = None) -> int:
         old = before["id"] if before and not same and before["kind"] in inbox.PREFIXES else None
         if binding:
             record.update(asdict(binding))
+        if old_bot and not same:
+            from dkitchen import watch
+            watch.recover_bot_mail(config, repo, role, generation)
         publish(repo, role, record, old, from_bot=bool(old_bot and not binding))
         if old_bot and not same:
             for key in orca.outstanding(repo, role, record["generation"])["review_ids"]:
@@ -271,7 +303,9 @@ def bot_status(binding: orca.Binding, repo: str, role: str, generation: int) -> 
         if not current or current.get("generation") != generation or bot_binding(current) != binding:
             raise ValueError(f"{role} changed hands during the availability check. Check its status again")
         counts = orca.outstanding(repo, role, generation)
-    return {"type": state, "kind": "orca-bot", "generation": generation, **asdict(binding), **counts}
+        from dkitchen import watch
+        health = watch.bot_health(repo, role, generation)
+    return {"type": state, "kind": "orca-bot", "generation": generation, "watch": health, **asdict(binding), **counts}
 
 
 def holder_status(record: dict) -> str:
@@ -281,7 +315,7 @@ def holder_status(record: dict) -> str:
     if kind == "orca-bot":
         status = bot_status(bot_binding(record), record["repo"], record["role"], record["generation"])
         return (f"{status['type']} pending={status['pending']} claimed={status['claimed']} "
-                f"needs_review={status['needs_review']}")
+                f"needs_review={status['needs_review']} watch={status['watch']['state']}")
     return kind or "unknown"
 
 

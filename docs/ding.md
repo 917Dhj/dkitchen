@@ -16,6 +16,8 @@ It talks to Codex sessions through the Codex App Server. Claude Code and Antigra
 - [Run a long job: `launch`](#run-a-long-job-launch)
 - [Wrap a command yourself: `run`](#wrap-a-command-yourself-run)
 - [Kitchen commands](#kitchen-commands)
+- [Taking a standing role in an Orca Bot](#taking-a-standing-role-in-an-orca-bot)
+- [Scheduling an Orca Bot wake](#scheduling-an-orca-bot-wake)
 - [A kitchen in its own repo](#a-kitchen-in-its-own-repo)
 - [Files `ding` keeps](#files-ding-keeps)
 - [When a wake-up does not arrive](#when-a-wake-up-does-not-arrive)
@@ -24,7 +26,7 @@ It talks to Codex sessions through the Codex App Server. Claude Code and Antigra
 
 You need:
 
-- Linux or macOS (`ding` uses Unix sockets and file locks), with `tmux` for `launch` and `watch --background`
+- Linux or macOS (`ding` uses Unix sockets and file locks), with `tmux` for `launch` and Codex `watch --background`
 - Python 3.10 or later
 - A Codex App Server running under your user. `ding` uses its experimental queue API, tested with `codex-cli 0.162.0` and `0.177.4`; other Codex versions may behave differently.
 - The `gh` CLI, logged in, if you want to address sessions by GitHub issue
@@ -344,7 +346,7 @@ What happens depends on what the receiver is doing:
 
 | Receiver | Result | Exit code | Meaning |
 | --- | --- | --- | --- |
-| Orca Bot role | `inbox_queued` | 0 | The message is in the local role inbox. The Bot must claim it manually. |
+| Orca Bot role | `inbox_queued` | 0 | The local role inbox holds the message until the Bot claims it manually or on a [scheduled wake](#scheduling-an-orca-bot-wake). |
 | Idle (or not loaded) | `started` | 0 | `ding` restored the session if needed, and the message began running within 60 seconds. |
 | Busy | `queued_behind_active` | 0 | The queue accepted the message behind active work. Its position may already have changed. |
 | Became active during submission | `accepted` | 0 | Codex accepted the message. Its queue entry is gone and the matching turn is still unconfirmed. |
@@ -374,7 +376,7 @@ ding delivery "$message_id"
 ding delivery "$message_id" --record "$exit_record"
 ```
 
-For an Orca Bot, the command uses the kitchen recorded in the host’s send log, even if the working directory has changed. A message starts as `queued`, becomes `claimed` when the Bot takes its batch and becomes `acknowledged` when the Bot confirms handling it. A handoff can leave a message `handed_over` (printed for a native holder) or `needs_review` (an interrupted transfer or an unacknowledged claim by a previous holder). Check with the previous holder before acting on a message that needs review. A missing inbox entry gives `unknown`.
+For an Orca Bot, the command uses the kitchen recorded in the host’s send log, even if the working directory has changed. A message starts as `queued`, becomes `claimed` when the Bot takes its batch and becomes `acknowledged` when the Bot confirms handling it. `handed_over` means a native holder received the message at handoff. `needs_review` flags an external action, an interrupted transfer or a previous holder's open claim. Check the evidence with the holder before acting. A missing inbox entry gives `unknown`.
 
 For Codex, the command reads the local receipt and, when needed, the thread history and queue. It never resumes a thread, updates a receipt, or sends a message. Use `--socket PATH` to select an App Server.
 
@@ -532,8 +534,10 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | `ding merge 57 a1b2c3d` | Orchestrator | Merges PR #57 only if its HEAD is still the reviewed `a1b2c3d`, it is open and not a draft, its base is the default branch, and the required checks and the review status pass on that HEAD. Then it confirms the merge and prints the merge commit. |
 | `ding log --item TEXT [--pending TEXT]` | Orchestrator | Posts a signed, UTC-stamped entry to the orchestrator log ticket: one line per `--item`, then the matters waiting for the user. With `[log] issue` set, `--issue N` for any other ticket is refused (use `gh issue comment` for a note on a work ticket, or `ding relay --comment` when its executor should hear it too) unless `--force`. An entry with no items and nothing pending (no `--pending`, or only the configured "none" word) is not posted; `ding` says so on stderr and exits 0. |
 | `ding night open\|show\|close` | Orchestrator opens/closes; any role reads | Records night orders on `[log] issue`, shows the open orders and their link, or closes them. Orders expire at `--until`. Calls no model. |
-| `ding watch [--background] [--for NAME]` | A role, in the background | Waits for GitHub activity, prints it as one batch, and exits. `--for NAME` selects requests and explicit handoffs to that role. See [Watches](../kitchen/team/watch.md). |
-| `ding role take NAME`<br>`ding role [NAME]`<br>`ding role NAME --to` | The session taking a role; anyone who needs its holder | `take` records the calling session's id (Claude Code session id, Antigravity `agy` conversation id, or Codex thread id) as NAME's holder on this host, for this repository, and prints the previous holder. Without NAME it lists every held role with its waiter status (`waiting`, `no-waiter`, or `codex`); with NAME it prints only the holder's id, and exits 1 when nobody holds it. `--to` prints the `ding send` target (`claude:<id>`, `agy:<id>`, or Codex thread id). See [Role holders](#role-holders-role). |
+| `ding watch [--background] [--for NAME]` | A native role, in the background | Waits for GitHub activity, prints it as one batch, and exits. `--for NAME` selects requests and explicit handoffs to that role. See [Watches](../kitchen/team/watch.md). |
+| `ding watch --via orca-bot --for NAME [--background]` | Local operator | Keeps collecting matching events into the Bot's role inbox. Use `--stop` to request a graceful stop. |
+| `ding ready --role NAME [--generation N]` | Scheduled [Bot precheck](#scheduling-an-orca-bot-wake) | Checks for claimable work without claiming it. |
+| `ding role take NAME`<br>`ding role [NAME]`<br>`ding role NAME --to` | The holder or a peer | `take` records the holder for this host and repository. Use `--via orca-bot --bot ID` for a Bot. List holders with `ding role`, print one holder's id with NAME (exit 1 if vacant), or get its send target with `--to`. See [Role holders](#role-holders-role). |
 | `ding waits [--for NAME] [--minutes N] [--stalled-hours H] [--json]` | Any role | Lists overdue unanswered waits from the latest executor comment on each open ticket, oldest first, then under `stalled:` the lines that name no wait yet have not moved for H hours. Read-only; no model calls or watch state changes. |
 | `ding check [--base REF]` | Executor before hand-over; CI on every PR | Runs the repo checks set in `[check]`, or in the checkout's `pyproject.toml` `[tool.dkitchen.check]`: layout rules on the files added since `--base` (default `origin/main`), then Ruff, import-linter and the repo's own checks on the whole tree, the guard-change trailer rule, and the byte caps on the rule files. See [Repo checks](#repo-checks). |
 | `ding map [FOLDER…]` | Any role | Lists each Python module under the library areas, or the given folders, with the first line of its docstring. |
@@ -656,7 +660,7 @@ It reports two things about a running `ding launch` job started in this kitchen'
 
 `ding watch` refuses to start with stdout redirected to `/dev/null`: it prints an error on stderr and exits 3 before polling, creating locks/directories, or reading/writing the state file. Pipes and regular files are allowed, including the files used by background tasks. Keep the printed batch until every item is handled; `ding waits` can recover unanswered waits after a prior batch has already advanced the watch cursor.
 
-The default state file is `OWNER-REPO.for-NAME.json` under the watch state directory, with `NAME` percent-encoded for filenames. It is separate from `OWNER-REPO.json`, so role and orchestrator watches can run concurrently. An explicit `--state` overrides this choice; the same file still permits only one watch. Omitting `--for` selects the orchestrator watch and retains its default state path.
+Configured aliases share a cursor with their standing role. A single existing alias cursor is reused when no canonical cursor exists. The default state file is `OWNER-REPO.for-NAME.json` under the watch state directory, with `NAME` percent-encoded for filenames. It is separate from `OWNER-REPO.json`, so role and orchestrator watches can run concurrently. An explicit `--state` overrides this choice; the same file still permits only one watch. Omitting `--for` selects the orchestrator watch and retains its default state path.
 
 Terminal comment hints keep the first 100 characters and add `…` when shortened. Watch summaries keep the first 160 characters and PR titles the first 80, also adding `…` when shortened. Notification text, including `{first_line}`, carries the complete stripped first nonempty line.
 
@@ -670,7 +674,7 @@ Session names are not identities: a fork copies the name, and a handover leaves 
 
 To message a standing role, run `ding send --role NAME --message …`. It looks the holder up on each send and routes through the holder's file inbox for Claude Code and `agy` sessions, the App Server for native Codex, or the local role inbox for Orca Bots. `--from` defaults as in [`send`](#send-a-message-send). `ding read`, `ding status`, `ding info`, and `ding run` also accept `--role NAME`, and `ding rule` accepts `--notify-role NAME`.
 
-- **`ding role`** lists every held role with five tab-separated columns: `role`, `kind`, `id`, `status` (`waiting` while a watch or waiter reads a Claude Code / `agy` holder's inbox, else `no-waiter`; `codex` for Codex), and `taken_at`.
+- **`ding role`** lists each holder's `role`, `kind`, `id`, `status` and `taken_at`, separated by tabs. Native status is `codex`, `waiting` or `no-waiter`. Bots show availability, inbox counts and watch state.
 - **`ding role NAME`** prints the holder's bare session id or its Orca Bot address.
 - **`ding role NAME --to`** prints the `ding send` target for the holder: `claude:<id>`, `agy:<id>`, `orca-bot:<id>`, or a Codex thread id.
 
@@ -692,7 +696,7 @@ Records are appended under a lock to `~/.local/state/ding/roles/OWNER-REPO.jsonl
 
 ### Taking a standing role in an Orca Bot
 
-Choose independently for each standing role. A Bot backed by Claude, Codex or `agy` uses the same local inbox. Native roles need no Orca configuration. Everyone must share a host, a kitchen and a ding state directory. Run these commands in the kitchen checkout from the Bot owner's Home Chat.
+Native Claude Code, Codex and `agy` sessions can share a kitchen without Orca. Opt in independently for each standing role. A Bot backed by any of the three uses the same local inbox. Executors stay native. Everyone must share a host, a kitchen and a ding state directory. Run these commands in the kitchen checkout from the Bot owner's Home Chat.
 
 ```bash
 ding role take Designer --via orca-bot --bot "$BOT"
@@ -704,23 +708,84 @@ Use a Bot ID or a unique display name for `BOT`. The Orca CLI must be on PATH an
 
 From a native role or another registered Bot, run `ding send --role Designer 'Please check the migration'`. Keep the message ID from stderr for `ding delivery`. Sending can succeed while Orca is offline. `ding role` shows availability and message counts. `ding status --role Designer` also lists open batch IDs and message IDs that need review. Availability means the CLI can find the registered chat.
 
-In the Designer Bot's owner Home Chat, claim pending mail and reply using the recipient's role.
+In the Designer Bot's owner Home Chat, claim pending mail.
 
 ```bash
 ding inbox --role Designer --claim
-ding send --role Verifier 'I checked the migration'
-ding inbox --ack "$BATCH"
 ```
 
-The claim returns JSON with `batch_id` and `messages`. Set `BATCH` to that ID and acknowledge only after handling the entire batch. An empty claim returns a null ID and an empty list. Ordinary claims skip open batches. If output was lost, find the ID in `ding status --role Designer` and use `ding inbox --resume "$BATCH"` to inspect it. Acknowledgement is idempotent within the same assignment.
+The claim returns JSON with `batch_id` and `messages`. Stop on error or a null ID (empty inbox). Set `BATCH` to the returned ID. For read-only work, finish the whole batch and run `ding inbox --ack "$BATCH"`.
+
+Before an authorized external action, such as sending a reply, mark the batch for review. Proceed only if this command succeeds.
+
+```bash
+ding inbox --review "$BATCH"
+```
+
+This moves the batch to `needs_review`. Repeating `--review` fails. Once it succeeds, you can send an approved reply such as `ding send --role Verifier 'I checked the migration'`. Check each outcome, then acknowledge the whole batch with a short, nonsecret evidence reference such as a ticket comment URL.
+
+```bash
+ding inbox --ack "$BATCH" --receipt "$REFERENCE"
+```
+
+Claims skip open batches. If interrupted, find the ID in `batches` or `review_batches` in `ding status --role Designer` and inspect it with `ding inbox --resume "$BATCH"`. Check the external record or recipient before resolving a review. Leave unknown results open and report their IDs. A timeout never authorizes a retry.
 
 Older registrations omit the repository name. If the owner or repository contains a hyphen, two kitchens can share the same legacy filename. In that case the native holder must run `ding role take NAME` once in the original kitchen with this version before a Bot can take over.
 
-If a native handoff fails during output, check `review_ids` in the role status. Use `ding delivery` for the batch ID. The current Bot can still inspect that batch with `--resume` before retrying the handoff. Resolve it with the recipient before acknowledging. An ordinary claim never repeats a transfer that may already have printed.
+If a native handoff fails during output, the current Bot can inspect the transfer in `review_batches` with `--resume`. Resolve it with the recipient before acknowledging. Use `--receipt` only for batches explicitly marked with `--review`. An ordinary claim never repeats a transfer that may already have printed.
 
-To return to a native holder, run `ding role take Designer` there and restart its normal watch. Read any mail printed during the handoff. When a different Bot takes the role, unclaimed messages stay queued for it. Neither handoff replays previously claimed mail. An old batch cannot be resumed or acknowledged by a new holder, even if the original Bot later takes the role back. `ding role Designer --to` returns an address that expires at handoff.
+Bot mail is collected manually by default. `ding read` cannot read Bot transcripts. Bot inboxes refuse `--steer`, `--interrupt` and `--supersede`. Orca sessions never inherit a native session identity for registration or ticket claims.
 
-Bot mail is collected manually. There is no automatic wake or transcript access through `ding watch` or `ding read` for these roles. Bot inboxes refuse `--steer`, `--interrupt` and `--supersede`. Orca sessions never inherit a native session identity for registration or ticket claims.
+### Scheduling an Orca Bot wake
+
+For an existing default watch cursor from an older installation, start the updated native watch once in the original kitchen before switching, so it records the repository. This is required when the old filename is ambiguous because the owner or repository contains a hyphen or `.for-`. New watches record their kitchen and use separate paths if two kitchens share the same legacy filename. Native and Bot watches reuse a single default cursor across aliases and width variants. If several matching cursors exist, reconcile the last handled items before choosing one. Keep backups of the other cursors outside the watch directory.
+
+After registration, you can opt into a persistent watch and a scheduled Automation for this role. The watch uses the native role filters and batching rules. It saves each wake with its cursor and queues it as mail from `ding watch`. Mail sent to the role joins the same inbox. Check a watch message ID with `ding delivery` from the kitchen that received it. Only the Automation starts Bot turns, subject to the usual approvals and costs.
+
+Set the top-level `repo = "owner/name"` in `.dkitchen.toml` so the precheck can identify the kitchen offline. Use a trusted local Bash shell in the kitchen root, outside Orca. The shell, Automation and Home Chat need the same `ding`, local `orca` and state directory (`XDG_STATE_HOME` if set).
+
+```bash
+ding watch --via orca-bot --for Designer --background
+ding status --role Designer
+```
+
+Omit `--background` for a foreground watch. Only one watch runs per repository and role. It uses the role's default cursor and refuses `--state`. Check `watch.state` for `running`, `stopping`, `stopped`, `stale` or `error`. Inspect `heartbeat_ns`, `pid`, `generation` and `last_error` when present. After reboot or failure, confirm the old process has exited and restart in the same kitchen with the same state directory.
+
+Set `BOT`, `CHAT` and `GEN` from the verified role's `bot_id`, `chat_id` and numeric `generation`. Check the open owner Home Chat with `orca bot chats --environment local --bot "$BOT"`. Create one disabled Automation. This example checks every two minutes. Adjust the schedule as needed.
+
+```bash
+printf -v kitchen '%q' "$(pwd -P)"
+orca automations create --environment local --disabled \
+  --name "Designer inbox" --bot "$BOT" --runs-in "chat:$CHAT" \
+  --trigger '*/2 * * * *' \
+  --precheck "cd $kitchen && ding ready --role Designer --generation $GEN" \
+  --prompt "Run cd $kitchen && ding inbox --role Designer --claim --generation $GEN
+Stop on error or null batch_id. Stay in that kitchen and follow docs/agents/roles.md.
+Handle only this batch under existing approvals. Before external action, run
+ding inbox --review BATCH once with its ID. Stop on failure. Never retry unknown outcomes.
+When all items are complete, run ding inbox --ack BATCH, adding --receipt REF
+with a verified evidence reference for a reviewed batch. Report the batch ID and outcome."
+```
+
+Use the full Automation UUID as `AUTO`. Inspect `orca automations show --environment local --id "$AUTO" --json` for the intended Bot, chat, kitchen, generation and disabled state. Keep secrets out of the prompt, precheck and receipts. Once approved, run `orca automations edit --environment local --id "$AUTO" --enabled`.
+
+`ding ready --role Designer [--generation N]` neither claims work nor calls GitHub or a model. It checks local Orca availability only for queued work.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The current binding is valid and work is queued, even if the watch stopped. |
+| 1 | The watch is healthy and there is nothing to claim. |
+| 2 | Check the configuration, binding or generation. An empty inbox with a missing or unhealthy watch also returns 2. |
+
+Inspect `orca automations runs --environment local --id "$AUTO" --json`. Scheduled runs proceed only on 0. Both idle and failed prechecks can appear as `skipped_precheck`, so check the exit code. **Run now** and `orca automations run` bypass the precheck and can start a model turn even when idle. The prompt pins the generation again and claims atomically, so overlapping runs cannot claim the same messages.
+
+### Pausing and handing back a Bot role
+
+Disable just this schedule with `orca automations edit --environment local --id "$AUTO" --disabled`. Check for runs already in progress. Queued mail survives a pause. To resume the same assignment, check the binding and watch, then re-enable the existing Automation.
+
+For a handoff, also request `ding watch --via orca-bot --for Designer --stop` from the local shell and confirm the stop in `ding status --role Designer`. The watch also exits on a change of holder. Reconcile open actions before the transfer. Preserve the state directory and list unresolved IDs and evidence separately.
+
+To return to a native holder, run `ding role take Designer` there and restart its normal watch. Read any mail printed during the handoff and check `ding role`. When a different Bot takes the role, unclaimed messages stay queued for it. Neither handoff replays previously claimed mail. An old batch cannot be resumed or acknowledged by a new holder, even if the original Bot later takes the role back. `ding role Designer --to` returns an address that expires at handoff. A new assignment needs its own verified chat and generation in both the precheck and prompt.
 
 ### Unanswered waits: `waits`
 
@@ -1008,7 +1073,8 @@ Everything lives under `${XDG_STATE_HOME:-~/.local/state}/ding/`, readable only 
 | `github/rate-limit-<resource>.json` | Latest GitHub rate-limit snapshot per resource, such as `core` or `graphql` |
 | `run-locks/<run id>.lock` | Held while a wrapper is alive; this is how `board` tells `running` from `lost` |
 | `copies.jsonl` | The worktrees and directories each ticket owns: `ticket`, `path`, `kind` (`worktree` or `dir`), `recorded_by`; `close` removes them |
-| `orca/<repository digest>.sqlite3` | Local Bot role messages, including full text, batch IDs and acknowledgement state |
+| `orca/<repository digest>.sqlite3` | Local Bot mail and watch events, including full text, batch IDs, acknowledgement state and review receipts |
+| `orca/watch/` | Bot watch status, locks, stop requests and background logs by repository and role |
 | `inbox/<session>.jsonl` | A Claude Code session's inbox: `message`, `read`, and `withdrawn` events |
 | `inbox/<session>.lock`, `inbox/<session>.waiter.json` | Held by the live `ding inbox --wait`; and what `claim` and the waiters recorded: ticket, claim time, pid, transcript id, working directory, start, heartbeat, stop |
 
