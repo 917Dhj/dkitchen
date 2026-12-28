@@ -6208,6 +6208,100 @@ def test_close_closes_issue_and_keeps_copies_while_a_session_is_working(copies_k
     assert copies_kitchen.closed == [["42", "--repo", "example/project"]] and scratch.exists() and len(registered()) == 1
 
 
+@pytest.fixture
+def orca_close(copies_kitchen, monkeypatch):
+    from dkitchen import copies
+
+    scratch = copies_kitchen.tmp / "scratch"
+    scratch.mkdir()
+    (scratch / "sentinel").write_text("keep")
+    assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
+    chat = SimpleNamespace(thread_id="00000000-0000-4000-8000-000000000001", state="done",
+                           cwd=str(copies_kitchen.tmp / "chat"), blocker=None)
+    status = SimpleNamespace(orca_owners=(chat,), working=[], idle_codex=[{"status": "idle"}],
+                             codex_unreachable=False, probe_errors=(), missing_codex=())
+    monkeypatch.setattr(ding, "ticket_owners", lambda *args: ["orca-chat:" + chat.thread_id])
+    monkeypatch.setattr(ding, "inspect_ticket_owners", lambda *args, **kwargs: status)
+    for action in ("archive_agy_owners", "archive_codex_owners", "remove", "drop"):
+        monkeypatch.setattr(copies, action, lambda *args, **kwargs: pytest.fail("unexpected cleanup"))
+    run = subprocess.run
+    panes = subprocess.CompletedProcess([], 0, "", "")
+
+    def fake_run(argv, *args, **kwargs):
+        if list(argv[:2]) == ["tmux", "list-panes"]:
+            if panes.returncode is None:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return panes
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    yield SimpleNamespace(chat=chat, status=status, panes=panes, scratch=scratch, closed=copies_kitchen.closed)
+    assert (scratch / "sentinel").read_text() == "keep"
+    assert registered() == [("example/project#42", str(scratch.resolve()), "dir")]
+
+
+@pytest.mark.parametrize("reason", ["unknown", "still working", "not released", "pending dispatch", "running job"])
+def test_orca_close_checks_all_owners_before_any_write(orca_close, reason, capsys):
+    orca_close.status.orca_owners += (SimpleNamespace(thread_id="old", blocker=reason),)
+    for flags in (["--dry-run"], []):
+        assert ding.main(["close", "42", *flags]) == 1
+        result = capsys.readouterr()
+        assert reason in result.err and "would close" not in result.out
+    assert orca_close.closed == []
+
+
+@pytest.mark.parametrize("field, value", [
+    ("working", [{"id": "claude:local_1"}]), ("codex_unreachable", True),
+    ("missing_codex", ("missing",)), ("probe_errors", ("socket failed",)), ("idle_codex", [{"status": "unknown"}]),
+])
+def test_orca_close_requires_verified_native_coowners(orca_close, field, value):
+    setattr(orca_close.status, field, value)
+    assert ding.main(["close", "42"]) == 1
+    assert orca_close.closed == []
+
+
+def test_close_refuses_when_ticket_history_is_unavailable(orca_close, monkeypatch, capsys):
+    def unavailable(*args):
+        raise ValueError("invalid owner history")
+
+    monkeypatch.setattr(ding, "ticket_owners", unavailable)
+    assert ding.main(["close", "42"]) == 1
+    assert "invalid owner history" in capsys.readouterr().err
+    assert orca_close.closed == []
+
+
+@pytest.mark.parametrize("pane", [
+    "issue42-job\t0\tpython\t/elsewhere", "train\t0\tpython\t{chat}/subdir",
+    "train\t0\tpython\t{scratch}", "truncated",
+])
+def test_orca_close_refuses_live_or_unverified_tmux_jobs(orca_close, pane, capsys):
+    orca_close.panes.stdout = pane.format(chat=orca_close.chat.cwd, scratch=orca_close.scratch)
+    assert ding.main(["close", "42"]) == 1
+    assert "tmux" in capsys.readouterr().err
+    assert orca_close.closed == []
+
+
+@pytest.mark.parametrize("returncode", [1, None])
+def test_orca_close_requires_a_successful_tmux_check(orca_close, capsys, returncode):
+    orca_close.panes.returncode = returncode
+    orca_close.panes.stderr = "error connecting to /tmp/tmux (Permission denied)"
+    assert ding.main(["close", "42"]) == 1
+    assert "tmux" in capsys.readouterr().err
+    assert orca_close.closed == []
+
+
+def test_orca_close_after_release_only_closes_the_issue(orca_close, capsys):
+    orca_close.panes.stdout = "issue420\t0\tpython\t/other\nissue42\t1\tpython\t/other\nissue42\t0\tbash\t/other"
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would close example/project#42" in out and "keep" in out
+    assert orca_close.closed == []
+    orca_close.panes.returncode = 1
+    orca_close.panes.stderr = "no server running on /tmp/tmux"
+    assert ding.main(["close", "42", "--comment", "Done."]) == 0
+    assert orca_close.closed == [["42", "--repo", "example/project", "--comment", "Done."]]
+
+
 def _codex_close_env(monkeypatch, owners, sockets_map, *, archive_errors=None):
     """Wire ticket_owners, socket_candidates, and app_server for offline Codex close tests."""
     archived = []
@@ -6236,6 +6330,33 @@ def _codex_close_env(monkeypatch, owners, sockets_map, *, archive_errors=None):
 
     monkeypatch.setattr(ding, "app_server", fake_app_server)
     return archived
+
+
+@pytest.mark.parametrize("match", ["other owner", "registered copy"])
+def test_orca_close_checks_jobs_of_native_successors_and_registered_copies(copies_kitchen, monkeypatch, capsys, match):
+    from dkitchen import orca
+
+    chat = orca.ExecutorStatus("00000000-0000-4000-8000-000000000011", "done", "old",
+                               str(copies_kitchen.tmp / "chat"), None, None)
+    native = "00000000-0000-4000-8000-000000000012"
+    archived = _codex_close_env(monkeypatch, [orca.CHAT_PREFIX + chat.thread_id, native],
+                                {"/sock/a": [{"id": native, "name": "current", "cwd": str(copies_kitchen.main),
+                                              "status": {"type": "idle"}}]})
+    monkeypatch.setattr(orca, "executor_status", lambda *a, **kw: chat)
+    job = native
+    if match == "registered copy":
+        job = "00000000-0000-4000-8000-000000000013"
+        tree = copies_kitchen.worktree("registered")
+        assert ding.main(["own", str(tree), "--ticket", "42"]) == 0
+        monkeypatch.chdir(tree)
+    record = copies_kitchen.tmp / "job.jsonl"
+    with ding.registered_run(job, record) as started:
+        assert ding.main(["close", "42"]) == 1
+        assert "job running" in capsys.readouterr().err
+        ding.append_jsonl(record, {"event": "task_exit", "run_id": started, "thread_id": job, "exit_code": 0})
+    assert ding.main(["close", "42"]) == 1
+    assert "notify_unknown" in capsys.readouterr().err
+    assert copies_kitchen.closed == archived == []
 
 
 def test_close_idle_codex_owner_closes_removes_copies_and_archives(copies_kitchen, monkeypatch, capsys):

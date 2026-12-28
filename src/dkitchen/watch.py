@@ -540,7 +540,7 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
 
 def board_tickets(cells: list[str], sessions: Sessions, repo: str) -> set[int]:
     name = json.loads('"' + cells[0] + '"')
-    number = sessions.issue_number(name, repo)
+    number = None if name.startswith("Orca: ") else sessions.issue_number(name, repo)
     return {number} if number is not None else {int(value) for value in re.findall(r"#(\d+)", cells[3])}
 
 
@@ -551,7 +551,8 @@ def board_running(output: str, sessions: Sessions = Sessions(), repo: str = "") 
         if not line.strip():
             break  # the unwrapped-process table follows a blank line
         cells = line.split("\t")
-        if len(cells) >= 6 and cells[5] == "running":
+        if len(cells) >= 6 and (cells[5] == "running" or
+                                cells[0].startswith("Orca: ") and cells[2] in {"working", "unknown"}):
             running.update(board_tickets(cells, sessions, repo))
     return running
 
@@ -601,7 +602,7 @@ def own_run(run: dict, config: Config) -> bool:
 
 
 def _issue_map(repo: str, *, raise_errors: bool = False) -> dict[str, set[int]]:
-    from dkitchen import ding
+    from dkitchen import ding, orca
     shared = RECENT.get()
     key = ("issue_map", repo)
     if shared is not None and key in shared:
@@ -615,6 +616,9 @@ def _issue_map(repo: str, *, raise_errors: bool = False) -> dict[str, set[int]]:
             limit = github.cached_rate_limit("core")
             if limit is not None and limit.remaining == 0 and time.time() < limit.reset_at:
                 raise github.RateLimitError("core", limit.reset_at, limit=limit.limit)
+    for target in list(owned):
+        if target.startswith(orca.CHAT_PREFIX):
+            owned.setdefault(target.removeprefix(orca.CHAT_PREFIX), set()).update(owned[target])
     if shared is not None and (raise_errors or owned):
         shared[key] = owned
     return owned
