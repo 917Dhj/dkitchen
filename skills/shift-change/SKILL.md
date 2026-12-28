@@ -11,7 +11,7 @@ A role's session gets replaced when its context fills up or the user wants a fre
 
 Run without an argument, or with what the next shift should focus on, to **hand over**. Run with `take over <note path>` to **take over**.
 
-An executor does not use this skill: its ticket already holds the whole story, and a new executor takes the ticket with `ding new --issue <ticket> --replace`.
+Executors keep their handover on the ticket. Use `ding new --via native --issue <ticket> --replace` for native replacement. For an Orca Worker, follow the [handback steps](../../docs/ding.md#recover-a-dispatch-or-hand-it-back).
 
 ## Handing over
 

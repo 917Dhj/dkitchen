@@ -88,7 +88,7 @@ def receipt(binding: dict, result: dict) -> dict:
 
 
 def start(binding: dict, spec: str) -> dict:
-    if orca.in_orca() or os.environ.get("ORCA_TERMINAL_HANDLE"):
+    if orca.in_chat_or_terminal():
         result = start_here(binding, spec)
     else:
         from dkitchen import orca_bridge

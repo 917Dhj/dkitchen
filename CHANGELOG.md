@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`ding new` now defaults to `--via auto`.** Verified standing Orca Bots dispatch [Orca Workers](docs/ding.md#dispatch-an-orca-executor) from their owner's Home Chat. Native sessions keep native dispatch. In other Orca chats or terminals, choose a route explicitly. Set `via = "native"` under `[executor]` to keep native dispatch after upgrading, or `via = "orca"` to always request Workers. Both routes honor the configured agent and support `--parent`.
+
 ## 0.7.1
 
 - **`dkitchen` now supports macOS alongside Linux without changing Linux behavior.** `ding close` detects live processes holding a scratch folder through `lsof` (resolving APFS vnode casing via `fcntl.F_GETPATH`), nested session detection walks ancestor processes via `ps`, `ding board` skips the Linux-only `/proc` audit quietly, and `ding watch --background` checks for `tmux` before launching. CI now runs on `macos-latest` in addition to Ubuntu (Python 3.10 to 3.12), and [docs/ding.md](docs/ding.md#macos-notes) documents macOS installation and overnight `caffeinate` usage (#151).

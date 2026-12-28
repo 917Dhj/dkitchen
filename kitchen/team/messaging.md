@@ -1,6 +1,6 @@
 # Messaging sessions (ding)
 
-`ding` shows what executor sessions are doing, sends messages between sessions (Codex, Claude Code, and Antigravity `agy`), and starts new Codex sessions. Install it with `pipx install dkitchen`; the full guide is at https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md. Standing roles message each other with `ding send --role <role> --message …`, which finds the role's current holder with `ding role`; the message wakes the holder through its watch. `ding send` sets `--from` to your role when you hold exactly one and give none.
+`ding` shows what executor sessions are doing, sends messages between sessions (Codex, Claude Code, and Antigravity `agy`), and dispatches executors. Install it with `pipx install dkitchen`; the full guide is at https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md. Standing roles message each other with `ding send --role <role> --message …`, which finds the role's current holder with `ding role`; the message wakes the holder through its watch. `ding send` sets `--from` to your role when you hold exactly one and give none.
 
 ```bash
 ding new --cwd /path/worktree --issue 42 --name 'Ablation' --message-file /path/brief.md
@@ -15,7 +15,8 @@ ding send --role Designer --message '#42 has a discrepancy, see the ticket'
 ```
 
 - **Targets** include a session UUID, `claude:<id>`, `agy:<id>`, a session name, `--role <role>` or a ticket. Use `OWNER/REPO#42` or the ticket URL from any directory. Quote `'#42'` for this repo. A ticket resolves to its latest `Codex owner:`, `Claude owner:` or `Agy owner:` line. The `Orca executor:` marker routes a Worker claim to its Orca Dispatch. With no owner line and comments from multiple sessions, `ding` lists the candidates.
-- **Native Codex** is the default. `ding new` creates a saved session in `--cwd`, names it, sends the first message and prints only the session UUID. On failure, check the reported stage, UUID if known and `ding board` before retrying. For a ticket, add `--issue N` and keep `--name` short. The repo's `.dkitchen.toml` adds the ticket prefix (by default `【#42】Ablation`). Address the session by UUID until it runs `ding claim`.<!-- module:split --> Use a worktree of the code repo for `--cwd`. `ding` tells the executor where the kitchen and its rules are.<!-- /module:split -->
+- **Dispatch.** `ding new` uses `[executor] via` (default `auto`). A verified Bot holding a unique role in this kitchen dispatches [Orca Workers](#orca-workers) from its owner's Home Chat. Native sessions and shells outside Orca dispatch natively. In other Orca chats and terminals, choose a route explicitly. Use `--via auto|native|orca` to override the route. The agent comes from `[executor] default` (initially `codex`) or `--executor codex|claude|agy`. A failed Worker launch never switches to native.
+- **Native Codex.** `ding new` creates a saved session in `--cwd`, names it, sends the first message and prints only the session UUID. On failure, check the reported stage, UUID if known and `ding board` before retrying. For a ticket, add `--issue N` and keep `--name` short. The repo's `.dkitchen.toml` adds the ticket prefix (by default `【#42】Ablation`). Address the session by UUID until it runs `ding claim`.<!-- module:split --> Use a worktree of the code repo for `--cwd`. `ding` tells the executor where the kitchen and its rules are.<!-- /module:split -->
 - **`board`**: loaded sessions of this repo and its worktrees, with name, status, ticket, and the first paragraph of the latest reply. `--all` lists every session and is slow.
 - **`read`**: the latest final reply; `--head` prints only its first paragraph. **`status`**: the session's status as JSON. **`info`**: the session's ID, name, working directory, and status as JSON; use it to check a name after `new` or `rename`, or to see which session a UUID or ticket points to.
 - **Standing roles.** For an Orca Bot, exit 0 means its local inbox holds the message. For a native inbox, exit 0 means a listener is running. Exit 3 (`no_listener`) leaves the message queued for the holder's watch or its successor. Do not resend. The orchestrator's watch reports unread mail.
@@ -24,7 +25,7 @@ ding send --role Designer --message '#42 has a discrepancy, see the ticket'
 
 ## Orca Workers
 
-Choose the route per ticket, independently of Bot roles. Select `--executor codex`, `--executor claude` or `--executor agy`. Native dispatch remains the default. Use one host and one shared `ding` state directory. Pass the root of an existing linked Git worktree recognized by local Orca. A folder workspace or main checkout cannot receive the assignment.
+Pass `--issue N` for an existing ticket or `--parent N` to create and dispatch a sub-ticket. If a sub-ticket was created, check it and any dispatch record before retrying. Use one host and one shared `ding` state directory. Pass the root of an existing linked Git worktree recognized by local Orca. A folder workspace or main checkout cannot receive the assignment.
 
 ```bash
 ding new --via orca --executor codex --issue 42 --cwd "$WT" --name 'Ablation' --message-file brief.md
