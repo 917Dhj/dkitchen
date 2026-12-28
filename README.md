@@ -78,6 +78,8 @@ For Antigravity (`agy` CLI and Antigravity App):
 agy plugin install https://github.com/917Dhj/dkitchen
 ```
 
+The agy plugin runs a local Python hook before `run_command`. It sets daemon mode only for the [Orca Bot inbox watch](docs/ding.md#waking-an-orca-bot-with-a-background-command). All commands still go through the usual permission checks.
+
 ### 3. Set up your kitchen
 
 Inside your repo, open Claude Code or Antigravity (`agy`) and run:

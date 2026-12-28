@@ -747,13 +747,15 @@ Both Bot watch modes use the native role filters and batching rules. The watch s
 For an `agy` Bot, use a daemon task to leave the chat idle between batches. Its completion notification can start a new turn without a scheduled Automation or a new user message. For another provider, first verify that its background task survives the turn and wakes the idle chat on exit. Otherwise use manual collection or [scheduled wakes](#scheduling-an-orca-bot-wake).
 
 1. In the assigned Bot's owner Home Chat, enter the kitchen. Check the Bot, chat and `generation` with `ding status --role Designer`. Replace `1` in both commands below with that generation.
-2. In `agy`, use `run_command` with `IsDaemon: true` and `WaitMsBeforeAsync: 500` to run this command alone.
+2. In `agy`, use `run_command` to run this command alone. Keep the argument order and spacing shown. Put single quotes around names with spaces or parentheses, such as `'Training designer'`. Use a simple role alias for names with special characters like `&`.
 
    ```bash
    ding watch --via orca-bot --for Designer --until-ready --generation 1
    ```
 
-   Omit `--background`, `--stop`, shell `&` and redirection. When the tool returns a task ID, end the turn. Leave the task running without polling.
+   The dkitchen agy plugin includes a `PreToolUse` hook that requires `python3` on the path. In Orca it sets `IsDaemon: true` and `WaitMsBeforeAsync: 500` for this command form, even if the Bot requests `IsDaemon: false`. Include the required `WaitMsBeforeAsync` field so the call passes tool validation. Normal permission checks still apply.
+
+   If you installed only `ding`, disabled the plugin or use a different command form, set both values explicitly. Omit `--background`, `--stop`, shell `&` and redirection. When the tool returns a task ID, end the turn without polling. On first setup, have the operator check that the chat goes idle while `ding status --role Designer` shows a running watch.
 3. If the command finishes immediately, check its result. Otherwise check the task's completion notification. Proceed only on exit 0 with `ORCA_INBOX_READY` on a line by itself. The watch leaves the mail queued. Claim it in the same chat.
 
    ```bash
