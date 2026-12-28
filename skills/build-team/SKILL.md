@@ -39,7 +39,7 @@ Ask the sections as rounds, as [Installing](../../kitchen/README.md#installing) 
 
 **A. Roles.** The kitchen has an orchestrator, a designer, a verifier, and executors. Ask which tool and model each standing role runs. Mix native Codex, Claude Code and Antigravity (`agy`) by default. Recommend the strongest available model for the orchestrator and designer and a cheaper one for the verifier.
 
-Only when the user chooses an Orca Bot for a standing role, identify its local Bot and owner Home Chat. Choose one method per role. Recommend a [daemon task](../../docs/ding.md#waking-an-orca-bot-with-a-background-command) for agy. For other providers, verify that task completion wakes an idle chat before recommending it. Manual collection and [scheduled wakes](../../docs/ding.md#scheduling-an-orca-bot-wake) remain available. Confirm that the shell, Bot and any Automation can use the same host, kitchen and ding state. Keep executors native and preserve the project's approval rules.
+Only when the user chooses an Orca Bot for a standing role, identify its local Bot and owner Home Chat. Choose one method per role. Recommend a [daemon task](../../docs/ding.md#waking-an-orca-bot-with-a-background-command) for agy. For other providers, verify that task completion wakes an idle chat before recommending it. Manual collection and [scheduled wakes](../../docs/ding.md#scheduling-an-orca-bot-wake) remain available. Confirm that the shell, Bot and any Automation can use the same host, kitchen and ding state. Explain that `ding new` defaults to [Orca Workers](../../docs/ding.md#dispatch-an-orca-executor) from a verified standing Bot. For users who want native executors from a Bot, set `via = "native"` under `[executor]`. Preserve the project's approval rules.
 
 **B. Design lines.** One designer holds every design area in one context. When the areas from exploration would crowd that context, recommend a separate design line for each area that has its own decisions and tickets, such as "a training designer owns the training data, training configs, and the evaluation of trained models". When the user agrees, settle for each extra line:
 
@@ -105,7 +105,7 @@ Done when every check passes, or the user has been told exactly which one fails 
 
 Tell the user, briefly:
 
-1. Which sessions to open for the orchestrator, each designer line and the verifier in the kitchen checkout. Dispatch each native executor in its own worktree, in the code repo when the kitchen is separate.
+1. Which sessions to open for the orchestrator, each designer line and the verifier in the kitchen checkout. Dispatch each executor in its own worktree, in the code repo when the kitchen is separate. For Workers, check that local Orca recognizes the linked Git worktree.
 2. How native holders run `ding role take <role>` and start the watch in `docs/agents/watch.md`. Codex uses `ding watch --background` with the appropriate role options at the end of every round. Claude Code and agy run plain `ding watch` as a background task.
 3. How to reach every holder with `ding send --role <role>`. For an approved Bot, register from its owner's Home Chat. For a daemon task, verify the chat is idle while the watch runs and that the Bot rearms after acknowledging mail. If scheduling was approved, check the persistent watch and disabled Automation before enabling. Verify a scheduled wake from the run history and acknowledged batch. A manual run skips the precheck.
 4. How to start by describing the first piece of work to the designer, who writes it as a ticket with `write-ticket`.

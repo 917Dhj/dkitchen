@@ -736,8 +736,9 @@ def create_sub_issue(repo: str, parent: int, title: str, body: str, rerun: bool 
         raise ValueError("Malformed gh issue.")
     try:
         gh_json(["api", f"repos/{repo}/issues/{parent}/sub_issues", "-X", "POST", "-F", f"sub_issue_id={child['id']}"])
-    except (ValueError, RuntimeError) as exc:
-        raise ValueError(f"opened #{child['number']} but could not attach it to #{parent} ({exc}); attach it by hand"
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"opened #{child['number']} but could not confirm the parent link ({exc}). "
+                         f"Check the link and if needed attach it to #{parent}"
                          + (f", then rerun with --issue {child['number']}" if rerun else "")) from exc
     print(f"ding: opened #{child['number']} under #{parent}", file=sys.stderr)
     return child["number"]
@@ -2300,16 +2301,94 @@ def guard_dispatch(repo: str, number: int) -> None:
             raise ValueError("Orca Worker does not match the claimed dispatch")
 
 
+def resolve_dispatch(args, settings) -> None:
+    """Resolve the transport independently of the agent, before any ticket writes."""
+    args.executor = args.executor or settings.executor.default
+    args.via = args.via or settings.executor.via
+    args.bot_sender = None
+    if args.via == "auto":
+        if orca.in_chat_or_terminal():
+            from dkitchen import roles
+            try:
+                args.bot_sender = roles.bot_sender(settings)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise ValueError(f"Cannot select a route automatically: {exc}. "
+                                 "Use --via native or --via orca to select one explicitly.") from exc
+            args.via = "orca"
+        else:
+            args.via = "native"
+    if args.via == "orca" and (not (args.issue or args.parent) or not args.cwd or not args.name
+                               or args.print or args.replace or args.model is not None
+                               or args.project is not None or args.socket is not None):
+        raise ValueError("Orca dispatch requires --issue N or --parent N, --cwd PATH and --name NAME, "
+                         "without --print, --replace, --model, --project or --socket")
+
+
+def orca_checkout(cwd: Path) -> dict:
+    from dkitchen import copies
+
+    if copies.linked_worktree(cwd) != cwd:
+        raise ValueError("Orca dispatch needs the root of an independent Git worktree")
+    try:
+        return orca.executor_worktree(cwd)
+    except orca.ExecutorError as exc:
+        raise ValueError(f"{exc}. Check that the code repository is registered as a Git project in local Orca") from exc
+
+
+def check_orca_dispatch(cwd: Path, sender) -> None:
+    if orca.protects_copy(cwd):
+        raise ValueError("An Orca executor already protects this worktree")
+    if sender:
+        sender.validate()
+
+
+def open_dispatch_child(args, settings, override, parser) -> int:
+    args.message, args.message_file = message_text(args.message, args.message_file, None), None
+    if not args.message.strip():
+        raise ValueError("The first message (--message or --message-file) must not be empty.")
+    title = (args.title or args.name or "").strip()
+    if not title:
+        parser.error("--parent needs --title or --name for the sub-ticket's title")
+    if args.via == "orca":
+        cwd = Path(args.cwd)
+        args.parent_tree = orca_checkout(cwd)
+        check_orca_dispatch(cwd, args.bot_sender)
+    body = settings.sessions.parent.format(parent=args.parent)
+    return create_sub_issue(args.repo, args.parent, title, body + (f"\n\n{override}" if override else ""))
+
+
+def dispatch_ticket(args, settings, where: Path | None, parser) -> int:
+    args.repo = args.bot_sender.repo if args.bot_sender else settings.repository()
+    override = dependency_note(settings, args.repo, args.parent or args.issue, args.deps_open)
+    if args.parent is not None or not override:
+        args.deps_open = None
+    if args.show_recent:
+        print_recent_open_issues(args.repo, exclude=args.parent or args.issue)
+    with ExitStack() as stack:
+        if args.via == "orca":
+            if where is None:
+                raise ValueError("--cwd must name an existing directory")
+            args.cwd = str(where)
+            # A child has no ticket number to lock until GitHub creates it. Serialize
+            # requests for its checkout before opening it, including competing --issue calls.
+            lock = run_registry().parent / "orca" / "worktrees" / f"{route_pin(args.cwd)}.lock"
+            stack.enter_context(writer(lock, blocking=True))
+        if args.parent is not None:
+            args.issue = open_dispatch_child(args, settings, override, parser)
+        if args.name is not None:
+            args.name = settings.sessions.session_name(issue=args.issue, name=args.name, repo=args.repo)
+        with dispatch_lock(args.repo, args.issue):
+            return new_task(args)
+
+
 def dispatch_orca(args, cwd: Path, message: str) -> int:
-    from dkitchen import copies, orca_worker
+    from dkitchen import orca_worker
 
     repo, number = args.repo, args.issue
     path = dispatch_path(repo, number)
     prior = dispatch_record(repo, number)
     if prior:
         raise ValueError(f"Orca dispatch already recorded ({prior['phase']}). Check {path} before proceeding")
-    if copies.linked_worktree(cwd) != cwd:
-        raise ValueError("Orca dispatch needs the root of an independent Git worktree")
     if ticket_state(f"{repo}#{number}") != "open":
         raise ValueError("Orca dispatch needs an open ticket")
     status = inspect_ticket_owners(repo, number, args.socket)
@@ -2318,13 +2397,15 @@ def dispatch_orca(args, cwd: Path, message: str) -> int:
         raise ValueError("Orca dispatch requires a ticket with no live or unverified executor")
     pointer = getattr(args, "pointer", "")
     brief = (f"{pointer}\n\n" if pointer else "") + f"Assignment: {args.name}\n\n{message}"
-    row = dict(orca.executor_worktree(cwd), repo=repo, ticket=number, owners=status.owners,
+    tree = orca_checkout(cwd)
+    if args.parent is not None and tree != args.parent_tree:
+        raise ValueError(f"Orca worktree changed while opening #{number}. Check the child before dispatching")
+    row = dict(tree, repo=repo, ticket=number, owners=status.owners,
                executor=args.executor, name=args.name, cwd=str(cwd), thread_id=str(uuid4()), phase="launching",
                brief=brief, brief_sha256=route_pin({"brief": brief}), deps_open=args.deps_open)
     # The ticket lock is already held. Reserve the checkout across different tickets too.
     with writer(path.parents[2] / "reserve.lock", blocking=True):
-        if orca.protects_copy(cwd):
-            raise ValueError("An Orca executor already protects this worktree")
+        check_orca_dispatch(cwd, args.bot_sender)
         save_dispatch(path, row)
 
     # worker-start submits its spec immediately. Release the assignment only in the verified claim.
@@ -3657,11 +3738,13 @@ def main(argv=None) -> int:
     sub.add_argument("--record", type=Path, help="Job exit record (default: the send log)")
     sub.add_argument("--socket", help="Existing local App Server Unix socket path")
     sub = commands.add_parser("new", help="Dispatch a native executor or an Orca Worker")
-    sub.add_argument("--via", choices=("native", "orca"), default="native",
-                     help="Use orca for a Worker on an existing linked Git worktree (default: native)")
-    sub.add_argument("--cwd", help="Existing working directory for the session (required for Codex and agy tmux)")
-    sub.add_argument("--name", help="Session title; with --issue, filled into the [sessions] name template "
-                                    "(required to create a Codex session)")
+    sub.add_argument("--via", choices=("auto", "native", "orca"),
+                     help="Override [executor] via (default: auto). A verified standing Orca Bot dispatches "
+                          "a Worker. Callers outside Orca dispatch natively. Other Orca callers must choose.")
+    sub.add_argument("--cwd", help="Existing directory for Codex or agy tmux. Orca needs the root of a linked "
+                                   "Git worktree registered in the local Orca runtime.")
+    sub.add_argument("--name", help="Session title (required for Codex and Orca). With --issue or --parent, "
+                                    "filled into the [sessions] name template.")
     sub.add_argument("--executor", choices=("codex", "claude", "agy"),
                      help="Executor kind for this dispatch (default: [executor] default in .dkitchen.toml, else codex); "
                           "native claude implies --print")
@@ -4150,12 +4233,6 @@ def main(argv=None) -> int:
         parser.error(f"{args.action} requires a task command after --")
     try:
         if args.action == "new":
-            if args.via == "orca" and (not args.executor or not args.issue or args.issue < 1 or not args.cwd
-                                       or not args.name or args.print or args.replace or args.model is not None
-                                       or args.project is not None or args.socket is not None):
-                raise ValueError("--via orca requires --executor codex|claude|agy --issue N --cwd PATH --name NAME, "
-                                 "without --parent, --print, "
-                                 "--replace, --model, --project or --socket")
             if args.name is not None and not args.name.strip():
                 parser.error("--name must contain non-whitespace text")
             if args.parent is None and (args.title is not None or args.replace and args.issue is None):
@@ -4163,7 +4240,7 @@ def main(argv=None) -> int:
             from dkitchen import config
             where = Path(args.cwd).expanduser().resolve() if args.cwd and Path(args.cwd).expanduser().is_dir() else None
             settings = config.load(where)
-            args.executor = args.executor or settings.executor.default
+            resolve_dispatch(args, settings)
             args.agy_model = (args.model if args.model is not None else settings.executor.agy_model).strip()
             args.agy_project = (args.project if args.project is not None else settings.executor.agy_project).strip()
             args.agy_fallback = settings.executor.agy_fallback
@@ -4188,34 +4265,12 @@ def main(argv=None) -> int:
                         parser.error("--issue or --parent is required to launch an agy CLI session in tmux: it gets "
                                      "its address only from the owner line `ding claim` posts (or pass --print)")
             if args.issue is not None or args.parent is not None:
-                args.repo = settings.repository()
-                override = dependency_note(settings, args.repo, args.parent or args.issue, args.deps_open)
-                if args.parent is not None or not override:
-                    args.deps_open = None
-                if args.parent is not None:
-                    args.message, args.message_file = message_text(args.message, args.message_file, None), None
-                    if not args.message.strip():
-                        raise ValueError("The first message (--message or --message-file) must not be empty.")
-                    title = (args.title or args.name or "").strip()
-                    if not title:
-                        parser.error("--parent needs --title or --name for the sub-ticket's title")
-                    if args.show_recent:
-                        print_recent_open_issues(args.repo, exclude=args.parent)
-                    args.issue = create_sub_issue(args.repo, args.parent, title,
-                                                  settings.sessions.parent.format(parent=args.parent)
-                                                  + (f"\n\n{override}" if override else ""))
-                elif args.show_recent:
-                    print_recent_open_issues(args.repo, exclude=args.issue)
-                if args.name is not None:
-                    args.name = settings.sessions.session_name(issue=args.issue, name=args.name, repo=args.repo)
-            elif args.show_recent:
+                return dispatch_ticket(args, settings, where, parser)
+            if args.show_recent:
                 try:
                     print_recent_open_issues(settings.repository())
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     pass
-            if args.issue is not None:
-                with dispatch_lock(args.repo, args.issue):
-                    return new_task(args)
             return new_task(args)
         if args.action == "rule":
             from dkitchen import config, rule

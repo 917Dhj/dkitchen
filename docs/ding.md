@@ -84,14 +84,24 @@ ding launch eval-42 -- python evaluate.py            # run in tmux; wake me when
 
 ## Create a session: `new`
 
+In the `[executor]` section of [.dkitchen.toml](#dkitchentoml), `via` selects where executors run and `default` selects the agent. Override either setting for one dispatch with `--via` or `--executor`.
+
+| Route (`--via`) | What happens |
+| --- | --- |
+| `auto` (default, including after an upgrade) | From an Orca Bot's owner Home Chat, `ding` verifies that the Bot holds exactly one standing role in this kitchen and starts an [Orca Worker](#dispatch-an-orca-executor). A native session or shell outside Orca uses the native route. |
+| `native` | Use the agent's native workflow, even from an Orca Bot. |
+| `orca` | Dispatch an Orca Worker, even from a native session. |
+
+In an ordinary Orca chat or Orca terminal, `auto` cannot verify a standing Bot. Choose `--via native` or `--via orca` explicitly. If verification or Worker launch fails, `ding` stops without switching routes. Check any [unconfirmed dispatch](#recover-a-dispatch-or-hand-it-back) before retrying.
+
+The following examples assume native Codex. For an unticketed session from an Orca Bot, add `--via native`.
+
 ```bash
 session_id=$(ding new --cwd /work/repo --name 'Evaluation runner' --message 'Review the evaluation config.')
 printf '%s\n' 'Review the evaluation config.' | ding new --cwd /work/repo --name 'Evaluation runner' --message -
 ding new --cwd /work/repo --name 'Evaluation runner' --message-file brief.md
 ding new --cwd /work/worktree-57 --issue 57 --name 'Ablation' --message-file brief.md   # named 【#57】Ablation
 ```
-
-By default, `new` uses the native executor route (`--via native`). For [an Orca Worker](#dispatch-an-orca-executor), pass `--via orca` and select `--executor codex`, `--executor claude` or `--executor agy` on that ticket.
 
 For native Codex, `new` creates a saved, interactive session through the existing Codex Desktop SSH App Server. Run it on the same host and under the same user as that App Server. The session appears in Desktop and can be continued there.
 
@@ -107,7 +117,7 @@ Until the session has claimed it, `'#57'` does not resolve to the new session; p
 
 **Dependencies.** A ticket body may hold one line that starts with `[watch] depends_line` (default `Depends on:`), naming the tickets that must finish first as `#N` or `OWNER/REPO#N`. `--issue N`, `--parent N` (which reads the parent's body), and [`ding claim`](#claude-code-executors-claim-and-inbox) look each one up with `gh` and refuse while any is open, listing them; a ticket with no such line, or no references on it, is never held. A lookup that fails refuses too. `--deps-open REASON` goes ahead anyway and leaves the reason on the ticket: `claim` puts it in its claim comment, `--parent` in the new sub-ticket's body, and `--issue` adds `--deps-open REASON` to the `ding claim` command in the first message, so the executor's claim passes and records it. The check runs before anything is opened.
 
-A ticket has one executor. `--issue N` reads the ticket's owner lines first and refuses while any of those sessions is still working: a Codex session that is not archived, or a Claude Code / Antigravity (`agy`) session whose inbox waiter is running, or that claimed the ticket, started a waiter, or read its inbox in the last 30 minutes (an `agy` session already marked `archived` in Antigravity Desktop counts as stopped). When the Codex App Server cannot be reached, `ding` warns and checks only the inbox owners. Give each run its own sub-ticket instead, or pass `--replace` when the ticket really changes hands (the new owner line then wins).
+A ticket has one executor. `--issue N` reads the ticket's owner lines first and refuses while any of those sessions is still working: a Codex session that is not archived, or a Claude Code / Antigravity (`agy`) session whose inbox waiter is running, or that claimed the ticket, started a waiter, or read its inbox in the last 30 minutes (an `agy` session already marked `archived` in Antigravity Desktop counts as stopped). When the Codex App Server cannot be reached, `ding` warns and checks only the inbox owners. Give each run its own sub-ticket instead, or pass `--via native --replace` to hand a native ticket to a new owner (the new owner line then wins).
 
 `--parent N` opens that sub-ticket for you: a new ticket titled `--title` (default: `--name`), whose body is the `[sessions] parent` line (default `Parent: #N`), attached to `#N` as a GitHub sub-issue. The new session then owns the sub-ticket exactly as with `--issue`. This is the one form of `new` that writes to GitHub. If the ticket opens but cannot be attached, no session starts, and the error names the new ticket. Pass `--show-recent` (off by default) to print open issues created or updated in the last 24 hours on stderr before opening a session or sub-ticket.
 
@@ -115,7 +125,7 @@ A ticket has one executor. `--issue N` reads the ticket's owner lines first and 
 ding new --cwd /work/worktree-57 --parent 57 --title '27B v9 run' --name '27B v9' --message-file brief.md
 ```
 
-**Which executor.** `[executor] default` in [.dkitchen.toml](#dkitchentoml) names the kind `new` dispatches to: `codex` (the default), `claude`, or `agy`; `--executor codex|claude|agy` overrides it for one dispatch.
+**Which executor.** Both routes use `[executor] default` (initially `codex`). Use `--executor codex|claude|agy` to choose an agent for one dispatch. The following behaviors apply to the native route.
 
 - **`claude`** (and any dispatch with `--print`): `ding` cannot open a Claude Code session, so `new` runs the owner check, prints the complete first message to stdout, and creates nothing. `--cwd` and `--name` are then optional; with `--cwd`, the message also says which directory to work in.
 - **`agy`**: inside Antigravity Desktop SSH (when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set), `new` creates a live Desktop sidebar conversation via `ConversationService/CreateConversation`, sets its title, optional model (`--model` or `[executor] agy_model`), and project (`--project`, `[executor] agy_project`, or `$ANTIGRAVITY_PROJECT_ID`), and prints `agy:<id>`. Outside Antigravity (for example from a Claude Code orchestrator), `new` follows `[executor] agy_fallback`: by default `"tmux"`, which needs `--issue` or `--parent` and launches an unattended `agy --mode auto --dangerously-skip-permissions -i` session in a dedicated tmux session (trusting `--cwd` and any `--add-dir <kitchen>` for that session only via `--settings`, and passing `--project` when one is set). It names the tmux session on stderr and prints nothing on stdout: the session has no `ding` address until it runs `ding claim`, so send to the ticket (`'#57'`), whose `Agy owner:` line then names it. The prompt reaches `agy` through a private file the session deletes once read; set `agy_fallback = "print"` (or pass `--print`) to print the first message instead.
@@ -202,11 +212,11 @@ Run the waiter alone: no `&`, no redirection, nothing chained before it, the sam
 
 ## Dispatch an Orca executor
 
-Choose the executor for each ticket independently of [standing Bot roles](#taking-a-standing-role-in-an-orca-bot). For example, a native Claude Code orchestrator can delegate to an agy Worker, and an agy Bot can delegate to Codex. Without `--via orca`, dispatch stays native.
+With [automatic routing](#create-a-session-new), an agy Bot holding a standing role can dispatch a Codex Worker by running `ding new` with the defaults. A native Claude Code orchestrator can choose an agy Worker with `--via orca --executor agy`.
 
 Use one host, one local Orca runtime and the same `ding` state directory (`${XDG_STATE_HOME:-~/.local/state}/ding`) for dispatch, claim and handback. Upgrade every client that handles these tickets first. Enable and sign in to the chosen agent in Orca. The local account, its tools and the checkout must be trusted. A Worker runs with the permissions you give it in Orca.
 
-Choose an open ticket with no active or unverified owner. Set `WT` to the root of an existing linked Git worktree. Keep creating worktrees with your usual tools. Register the project as Git in Orca and check that the path resolves to the same local checkout. Main checkouts, subdirectories and Folder workspaces are ineligible.
+Use `--issue N` for an open ticket with no active or unverified owner, or `--parent N` to create and dispatch a sub-ticket. Set `WT` to the root of an existing linked Git worktree. Keep creating worktrees with your usual tools. Register the **code repository** as a Git project in Orca, even if you already registered a separate kitchen repository. Check that the path resolves to the same local checkout. Main checkouts, subdirectories and Folder workspaces are ineligible.
 
 ```bash
 orca worktree show --worktree "path:$WT" --environment local --json
@@ -214,7 +224,9 @@ ding new --via orca --executor codex --issue 42 --cwd "$WT" \
   --name 'Ablation' --message-file brief.md
 ```
 
-Select `codex`, `claude` or `agy` explicitly. The last selects Orca's `antigravity` agent. Orca controls the Chat or terminal surface and model. Omit `--parent`, `--replace`, `--print`, `--socket`, `--model` and `--project`. To reduce sidebar clutter, enable the relevant external worktree source in Orca and hide sleeping workspaces. Dispatch does not change visibility settings.
+For a new sub-ticket, substitute `--parent 42` for `--issue 42`. `ding` checks the worktree before creating the sub-ticket. If the child exists but dispatch fails, inspect the child and any dispatch record before proceeding. Repeating `--parent` can create another ticket.
+
+Use the kitchen's default agent or override it with `--executor codex|claude|agy`. `--executor agy` selects Orca's `antigravity` agent. Orca controls the Chat or terminal surface and model. Omit `--replace`, `--print`, `--socket`, `--model` and `--project`. To reduce sidebar clutter, enable the relevant external worktree source in Orca and hide sleeping workspaces. Dispatch does not change visibility settings.
 
 1. `ding` reserves the ticket and checkout, then calls `orca orchestration worker-start` with the exact path and `--keep-open`. A Bot or Orca terminal owns its Run directly. From outside Orca, a fresh background terminal coordinates the Run without starting another model. It returns the launch receipt promptly and waits up to 24 hours for `worker_done`. Its exit never stops or restarts the Worker.
 2. Keep the Run, Task and record path from stderr. Stdout prints `dispatch:<id>` on acceptance. Orca sees the title and claim instructions at startup. The full assignment stays in the private dispatch record until the Worker claims it.
@@ -238,11 +250,11 @@ ding relay 42 --queue --message 'Check the latest decision on the ticket.'
 
 ### Recover a dispatch or hand it back
 
-- If launch is unconfirmed, inspect the local record and the existing Orca Run. Use `orca orchestration worker-show --dispatch ID --environment local --full --json` when the Dispatch ID is known. Preserve the record. Repeating `ding new` cannot start a second Worker.
+- If launch is unconfirmed, inspect the local record and the existing Orca Run. Use `orca orchestration worker-show --dispatch ID --environment local --full --json` when the Dispatch ID is known. Preserve the record. The dispatch record blocks a second launch for that ticket.
 - If a claim was interrupted, check the owner marker. The same Worker can repeat `ding claim` to verify a posted claim without posting twice. A missing marker needs manual reconciliation.
 - If a handoff lacks confirmation, check [`ding delivery`](#check-a-message-with-ding-delivery) with the client message ID. Never repeat a job to recover a notification.
 - After completion, the operator runs `ding release 42` on the dispatch host. Handback requires verified idle completion, no outstanding jobs and confirmed notifications. Check pending IDs with `ding delivery`. Release makes the binding read-only. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
-- To roll back, omit `--via orca` on new tickets. Keep using the original host and state for existing Workers and older Codex Chat bindings through handback.
+- To keep future dispatches native, set `via = "native"` under `[executor]` or pass `--via native` for one ticket. Keep using the original host and state for existing Workers and older Codex Chat bindings through handback.
 
 ## Closing a ticket: `own` and `close`
 
@@ -759,7 +771,7 @@ Records are appended under a lock to `~/.local/state/ding/roles/OWNER-REPO.jsonl
 
 ### Taking a standing role in an Orca Bot
 
-Native Claude Code, Codex and `agy` sessions can share a kitchen without Orca. Opt in independently for each standing role. A Bot backed by any of the three uses the same local inbox. [Executor dispatch](#dispatch-an-orca-executor) is a separate choice for each ticket. Everyone must share a host, a kitchen and a ding state directory. Run these commands in the kitchen checkout from the Bot owner's Home Chat.
+Native Claude Code, Codex and `agy` sessions can share a kitchen without Orca. Opt in independently for each standing role. A Bot backed by any of the three uses the same local inbox. By default, `ding new` from that Home Chat starts an [Orca Worker](#dispatch-an-orca-executor) once the Bot holds a unique role in this kitchen. Everyone must share a host, a kitchen and a ding state directory. Run these commands in the kitchen checkout from the Bot owner's Home Chat.
 
 ```bash
 ding role take Designer --via orca-bot --bot "$BOT"
@@ -1052,7 +1064,8 @@ verdict_changes = "Verdict: changes requested"   # line 2 of a failing one; wake
 notify = "#{ticket} {verdict}, see the ticket {url}"   # message to the executor; `{first_line}` is also available
 
 [executor]
-default = "codex"                    # what `ding new` dispatches to: "codex", "claude", or "agy"; --executor overrides
+default = "codex"                    # agent for either route ("codex", "claude", "agy"), overridden by --executor
+via = "auto"                         # route for ding new ("auto", "native", "orca"), overridden by --via
 agy_model = ""                       # optional model ID for `agy` executors (e.g. "gemini-4-neon-high")
 agy_project = ""                     # optional Antigravity Desktop projectId (default: $ANTIGRAVITY_PROJECT_ID)
 agy_fallback = "tmux"                # outside Antigravity Desktop SSH: "tmux" (auto launch agy CLI) or "print"
@@ -1128,7 +1141,7 @@ ding kitchen                         # prints the kitchen, the code repo, and ho
 
 The registry is keyed by the code repo's `owner/name`, read from `origin`, so `ding` run anywhere in the code repo's checkout or any of its worktrees finds the kitchen and its `.dkitchen.toml`. When a code checkout also has a `.dkitchen.toml` of its own, the registry wins and `ding` warns once. A machine with no registry runs no extra git command.
 
-**Where sessions run.** The orchestrator, designers and verifier work in the kitchen's checkout and read the code repo's checkout beside it. Executors work in worktrees of the code repo: in a kitchen of its own, `ding new` refuses a `--cwd` that is not a code repo checkout, and gives the executor the kitchen's location. A Codex session gets it as developer instructions, alongside its own: read the kitchen's `AGENTS.md` first, `#N` means a ticket in the kitchen repo, and PRs and code issues go out through `ding pr` and `ding code-issue` as the kitchen's `docs/agents/contributing.md` says. For a Claude Code executor the same paragraph opens the printed first message, and `ding` reminds you on stderr to open the session with `--add-dir <kitchen>`.
+**Where sessions run.** The orchestrator, designers and verifier work in the kitchen's checkout and read the code repo's checkout beside it. Executors work in worktrees of the code repo: in a kitchen of its own, `ding new` refuses a `--cwd` that is not a code repo checkout, and gives the executor the kitchen's location. A native Codex session gets it as developer instructions, alongside its own: read the kitchen's `AGENTS.md` first, `#N` means a ticket in the kitchen repo, and PRs and code issues go out through `ding pr` and `ding code-issue` as the kitchen's `docs/agents/contributing.md` says. For a native Claude Code executor the same paragraph opens the printed first message, and `ding` reminds you on stderr to open the session with `--add-dir <kitchen>`.
 
 **Commands and the two repos.** Tickets, labels, the log and night orders are read and written in the kitchen repo, wherever `ding` runs. `ding merge`, `ding review PR SHA` and the PR checks of `ding watch` and `ding waits` use the code repo. `ding check` and `ding map` run in a code repo checkout, with the kitchen's `[check]`, or with the code repo's own `[tool.dkitchen.check]` once the team adopts the checks; the guard-change rule then covers the code repo's tool settings and CI files, since `.dkitchen.toml` is not there. `ding check-refs` run in the kitchen's checkout reads `file:line` references from the linked code checkout. `ding board` lists sessions working in either checkout and their worktrees.
 

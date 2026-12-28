@@ -46,6 +46,11 @@ def in_orca(environ: Mapping[str, str] | None = None) -> bool:
     return bool(env.get(_SESSION_ID, "").strip() or env.get("ORCA_STRUCTURED_SESSION"))
 
 
+def in_chat_or_terminal() -> bool:
+    """A hint about the caller's environment, never proof of a Bot identity."""
+    return in_orca() or bool(os.environ.get("ORCA_TERMINAL_HANDLE"))
+
+
 def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CLI_TIMEOUT,
               input_text: str | None = None) -> tuple[dict, str]:
     try:

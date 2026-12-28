@@ -283,6 +283,14 @@ def test_executor_default_is_validated(tmp_path):
         config.load(tmp_path)
 
 
+@pytest.mark.parametrize("value", ['"unknown"', '""', 'false', '["native"]'])
+def test_executor_via_is_validated(tmp_path, value):
+    from dkitchen import config
+    (tmp_path / ".dkitchen.toml").write_text(f'[executor]\nvia = {value}\n')
+    with pytest.raises(ValueError, match=r"\[executor\] via"):
+        config.load(tmp_path)
+
+
 def test_task_exit_wakes_a_claude_session_through_its_inbox(waiter, tmp_path):
     waiter()
     args = SimpleNamespace(record=str(tmp_path / "exit.jsonl"), thread_id=f"claude:{CLAUDE_ID}",

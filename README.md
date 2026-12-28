@@ -153,6 +153,8 @@ ding send '#42' --from orchestrator --message-file note.md              # messag
 ding launch train -- python train.py                                    # run in tmux, wake me when it exits
 ```
 
+By default, `ding new` from a registered Orca Bot's owner Home Chat starts an [Orca Worker](docs/ding.md#dispatch-an-orca-executor) in an existing linked Git worktree. Native sessions keep native dispatch. Choose the route with `--via auto|native|orca` and the agent with `--executor codex|claude|agy`.
+
 You can address a session by its ID, its name, a standing role (`--role Designer`), or a GitHub issue such as `'#42'`. On Linux, `ding board` also lists long-running processes started without `ding`, so you can spot jobs nobody will be woken for. The full CLI guide is in [docs/ding.md](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md).
 
 <details>
