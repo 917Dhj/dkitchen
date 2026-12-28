@@ -175,6 +175,10 @@ The roles' everyday steps are `ding` commands too, so they run the same careful 
 
 </details>
 
+### 👀 dkitchen Watch for Orca
+
+Click **Kitchen** in Orca’s status bar on your Mac to see which tickets need your reply, what changed recently, and which Bots are working. [Install the optional extension](https://github.com/917Dhj/dkitchen/tree/develop/extensions/orca) to connect to a Linux kitchen over SSH. The popover is in Chinese and reads the existing GitHub cache.
+
 ### 📜 House rules & skills
 
 The rules live in [kitchen/](https://github.com/917Dhj/dkitchen/blob/main/kitchen/README.md) as four modular folders: **team** (roles, tickets, reviews, stop rules, plus optional run-budget and model-text modules), **repo** (code layout and `ding check` CI gates), **runner** (one resumable runner for item-by-item jobs), and **night** (night orders and the orchestrator log).
