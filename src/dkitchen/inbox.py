@@ -277,19 +277,22 @@ def listener(session_id: str, root: Path | None = None) -> dict | None:
 
 
 def deliver(session_id: str, text: str, sender: str | None, *, message_id: str | None = None,
-            supersede: bool = False, root: Path | None = None) -> dict:
+            supersede: bool = False, root: Path | None = None, route: dict | None = None) -> dict:
     """Append a message; report whether a waiter is there to read it."""
     inbox, _, _ = paths(session_id, root)
     message_id = message_id or str(uuid4())
+    destination = route or {"role": None}
     result = {"outcome": "failed", "error": None, "inbox": str(inbox), "message_id": message_id, "withdrawn": []}
     with _locked(inbox):
         if supersede:
-            earlier = [event["id"] for event in unread(inbox) if event.get("sender") == sender and sender is not None]
+            earlier = [event["id"] for event in unread(inbox)
+                       if sender is not None and event.get("sender") == sender
+                       and all(event.get(k) == v for k, v in destination.items())]
             if earlier:
                 _append(inbox, {"event": "withdrawn", "ids": earlier, "by": sender, "time_ns": time.time_ns()})
                 result["withdrawn"] = earlier
         _append(inbox, {"event": "message", "id": message_id, "sender": sender, "text": text,
-                        "time_ns": time.time_ns()})
+                        "time_ns": time.time_ns(), **destination})
     alive = listener(session_id, root)
     if alive is None:
         result.update(outcome="no_listener",
@@ -299,11 +302,29 @@ def deliver(session_id: str, text: str, sender: str | None, *, message_id: str |
     return result
 
 
+def for_role(message: dict, repo: str, role: str, *, legacy: bool) -> bool:
+    if "role" not in message:
+        return legacy
+    return message["role"] == role and message.get("repo") == repo
+
+
+def reader_lock(session_id: str, root: Path | None = None):
+    path, _, _ = paths(session_id, root)
+    return _locked(path.with_suffix(".reader"))
+
+
+def mark_read(session_id: str, messages: list[dict], root: Path | None = None) -> None:
+    if messages:
+        path, _, _ = paths(session_id, root)
+        with _locked(path):
+            _append(path, {"event": "read", "ids": [item["id"] for item in messages], "time_ns": time.time_ns()})
+
+
 def take(session_id: str, root: Path | None = None) -> list[dict]:
-    """Return unread messages and mark them read."""
-    found = pending(session_id, root)
-    mark_read(session_id, [event["id"] for event in found], root)
-    return found
+    with reader_lock(session_id, root):
+        messages = pending(session_id, root)
+        mark_read(session_id, messages, root)
+        return messages
 
 
 def pending(session_id: str, root: Path | None = None) -> list[dict]:
@@ -312,19 +333,18 @@ def pending(session_id: str, root: Path | None = None) -> list[dict]:
         return unread(inbox)
 
 
-def mark_read(session_id: str, ids: list[str], root: Path | None = None) -> None:
-    if not ids:
-        return
-    inbox, _, _ = paths(session_id, root)
-    with _locked(inbox):
-        _append(inbox, {"event": "read", "ids": ids, "time_ns": time.time_ns()})
-
-
-def show(session_id: str, messages: list[dict], out, root: Path | None = None) -> None:
-    """Print, then mark read: a waiter killed in between repeats the messages rather than losing them."""
-    print(render(messages), file=out)
-    out.flush()
-    mark_read(session_id, [event["id"] for event in messages], root)
+def show(session_id: str, messages: list[dict], out, root: Path | None = None, *, heading: bool = False) -> bool:
+    """Flush before marking read, so a failed write leaves the messages for the next reader."""
+    ids = {message["id"] for message in messages}
+    with reader_lock(session_id, root):
+        current = [item for item in pending(session_id, root) if item["id"] in ids]
+        if not current:
+            return False
+        if heading:
+            print(f"{len(current)} message(s) in this session's inbox (ding send):", file=out)
+        print(render(current), file=out, flush=True)
+        mark_read(session_id, current, root)
+        return True
 
 
 def active(session_id: str, root: Path | None = None, minutes: float = ACTIVE_MINUTES) -> bool:
@@ -689,9 +709,7 @@ def wait(session_id: str, *, block: bool = True, show_all: bool = False, poll: f
         return 0
     if not block:
         messages = pending(session_id, root)
-        if messages:
-            show(session_id, messages, out, root)
-        else:
+        if not messages or not show(session_id, messages, out, root):
             print("no unread messages", file=out)
         return 0
     with listening(session_id, kind=kind, root=root, environ=environ) as check:
@@ -702,8 +720,7 @@ def wait(session_id: str, *, block: bool = True, show_all: bool = False, poll: f
         try:
             while True:
                 messages = check()
-                if messages:
-                    show(session_id, messages, out, root)
+                if messages and show(session_id, messages, out, root):
                     return 0
                 time.sleep(poll)
         except KeyboardInterrupt:

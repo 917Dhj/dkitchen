@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -1630,9 +1630,10 @@ def holder_check(config: Config, repo: str, watched: str | None):
               file=sys.stderr)
         return lambda: None
     warned = False
+    generation = None
 
     def moved() -> str | None:
-        nonlocal warned
+        nonlocal warned, generation
         record = roles.holder(role, repo)
         if record is None:
             if not warned:
@@ -1640,6 +1641,10 @@ def holder_check(config: Config, repo: str, watched: str | None):
                 warned = True
             return None
         if (record.get("kind"), record["id"]) == caller:
+            if generation is None:
+                generation = record.get("generation", 0)
+            elif generation != record.get("generation", 0):
+                return f"role {role} changed hands since this watch started"
             return None
         return f"role {role} is held by {record['id']} since {record.get('taken_at')}"
     return moved
@@ -1664,7 +1669,7 @@ def unread_roles(config: Config, repo: str, reported: set[str]) -> list[tuple[st
         try:
             if inbox.listener(session_id) is not None:
                 continue
-            messages = inbox.pending(session_id)
+            messages = [m for m in inbox.pending(session_id) if inbox.for_role(m, repo, role, legacy=True)]
         except (OSError, ValueError):
             continue
         if not messages or messages[0].get("id") in reported:
@@ -1698,12 +1703,6 @@ def own_inbox(stack: ExitStack) -> tuple[str, Callable[[], list[dict]]] | None:
 def watch(args, config: Config) -> int:
     with poll_scope(cache_ttl(getattr(args, "interval", 0))), ExitStack() as stack:
         return watch_until_wake(args, config, stack=stack)
-
-
-def print_messages(own: tuple[str, Callable[[], list[dict]]], messages: list[dict]) -> None:
-    session_id, _ = own
-    print(f"{len(messages)} message(s) in this session's inbox (ding send):")
-    inbox.show(session_id, messages, sys.stdout)
 
 
 def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dict]]] | None = None, *,
@@ -1747,7 +1746,13 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     close_reported, close_checked = set(state.get("close_reported", [])), set()
     pr_reported, pr_observed = set(state.get("pr_reported", [])), state.get("pr_observed", {})
     stalled_reported = state.get("stalled_reported", {})
+    from dkitchen import roles
     watched = role if role is not None else config.roles.orchestrator
+    standing = roles.canonical(watched, config)
+
+    def commit_lock():
+        return roles.role_lock(repo, standing) if standing else nullcontext()
+
     commands = [command for command in config.watch.commands
                 if role_variants(command.role or config.roles.orchestrator, config) & role_variants(watched, config)]
     command_observed, command_due, command_failed = state.get("command_output", {}), {}, set()
@@ -1757,10 +1762,13 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     labels_since = state.get("labels_since", max(since, started) if path.exists() else since)
     if background and not path.exists():
         # A handoff can interrupt the first poll before the first batch is committed.
-        state["labels_since"] = labels_since
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False))
-        tmp.replace(path)
+        with commit_lock():
+            if moved():
+                return moved_exit
+            state["labels_since"] = labels_since
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False))
+            tmp.replace(path)
     detail = (f"comments and PRs since {since}, labels since {labels_since}" if role is None
               else f"requests and handoffs to {role!r} since {since}")
     also = " and this session's inbox" if own else ""
@@ -1792,12 +1800,18 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             remaining -= max(step, time.monotonic() - before)
 
     def woken_by_inbox(messages: list[dict]) -> int:
-        if not path.exists():
-            # A first watch keeps its start, so the next one still reports what GitHub had meanwhile.
-            path.write_text(json.dumps(state, ensure_ascii=False))
-        print_messages(own, messages)
-        print("After handling them, start the watch again with the same command.")
-        return 0
+        with commit_lock():
+            if message := moved():
+                print(f"{message}; this watch exits without advancing its state")
+                return moved_exit
+            if not path.exists():
+                # A first watch keeps its start, so the next one still reports what GitHub had meanwhile.
+                path.write_text(json.dumps(state, ensure_ascii=False))
+            if inbox.show(own[0], messages, sys.stdout, heading=True):
+                print("After handling them, start the watch again with the same command.")
+            else:
+                print("Inbox messages already consumed. Restart the watch with the same command.")
+            return 0
 
     def read_while(poll: Callable[[], SimpleNamespace]) -> tuple[SimpleNamespace | None, list[dict]]:
         """Run one poll; with an inbox, return its messages as soon as any arrive, without waiting for the poll.
@@ -1910,7 +1924,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
 
         try:
             result, messages = read_while(poll)
-            if background and (result is None or moved()):
+            if background and result is None:
                 return ROLE_MOVED
             errors = 0
             last_rate_limit_log = None
@@ -1974,42 +1988,47 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                    or last_idle_at != state.get("last_idle_at"))
         stalled_reported = stalled_now
         observed, pr_observed, command_observed = pending, pr_pending, command_pending
-        if wakes:
-            for _, line in sorted([(time_, line) for time_, line, _ in found] + [(time_, line) for time_, line, _ in quiet]):
-                print(line)
-            if own and (messages := own[1]()):
-                print_messages(own, messages)
-            print(f"{len(found) + len(quiet)} items ({since} to {polled}). "
-                  "After handling them, start the watch again with the same command.")
-            state.pop("labels_since", None)
-            # A line stamped after the poll stays in the next query window, so it stays seen until the clock passes it.
-            lines = {**seen, **{line: time_ for time_, line, _ in found}}
-            state.update(since=polled, seen={line: time_ for line, time_ in lines.items() if time_ >= polled},
-                         stale=sorted(reported | stale_ids),
-                         idle_reported=sorted(idle_reported | {id_ for _, _, id_ in idle_found}),
-                         design_reported=sorted(design_reported | {id_ for _, _, id_ in design_found}),
-                         unrouted_reported=sorted(unrouted_reported | {id_ for _, _, id_ in unrouted_found}),
-                         waiter_reported=sorted(waiter_reported | {id_ for _, _, id_ in waiter_found}),
-                         role_inbox_reported=sorted(role_inbox_reported | {id_ for _, _, id_ in role_inbox_found}),
-                         wait_reported=sorted(wait_reported | {key for _, _, key in wait_found}),
-                         close_reported=sorted(close_reported | {key for _, _, key in close_found}),
-                         pr_reported=sorted(pr_reported | {key for _, _, key in pr_found}),
-                         job_stall_reported=sorted(job_stall_reported | {key for _, _, key in job_stall_found}),
-                         job_overrun_reported=sorted(job_overrun_reported | {key for _, _, key in job_overrun_found}))
-        if changed and not wakes:
-            state["labels_since"] = labels_since
-        if wakes or changed:
-            state["idle_observed"] = observed
-            state["pr_observed"] = pr_observed
-            state["stalled_reported"] = stalled_reported
-            state["command_output"] = command_observed
-            if last_stale_at is not None:
-                state["last_stale_at"] = last_stale_at
-            if last_idle_at is not None:
-                state["last_idle_at"] = last_idle_at
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state, ensure_ascii=False))
-            tmp.replace(path)
+        messages = own[1]() if wakes and own else []
+        with commit_lock() if wakes or changed else nullcontext():
+            if message := moved():
+                print(f"{message}; this watch exits without advancing its state")
+                return moved_exit
+            if wakes:
+                for _, line in sorted([(time_, line) for time_, line, _ in found] + [(time_, line) for time_, line, _ in quiet]):
+                    print(line)
+                if messages:
+                    inbox.show(own[0], messages, sys.stdout, heading=True)
+                print(f"{len(found) + len(quiet)} items ({since} to {polled}). "
+                      "After handling them, start the watch again with the same command.")
+                state.pop("labels_since", None)
+                # A line stamped after the poll stays in the next query window, so it stays seen until the clock passes it.
+                lines = {**seen, **{line: time_ for time_, line, _ in found}}
+                state.update(since=polled, seen={line: time_ for line, time_ in lines.items() if time_ >= polled},
+                             stale=sorted(reported | stale_ids),
+                             idle_reported=sorted(idle_reported | {id_ for _, _, id_ in idle_found}),
+                             design_reported=sorted(design_reported | {id_ for _, _, id_ in design_found}),
+                             unrouted_reported=sorted(unrouted_reported | {id_ for _, _, id_ in unrouted_found}),
+                             waiter_reported=sorted(waiter_reported | {id_ for _, _, id_ in waiter_found}),
+                             role_inbox_reported=sorted(role_inbox_reported | {id_ for _, _, id_ in role_inbox_found}),
+                             wait_reported=sorted(wait_reported | {key for _, _, key in wait_found}),
+                             close_reported=sorted(close_reported | {key for _, _, key in close_found}),
+                             pr_reported=sorted(pr_reported | {key for _, _, key in pr_found}),
+                             job_stall_reported=sorted(job_stall_reported | {key for _, _, key in job_stall_found}),
+                             job_overrun_reported=sorted(job_overrun_reported | {key for _, _, key in job_overrun_found}))
+            if changed and not wakes:
+                state["labels_since"] = labels_since
+            if wakes or changed:
+                state["idle_observed"] = observed
+                state["pr_observed"] = pr_observed
+                state["stalled_reported"] = stalled_reported
+                state["command_output"] = command_observed
+                if last_stale_at is not None:
+                    state["last_stale_at"] = last_stale_at
+                if last_idle_at is not None:
+                    state["last_idle_at"] = last_idle_at
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(state, ensure_ascii=False))
+                tmp.replace(path)
         if wakes:
             return 0
         if messages := nap(min(args.interval, max(0, next_stale - time.monotonic()),

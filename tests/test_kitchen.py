@@ -4261,6 +4261,97 @@ def take_role(tmp_path, monkeypatch, session):
     assert role_main(tmp_path, monkeypatch, "take", "总设计师") == 0
 
 
+def test_role_registry_without_generation_remains_deliverable(tmp_path, monkeypatch):
+    from dkitchen import inbox, roles
+    path = roles.registry("o/r")
+    ding.append_jsonl(path, {"role": "总设计师", "kind": "claude", "id": FIRST, "taken_at": "2025-01-01T00:00:00Z"})
+    take_role(tmp_path, monkeypatch, FIRST)
+    assert ding.main(["send", "--role", "总设计", "legacy"]) == ding.NO_LISTENER_EXIT
+    message, = inbox.pending(FIRST)
+    assert message["generation"] == 0
+    take_role(tmp_path, monkeypatch, SECOND)
+    assert roles.holder("总设计师", "o/r")["generation"] == 1
+    assert not inbox.pending(FIRST)
+
+
+def test_role_generation_survives_retake_and_expires_old_watch(tmp_path, monkeypatch):
+    from dkitchen import roles
+    take_role(tmp_path, monkeypatch, FIRST)
+    check = watch.holder_check(config.load(), "o/r", "总设计")
+    assert check() is None
+    first = roles.holder("总设计师", "o/r")["generation"]
+    take_role(tmp_path, monkeypatch, FIRST)
+    assert check() is None
+    take_role(tmp_path, monkeypatch, SECOND)
+    take_role(tmp_path, monkeypatch, FIRST)
+    assert check() is not None
+    assert roles.holder("总设计师", "o/r")["generation"] == first + 2
+
+
+def test_role_watch_drops_in_flight_batch_after_return_to_same_holder(tmp_path, monkeypatch, capsys):
+    take_role(tmp_path, monkeypatch, FIRST)
+
+    def collect(*args, **kwargs):
+        take_role(tmp_path, monkeypatch, SECOND)
+        take_role(tmp_path, monkeypatch, FIRST)
+        return [(watch.now(), "new batch", True)]
+
+    assert role_watch(tmp_path, monkeypatch, collect=collect) == 3
+    assert "new batch" not in capsys.readouterr().out
+    assert not watch.default_state("o/r", "总设计").exists()
+
+
+def test_codex_handoff_reports_unconfirmed_delivery_without_holding_lock(tmp_path, monkeypatch, capsys):
+    from dkitchen import roles
+    monkeypatch.setenv("CODEX_THREAD_ID", "11111111-2222-4333-8444-555555555555")
+    assert role_main(tmp_path, monkeypatch, "take", "总设计") == 0
+    sent = []
+
+    def deliver(tid, message, path, client_id, **modes):
+        sent.append(client_id)
+        with roles.registry("o/r").open() as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if message.endswith("first"):
+            return {"outcome": "started", "error": None}
+        take_role(tmp_path, monkeypatch, FIRST)
+        return {"outcome": "unknown", "error": "connection lost"}
+
+    monkeypatch.setattr(ding, "deliver_message", deliver)
+    for text in ("first", "second"):
+        assert ding.main(["send", "--role", "总设计", "--socket", "/fake", "--message", text]) == (
+            0 if text == "first" else 1)
+    captured = capsys.readouterr()
+    assert len(sent) == 2
+    assert f"ding delivery {sent[1]}" in captured.out and sent[0] not in captured.out
+
+
+@pytest.mark.parametrize("outcome", ["queued_behind_active", "unknown"])
+def test_codex_role_supersede_waits_for_replacement(tmp_path, monkeypatch, outcome):
+    from dkitchen import roles
+    monkeypatch.setenv("CODEX_THREAD_ID", "11111111-2222-4333-8444-555555555555")
+    assert role_main(tmp_path, monkeypatch, "take", "总设计") == 0
+    assignment = roles.assignment("总设计", config.load())
+    ids, removed = [], []
+
+    def deliver(tid, message, path, client_id, **modes):
+        ids.append(client_id)
+        return {"outcome": "queued_behind_active" if len(ids) == 1 else outcome,
+                "queued_submission_id": f"q{len(ids)}", "error": None}
+
+    def supersede(tid, path, earlier):
+        assert len(ids) == 2
+        removed.extend(earlier)
+        return [{"client_message_id": earlier["q1"], "queued_submission_id": "q1", "deleted": True}]
+
+    monkeypatch.setattr(ding, "deliver_message", deliver)
+    monkeypatch.setattr(ding, "supersede_queued", supersede)
+    args = ["send", "--role", "总设计", "--socket", "/fake", "--from", "test"]
+    assert ding.main([*args, "first"]) == 0
+    assert ding.main([*args, "--supersede", "second"]) == int(outcome == "unknown")
+    assert removed == ([] if outcome == "unknown" else ["q1"])
+    assert ding.unconfirmed_sends(assignment) == (set(ids) if outcome == "unknown" else {ids[1]})
+
+
 def test_watch_from_a_non_holder_refuses_to_start(tmp_path, monkeypatch, capsys):
     take_role(tmp_path, monkeypatch, FIRST)
     as_session(monkeypatch, SECOND)
@@ -4391,19 +4482,66 @@ def test_role_to_without_a_holder_exits_nonzero(tmp_path, monkeypatch, capsys):
     assert "nobody has taken Verifier" in capsys.readouterr().err
 
 
-def test_rule_notify_role_delivers_to_standing_role_and_fails_before_posting_when_missing(ruling, monkeypatch, capsys):
-    agy_id = "44444444-5555-4666-8777-888888888888"
-    assert ruling.run([], "--notify-role", "总编排") == 1
-    assert "nobody has taken 总编排" in capsys.readouterr().err
+@pytest.mark.parametrize("name, error", [("总编排", "nobody has taken 总编排"), ("执行者", "is not a role here")])
+def test_rule_notify_role_fails_before_posting_when_unavailable(ruling, capsys, name, error):
+    assert ruling.run([], "--notify-role", name) == 1
+    assert error in capsys.readouterr().err
     assert ruling.calls == [] and ruling.sends == []
 
+
+def test_rule_notify_role_sends_by_role_after_posting(ruling, monkeypatch, capsys):
+    from dkitchen import inbox
+    agy_id = "44444444-5555-4666-8777-888888888888"
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", agy_id)
     assert ding.main(["role", "take", "总编排"]) == 0
     capsys.readouterr()
 
     assert ruling.run([comment_pages(), (0, URL + "\n")], "--notify-role", "总编排") == 0
     assert len(ruling.calls) == 2
-    assert ruling.sends and ruling.sends[0][1] == f"agy:{agy_id}"
+    message, = inbox.take(agy_id)
+    assert message["role"] == "总编排" and message["text"] == "[from 总设计]\n" + DEFAULT_SEND[-1]
+
+
+@pytest.mark.parametrize("edit_body", [False, True])
+def test_rule_notify_role_follows_handoff_during_post(tree, monkeypatch, capsys, edit_body):
+    from dkitchen import inbox
+
+    monkeypatch.chdir(tree)
+    settings(tree, RULING)
+    (tree / "draft.md").write_text(REPLY, encoding="utf-8")
+    args = ["rule", "42", "draft.md", "--root", str(tree), "--offline", "--notify-role", "总编排"]
+    url = URL
+    responses = [comment_pages(), (0, url)]
+    if edit_body:
+        (tree / "base.md").write_text(BODY, encoding="utf-8")
+        args.extend(["--edit-body", "--base", "base.md"])
+        url = "https://github.com/o/r/issues/42"
+        responses = [(0, BODY), (0, url), (0, REPLY)]
+    gh = fake_call(responses, [])
+
+    def take(session):
+        with monkeypatch.context() as env, contextlib.redirect_stdout(None):
+            as_session(env, session)
+            assert ding.main(["role", "take", "总编排"]) == 0
+
+    def post(config, *command):
+        assert not inbox.pending(FIRST) and not inbox.pending(SECOND)
+        result = gh(config, *command)
+        if command[:2] == ("gh", "issue"):
+            take(SECOND)
+            (tree / ".dkitchen.toml").write_text('repo = "example/other"\n')
+        return result
+
+    take(FIRST)
+    monkeypatch.setattr(rule, "call", post)
+    assert ding.main(args) == 0
+    assert not responses
+    old, new = inbox.pending(FIRST), inbox.pending(SECOND)
+    assert (len(old), len(new)) == (0, 1)
+    assert new[0]["text"] == f"[from 总设计]\n#42 已答复，见票 {url}\n总设计：结论"
+    captured = capsys.readouterr()
+    assert captured.out == url + "\n"
+    assert "no_listener" in captured.err and "Do not resend" in captured.err and FIRST not in captured.err
 
 
 # A kitchen in its own repo, apart from the code repo
@@ -7912,6 +8050,24 @@ def test_tmux_issues_propagates_rate_limit_error(launched_job, kitchen, monkeypa
     with pytest.raises(github.RateLimitError) as post_lookup:
         watch.tmux_issues(pane, config.Config(root=kitchen), "o/r")
     assert post_lookup.value.resource == "core" and post_lookup.value.reset_at == reset_at
+
+
+def test_background_watch_cannot_create_initial_state_after_handoff(tmp_path, monkeypatch):
+    from dkitchen import roles
+    monkeypatch.setattr(config, "load", lambda: config.Config(root=tmp_path, repo="o/r"))
+    monkeypatch.setattr(watch.inbox, "current_session", lambda: ("codex", FIRST))
+    current = {"kind": "codex", "id": FIRST, "generation": 1}
+    monkeypatch.setattr(roles, "holder", lambda *a: current)
+
+    def handoff():
+        current.update(id=SECOND, generation=2)
+        return "2026-01-02T00:00:00Z"
+
+    monkeypatch.setattr(watch, "now", handoff)
+    state = tmp_path / "watch.json"
+    assert ding.main(["watch", "--background", "--watch-worker", "--for", "Designer",
+                      "--state", str(state), "--since", "2026-01-01T00:00:00Z"]) == watch.ROLE_MOVED
+    assert not state.exists()
 
 
 @pytest.mark.parametrize("first", [True, False])

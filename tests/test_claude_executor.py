@@ -3,10 +3,11 @@
 import fcntl
 import json
 import os
-from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -844,13 +845,194 @@ def test_watch_leaves_the_inbox_to_a_separate_waiter(tmp_path, monkeypatch, wait
     assert len(inbox.pending(AGY_ID)) == 1
 
 
+@pytest.fixture
+def claude_designer(tmp_path, monkeypatch):
+    (tmp_path / ".dkitchen.toml").write_text(
+        'repo = "example/isolated-fixture"\n[roles.aliases]\nDesigner = ["Design"]\n')
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+
+
+@pytest.mark.parametrize("holders,changes", [((CLAUDE_ID, AGY_ID), 1), ((AGY_ID, CLAUDE_ID), 2)], ids=["AAB", "ABA"])
+def test_send_role_rejects_stale_intent(claude_designer, holders, changes, monkeypatch, capsys):
+    identities = {CLAUDE_ID: {"CLAUDE_CODE_HOST_SESSION_ID": CLAUDE_ID},
+                  AGY_ID: {"ANTIGRAVITY_CONVERSATION_ID": AGY_ID}}
+    append = ding.append_jsonl
+
+    def take_after_intent(path, event):
+        append(path, event)
+        if event.get("event") == "send_intent":
+            for holder in holders:
+                env = {**os.environ, **identities[holder], "PYTHONPATH": str(Path(ding.__file__).parents[1])}
+                result = subprocess.run([sys.executable, "-m", "dkitchen.ding", "role", "take", "Designer"],
+                                        env=env, check=False, capture_output=True, text=True, timeout=10)
+                assert result.returncode == 0, result.stderr
+                assert event["client_message_id"] not in result.stdout
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ding, "append_jsonl", take_after_intent)
+        code = ding.main(["send", "--role", "Design", "--allow-no-listener", "--message", "late"])
+    assert [[event["text"] for event in inbox.events(inbox.paths(session)[0]) if event["event"] == "message"]
+            for session in (CLAUDE_ID, AGY_ID)] == [[], []]
+    assert code == 1 and "not delivered" in capsys.readouterr().err
+    intent, result = inbox.events(ding.run_registry().with_name("sent.jsonl"))
+    assert (intent["event"], result["event"], result["outcome"]) == ("send_intent", "send_result", "failed")
+    assert intent["client_message_id"] == result["client_message_id"]
+    assert intent["thread_id"] == f"claude:{CLAUDE_ID}"
+    assert (intent["repo"], intent["role"]) == ("example/isolated-fixture", "Designer")
+    assert result["generation"] == intent["generation"]
+    assert ding.main(["send", "--role", "Designer", "--allow-no-listener", "--message", "fresh"]) == 0
+    fresh, = inbox.take(holders[-1])
+    assert fresh["text"] == "fresh" and fresh["generation"] == intent["generation"] + changes
+
+
+@pytest.mark.parametrize("also_verifier", [False, True], ids=["direct", "multi-role"])
+def test_role_take_hands_over_only_its_own_mail(claude_designer, also_verifier, monkeypatch, capsys):
+    if also_verifier:
+        monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+        assert ding.main(["role", "take", "Verifier"]) == 0
+        monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+        assert ding.main(["send", "--role", "Verifier", "--message", "verify"]) == ding.NO_LISTENER_EXIT
+    assert ding.main(["send", f"claude:{CLAUDE_ID}", "--message", "private"]) == ding.NO_LISTENER_EXIT
+    assert ding.main(["send", "--role", "Design", "--message", "design brief"]) == ding.NO_LISTENER_EXIT
+    brief = inbox.pending(CLAUDE_ID)[-1]
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    capsys.readouterr()
+    assert ding.main(["role", "take", "Designer"]) == 0
+    out = capsys.readouterr().out
+    assert out.count(brief["id"]) == out.count("design brief") == 1
+    assert "private" not in out and "verify" not in out
+    assert (brief["repo"], brief["role"]) == ("example/isolated-fixture", "Designer")
+    assert ding.main(["role", "take", "Designer"]) == 0
+    assert brief["id"] not in capsys.readouterr().out and inbox.pending(AGY_ID) == []
+    expected = ["verify", "private"] if also_verifier else ["private"]
+    assert [message["text"] for message in inbox.take(CLAUDE_ID)] == expected
+
+
+def test_role_run_notifies_the_holder_at_task_exit(claude_designer, monkeypatch, tmp_path):
+    def finish(command, env):
+        monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+        assert ding.main(["role", "take", "Designer"]) == 0
+        (tmp_path / ".dkitchen.toml").write_text('repo = "example/other"\n')
+        return 0, None
+
+    monkeypatch.setattr(ding, "task_exit_code", finish)
+    record = tmp_path / "run.jsonl"
+    assert ding.main(["run", "--role", "Design", "--message", "done", "--record", str(record), "--", "true"]) == 0
+    assert not inbox.pending(CLAUDE_ID)
+    message, = inbox.take(AGY_ID)
+    task, wake = inbox.events(record)
+    assert task["thread_id"] == wake["thread_id"] == f"claude:{CLAUDE_ID}"
+    assert wake["delivery_thread_id"] == f"agy:{AGY_ID}"
+    assert message["id"] == wake["message_id"] == wake["client_message_id"] == task["client_message_id"]
+    assert message["role"] == "Designer" and message["text"] == "done"
+
+
+def test_role_run_keeps_child_exit_if_notification_log_fails(claude_designer, monkeypatch, tmp_path):
+    def unavailable():
+        raise OSError("cannot open sent log")
+
+    monkeypatch.setattr(ding, "sent_log", unavailable)
+    record = tmp_path / "run.jsonl"
+    assert ding.main(["run", "--role", "Design", "--message", "done", "--record", str(record), "--",
+                      sys.executable, "-c", "raise SystemExit(6)"]) == 6
+    task, wake = inbox.events(record)
+    assert task["exit_code"] == 6
+    assert wake["outcome"] == "failed" and "cannot open sent log" in wake["error"]
+
+
+def test_role_supersede_and_take_respect_repository_and_direct_address(claude_designer, monkeypatch, capsys):
+    from dkitchen import config
+    original = config.load()
+    other = config.Config(root=original.root, repo="example/other")
+    with monkeypatch.context() as env:
+        env.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+        env.setattr(config, "load", lambda: other)
+        assert ding.main(["role", "take", "Designer"]) == 0
+        assert ding.main(["send", "--role", "Designer", "--from", "test", "other"]) == ding.NO_LISTENER_EXIT
+    assert ding.main(["send", f"claude:{CLAUDE_ID}", "--from", "test", "private"]) == ding.NO_LISTENER_EXIT
+    for text in ("early", "latest"):
+        assert ding.main(["send", "--role", "Design", "--from", "test", "--supersede", text]) == ding.NO_LISTENER_EXIT
+    assert [m["text"].splitlines()[-1] for m in inbox.pending(CLAUDE_ID)] == ["other", "private", "latest"]
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    capsys.readouterr()
+    assert ding.main(["role", "take", "Designer"]) == 0
+    assert "latest" in capsys.readouterr().out
+    assert [m["text"].splitlines()[-1] for m in inbox.take(CLAUDE_ID)] == ["other", "private"]
+
+
+def test_handoff_and_waiter_do_not_print_the_same_message(claude_designer, monkeypatch, capsys):
+    assert ding.main(["send", "--role", "Designer", "--message", "only once"]) == ding.NO_LISTENER_EXIT
+    with inbox.listening(CLAUDE_ID) as poll:
+        messages = poll()
+        assert len(messages) == 1
+        monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+        assert ding.main(["role", "take", "Designer"]) == 0
+        inbox.show(CLAUDE_ID, messages, sys.stdout)
+    assert capsys.readouterr().out.count("only once") == 1
+
+
+@pytest.mark.parametrize("role, verifier", [("Verifier", "native-verifier"), ("Verifier", CLAUDE_ID),
+                                           ("Designer", CLAUDE_ID)])
+def test_slow_role_handoff_does_not_block_delivery(claude_designer, monkeypatch, capsys, role, verifier):
+    sent = False
+
+    def send_while_paused():
+        nonlocal sent
+        if sent:
+            return
+        sent = True
+        result = subprocess.run([sys.executable, "-m", "dkitchen.ding", "send", "--role", role, "next message"],
+                                capture_output=True, text=True, timeout=5, check=False,
+                                env={**os.environ, "PYTHONPATH": str(Path(ding.__file__).parents[1])})
+        assert result.returncode == ding.NO_LISTENER_EXIT, result.stderr
+
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", verifier)
+    assert ding.main(["role", "take", "Verifier"]) == 0
+    monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
+    assert ding.main(["send", "--role", "Designer", "large brief"]) == ding.NO_LISTENER_EXIT
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.stdout, "flush", send_while_paused)
+        assert ding.main(["role", "take", "Designer"]) == 0
+    out = capsys.readouterr().out
+    assert sent and out.count("large brief") == 1
+    assert out.count("next message") == int(role == "Designer")
+    assert len(inbox.take(verifier)) == int(role == "Verifier")
+    assert not inbox.pending(CLAUDE_ID)
+
+
+def test_role_handoff_can_retry_after_output_failure(claude_designer, monkeypatch, capsys):
+    from dkitchen import config, roles
+    assert ding.main(["send", "--role", "Designer", "retry me"]) == ding.NO_LISTENER_EXIT
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.stdout, "flush", lambda: (_ for _ in ()).throw(BrokenPipeError()))
+        with pytest.raises(BrokenPipeError):
+            roles.take("Designer", config.load())
+    assert roles.target("Designer", config.load()) == f"claude:{CLAUDE_ID}"
+    capsys.readouterr()
+    assert ding.main(["role", "take", "Designer"]) == 0
+    assert "retry me" in capsys.readouterr().out
+    assert inbox.pending(CLAUDE_ID) == []
+
+
+def legacy_message(session_id, text):
+    path = inbox.paths(session_id)[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"event": "message", "id": "old", "sender": "Orchestrator",
+                                "text": text, "time_ns": 1}) + "\n")
+
+
 def test_role_take_hands_over_unread_messages(tmp_path, monkeypatch, capsys):
     from dkitchen import config
     loaded = config.Config(root=tmp_path, repo="example/project")
     monkeypatch.setattr(config, "load", lambda *args: loaded)
     monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
     assert ding.main(["role", "take", "Designer"]) == 0
-    inbox.deliver(CLAUDE_ID, "[from Orchestrator]\nsent before the handover", "Orchestrator")
+    legacy_message(CLAUDE_ID, "sent before the handover")
     monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
     capsys.readouterr()
@@ -867,7 +1049,7 @@ def test_role_take_keeps_the_inbox_of_a_holder_with_another_role(tmp_path, monke
     monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
     assert ding.main(["role", "take", "Designer"]) == 0
     assert ding.main(["role", "take", "Verifier"]) == 0
-    inbox.deliver(CLAUDE_ID, "for the verifier", "Orchestrator")
+    legacy_message(CLAUDE_ID, "for the verifier")
     monkeypatch.delenv("CLAUDE_CODE_HOST_SESSION_ID")
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
     assert ding.main(["role", "take", "Designer"]) == 0
@@ -884,7 +1066,9 @@ def test_orchestrator_watch_reports_a_role_that_leaves_messages_unread(tmp_path,
     monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
     monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
     assert ding.main(["role", "take", "Orchestrator"]) == 0
-    message_id = inbox.deliver(AGY_ID, "old", "Orchestrator")["message_id"]
+    inbox.deliver(AGY_ID, "private", "Orchestrator")
+    assert ding.main(["send", "--role", "Designer", "old"]) == ding.NO_LISTENER_EXIT
+    message_id = inbox.pending(AGY_ID)[-1]["id"]
     inbox.deliver(CLAUDE_ID, "the orchestrator's own inbox is not checked", "Designer")
     assert watch.unread_roles(loaded, "example/project", set()) == []  # not yet past the threshold
     real_time_ns = time.time_ns
