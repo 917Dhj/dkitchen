@@ -132,13 +132,8 @@ def _ancestor_kind(candidates: set[str], *, pid: int | None = None, proc: Path |
     return None
 
 
-def current_session(environ: dict | None = None) -> tuple[str, str] | None:
-    """The calling session as (kind, id): ("codex", thread id), ("claude", session id), or ("agy", conversation id)."""
-    from_os = environ is None
-    environ = os.environ if from_os else environ
-    from dkitchen import orca
-    if orca.in_orca(environ):
-        return None
+def provider_sessions(environ) -> dict[str, str]:
+    """Provider IDs may sign a verified Worker's comment without changing its routing."""
     found: dict[str, str] = {}
     try:
         found["codex"] = str(UUID(environ.get("CODEX_THREAD_ID", "")))
@@ -153,6 +148,17 @@ def current_session(environ: dict | None = None) -> tuple[str, str] | None:
         found["agy"] = str(UUID(environ.get("ANTIGRAVITY_CONVERSATION_ID", "")))
     except ValueError:
         pass
+    return found
+
+
+def current_session(environ: dict | None = None) -> tuple[str, str] | None:
+    """The calling session as (kind, id): ("codex", thread id), ("claude", session id), or ("agy", conversation id)."""
+    from_os = environ is None
+    environ = os.environ if from_os else environ
+    from dkitchen import orca
+    if orca.in_orca(environ):
+        return None
+    found = provider_sessions(environ)
     if not found:
         return None
     if len(found) > 1 and from_os:

@@ -1962,3 +1962,193 @@ def test_orca_alias_handoff_uses_the_existing_native_cursor(orca_bot):
     assert watch.target(options, cfg, cfg.repo) == (name, old)
     options.state = old.with_name("custom.json")
     assert watch.target(options, cfg, cfg.repo)[1] == options.state
+
+
+@pytest.fixture
+def orca_executor_cli(monkeypatch):
+    from dkitchen import orca
+
+    session = "local-chat"
+    cwd = Path.cwd()
+    tree = {"repoId": "repo", "id": f"repo::{cwd}", "path": str(cwd), "hostId": "local", "instanceId": "checkout",
+            "isMainWorktree": False, "isArchived": False, "isBare": False}
+    handle = f"structured-agent-session-{session}"
+    place = {"kind": "chat", "orcaSessionId": session, "agent": "codex", "worktreeId": tree["id"],
+             "hostId": "local", "state": "working", "paneKey": f"{handle}:pane"}
+    show = {"kind": "chat", "orcaSessionId": session, "places": [place]}
+    caller = {"live": True, "orcaSessionId": f"orca_session_id:{session}"}
+    receipt = {"v": 1, "kind": "chat", "orcaSessionId": session, "requestId": TRANSCRIPT_ID,
+               "chat": {"sessionId": session, "operationId": "message-1"}, "delivery": "admitted_queued"}
+    sent = {"status": "accepted", "receipt": receipt}
+    wait = {"orcaSessionId": session, "requestId": TRANSCRIPT_ID, "status": "timed_out"}
+    bots = []
+    results = {"worktree": {"worktree": tree}, "bot": {"bots": bots}, "show": show,
+               "status": {"target": {"kind": "local"}, "runtime": {"reachable": True, "runtimeId": "runtime"},
+                          "caller": caller},
+               "send": sent, "wait": wait}
+    calls, errors = [], {}
+
+    def cli(argv, **kwargs):
+        assert argv[0] == "orca" and argv[-3:] == ["--environment", "local", "--json"]
+        assert kwargs["stdin"] == kwargs["stderr"] == subprocess.DEVNULL and kwargs["timeout"] > 0
+        args = argv[1:-3]
+        calls.append(args)
+        action = args[1] if args[0] == "agent" else args[0]
+        if action == "worktree":
+            assert args == ["worktree", "show", "--worktree", f"path:{cwd}"]
+        reply = {"ok": True, "_meta": {"runtimeId": "runtime"}, "result": results[action]}
+        code = 2 if action == "wait" and wait["status"] == "timed_out" else 0
+        if action in errors:
+            reply = {"ok": False, "error": errors[action]}
+            code = 1
+        return subprocess.CompletedProcess(argv, code, json.dumps(reply))
+
+    monkeypatch.setattr(subprocess, "run", cli)
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", session)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    binding = {**orca.executor_worktree(cwd), "session_id": session, "operation_id": "1700000000000-" + "a" * 32,
+               "repo": "example/kitchen", "ticket": 42, "client_message_id": THREAD_ID, "phase": "sending"}
+    return SimpleNamespace(binding=binding, tree=tree, show=show, place=place, caller=caller, bots=bots,
+                           sent=sent, wait=wait, calls=calls, errors=errors, session=session)
+
+
+@pytest.fixture
+def claimed_chat(orca_executor_cli):
+    from dkitchen import orca
+
+    f = orca_executor_cli
+    f.row = orca.executor_binding("example/kitchen", 42, THREAD_ID, f.binding)
+    ding.save_dispatch(orca.executor_path(THREAD_ID), f.row)
+    return f
+
+
+def test_orca_executor_claimed_chat_queue_and_wait_are_separate(claimed_chat):
+    from dkitchen import orca
+
+    f = claimed_chat
+    row = f.row
+    assert orca.executor_address(THREAD_ID) == row
+    assert orca.send_executor(row, "first") == {"message_id": "message-1", "request_id": TRANSCRIPT_ID}
+    assert f.calls[-1] == ["agent", "send", f.session, "--text", "first"]
+    assert orca.wait_executor(row, TRANSCRIPT_ID)["state"] == "timed_out"
+    orca.send_executor(row, "--now")
+    assert f.calls[-1] == ["agent", "send", f.session, "--text=--now"]
+    f.wait.update(status="done", outcome="success")
+    assert orca.wait_executor(row, TRANSCRIPT_ID)["outcome"] == "success"
+    assert f.calls[-1] == ["agent", "wait", TRANSCRIPT_ID, "--timeout", "1"]
+    f.show["places"].clear()
+    with pytest.raises(orca.ExecutorError, match="read-only"):
+        orca.send_executor(row, "refuse missing place")
+    assert sum(call[:2] == ["agent", "send"] for call in f.calls) == 2
+
+
+@pytest.mark.parametrize("change", [{"isMainWorktree": True}, {"hostId": "remote"}, {"instanceId": "other"},
+                                    {"isBare": True}, {"isArchived": True}, {"id": "folder::/same/path::workspace:1"}])
+def test_orca_executor_rechecks_chat_checkout_before_sending(claimed_chat, change):
+    from dkitchen import orca
+
+    f = claimed_chat
+    f.calls.clear()
+    f.tree.update(change)
+    with pytest.raises(orca.ExecutorError):
+        orca.send_executor(f.row, "do not send")
+    assert f.calls and all(args[0] == "worktree" for args in f.calls)
+
+
+@pytest.mark.parametrize("fault", ["unbound", "worker", "read-only", "pending", "released", "changed"])
+def test_orca_executor_requires_current_claimed_chat_for_agent_send(claimed_chat, fault):
+    from dkitchen import orca
+
+    f = claimed_chat
+    row = f.row.copy()
+    if fault == "unbound":
+        row = f.binding
+    elif fault == "changed":
+        row["session_id"] = "other"
+    else:
+        if fault == "read-only":
+            del row["instance_id"]
+        elif fault == "worker":
+            row["dispatch_id"] = "ctx_worker"
+        else:
+            row[fault] = True
+        ding.save_dispatch(orca.executor_path(THREAD_ID), row)
+    with pytest.raises(orca.ExecutorError):
+        orca.send_executor(row, "do not send")
+    if fault == "worker":
+        with pytest.raises(orca.ExecutorError):
+            orca.wait_executor(row, TRANSCRIPT_ID)
+    assert all(args[:2] not in (["agent", "send"], ["agent", "wait"]) for args in f.calls)
+
+
+@pytest.mark.parametrize("fault", ["bot", "caller", "thread", "env", "moved", "agent", "cleared", "blank"])
+def test_orca_executor_claim_requires_an_independent_matching_caller(orca_executor_cli, monkeypatch, fault):
+    from dkitchen import orca
+
+    f = orca_executor_cli
+    if fault == "blank":
+        f.show["places"].clear()
+    elif fault == "bot":
+        f.bots.append({"self": True})
+    elif fault == "caller":
+        f.caller.update(orcaSessionId="orca_session_id:other")
+    elif fault == "env":
+        monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "wrong")
+    elif fault == "thread":
+        monkeypatch.setenv("CODEX_THREAD_ID", TRANSCRIPT_ID)
+    elif fault == "moved":
+        monkeypatch.chdir(Path.cwd().parent)
+    elif fault == "cleared":
+        f.place.update(paneKey="structured-agent-session-other:pane")
+    else:
+        f.place.update(agent="agy")
+    with pytest.raises(orca.ExecutorError):
+        orca.executor_binding("example/kitchen", 42, THREAD_ID, f.binding)
+
+
+def test_orca_executor_old_unconfirmed_chat_send_can_be_reconciled_without_resending(orca_executor_cli, tmp_path):
+    f = orca_executor_cli
+    path = ding.dispatch_path("example/kitchen", 42)
+    ding.save_dispatch(path, dict(f.binding, phase="unconfirmed", request_id=TRANSCRIPT_ID))
+    receipt = {"orca_binding": f.binding, "request_id": TRANSCRIPT_ID,
+               "client_message_id": f.binding["client_message_id"]}
+    record = tmp_path / "sent.jsonl"
+    assert ding.executor_result(receipt, record)["state"] == "timed_out"
+    assert ding.dispatch_record("example/kitchen", 42)["phase"] == "unconfirmed"
+    f.wait.update(status="done", outcome="success")
+    assert ding.executor_result(receipt, record)["outcome"] == "success"
+    assert ding.dispatch_record("example/kitchen", 42)["phase"] == "sent"
+    assert [args[1] for args in f.calls if args[0] == "agent"] == ["wait", "wait"]
+
+
+def test_orca_executor_checks_unknown_send_only_with_its_original_receipt(claimed_chat):
+    from dkitchen import orca
+
+    f = claimed_chat
+    f.errors["send"] = {"message": "private", "data": {"orchestrationRequestId": TRANSCRIPT_ID}}
+    with pytest.raises(orca.ExecutorError) as exc:
+        orca.send_executor(f.row, "private")
+    assert exc.value.request_id == TRANSCRIPT_ID and "private" not in str(exc.value)
+    f.wait.update(status="done", outcome="success", requestId=THREAD_ID)
+    with pytest.raises(orca.ExecutorError):
+        orca.wait_executor(f.row, exc.value.request_id)
+    f.wait.update(requestId=TRANSCRIPT_ID, orcaSessionId="other")
+    with pytest.raises(orca.ExecutorError):
+        orca.wait_executor(f.row, TRANSCRIPT_ID)
+    assert sum(call[:2] == ["agent", "send"] for call in f.calls) == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"kind": "terminal"}, {"orcaSessionId": "other"}, {"requestId": "--now"}, {"delivery": "unknown"},
+    {"chat": {"sessionId": "other", "operationId": "message-1"}}, {"chat": {"sessionId": "local-chat"}},
+])
+def test_orca_executor_rejects_misaddressed_or_unidentified_send_receipts(claimed_chat, change):
+    from dkitchen import orca
+
+    f = claimed_chat
+    f.sent["receipt"].update(change)
+    with pytest.raises(orca.ExecutorError) as exc:
+        orca.send_executor(f.row, "private text")
+    assert "private text" not in str(exc.value)
+    assert sum(call[:2] == ["agent", "send"] for call in f.calls) == 1
+    assert not any(call[:2] == ["agent", "wait"] for call in f.calls)

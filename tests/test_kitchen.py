@@ -1850,7 +1850,7 @@ def test_rule_posts_and_prints_only_the_url(ruling, capsys):
     assert ruling.sends == []
 
 
-DEFAULT_SEND = ["send", "#42", "--from", "总设计", "--message", f"#42 已答复，见票 {URL}\n总设计：结论"]
+DEFAULT_SEND = ["send", "o/r#42", "--from", "总设计", "--message", f"#42 已答复，见票 {URL}\n总设计：结论"]
 
 
 def test_an_actionable_ruling_tells_the_ticket_executor_after_posting(ruling, capsys):
@@ -1919,7 +1919,7 @@ def test_rule_accepts_each_type(ruling, capsys):
 def test_notify_types_choose_which_rulings_tell_the_executor(ruling, tmp_path, capsys, setting, kind, sends):
     (tmp_path / config.FILE).write_text(RULING + setting + "\n", encoding="utf-8")
     assert ruling.run([comment_pages("用户：问"), (0, URL)], text=f"总设计：结论\n类型：{kind}\n") == 0
-    assert len(ruling.sends) == sends and all(send[1] == "#42" for send in ruling.sends)
+    assert len(ruling.sends) == sends and all(send[1] == "o/r#42" for send in ruling.sends)
 
 
 def test_rule_stops_on_a_wrong_reference_and_posts_nothing(ruling, capsys):
@@ -1962,7 +1962,8 @@ def test_rule_reports_a_failed_notification_but_keeps_the_comment(ruling, capsys
     captured = capsys.readouterr()
     assert captured.out == URL + "\n"
     assert "the comment stays" in captured.err and "failed" in captured.err
-    assert ruling.sends == [["send", "#42", "--from", "总设计", "--message", f"#42 已答复，见票 {URL}\n总设计：结论"]]
+    assert "ding delivery ID" in captured.err and "Do not repost" in captured.err
+    assert ruling.sends == [DEFAULT_SEND]
     assert [call[:3] for call in ruling.calls] == [("gh", "api", "--paginate"), ("gh", "issue", "comment")]
 
 
@@ -2005,7 +2006,7 @@ def test_edit_body_tells_only_an_explicit_notify(ruling, tmp_path, capsys):
     base = tmp_path / "base.md"
     base.write_text(BODY, encoding="utf-8")
     new = REPLY
-    for options, sends in ((["--no-notify"], []), (["--notify", "#42"], ["#42"])):
+    for options, sends in ((["--no-notify"], []), (["--notify", "#42"], ["o/r#42"])):
         ruling.sends.clear()
         responses = [(0, BODY), (0, "https://github.com/o/r/issues/42\n"), (0, new)]
         assert ruling.run(responses, "--edit-body", "--base", str(base), *options, text=new) == 0
@@ -2711,7 +2712,7 @@ def test_rule_notify_preserves_the_complete_178_character_first_line(ruling, tmp
     expected = template.format(ticket=42, first_line=first, url=URL)
     if "{first_line}" not in template:
         expected += "\n" + first
-    assert ruling.sends == [["send", "#42", "--from", "总设计", "--message", expected]]
+    assert ruling.sends == [["send", "o/r#42", "--from", "总设计", "--message", expected]]
 
 
 def test_rule_first_line_is_complete_stripped_and_skips_empty_lines():
@@ -4093,7 +4094,7 @@ def test_a_passing_stage_verdict_is_posted_and_told_to_the_executor(verdict, cap
     posted = verdict.calls[1]
     assert posted[:6] == ("gh", "issue", "comment", "42", "--repo", "o/r")
     assert posted[7] == "Verifier: first batch matches the gates\nVerdict: pass\n\n| gate | ok |\n"
-    assert verdict.sends == [["send", "#42", "--from", "Verifier", "--message",
+    assert verdict.sends == [["send", "o/r#42", "--from", "Verifier", "--message",
                               f"#42 Verdict: pass, see the ticket {STAGE_URL}\nVerifier: first batch matches the gates"]]
 
 
@@ -4147,6 +4148,107 @@ def test_a_stage_verdict_notification_outcome(verdict, capsys, code, exit_code, 
     assert verdict.run("pass", [issue(""), (0, STAGE_URL)]) == exit_code
     captured = capsys.readouterr()
     assert captured.out == STAGE_URL + "\n" and all(word in captured.err for word in words)
+
+
+@pytest.fixture
+def orca_notifications(tmp_path, monkeypatch):
+    from dkitchen import orca, verdict
+
+    monkeypatch.chdir(tmp_path)
+    settings(tmp_path, 'repo = "o/r"')
+    binding = {"repo": "o/r", "ticket": 42, "thread_id": THREAD, "host": orca.local_host(), "runtime_id": "test",
+               "session_id": "local-chat", "worktree_id": f"project::{tmp_path}", "released": False, "pending": False}
+    path = orca.executor_path(THREAD)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(binding))
+    calls, addresses, sends, waits = [], [], [], []
+    monkeypatch.setattr(rule, "call", fake_call([comment_pages(), (0, URL)], calls))
+    monkeypatch.setattr(verdict, "call", fake_call([issue(""), (0, STAGE_URL)], calls))
+    monkeypatch.setattr(orchestrate, "call", fake_call([(0, URL), (0, URL)], calls))
+    monkeypatch.setattr(ding, "gh_json", lambda argv: {"body": ""})
+
+    def owners(resource):
+        assert resource.startswith("repos/o/r/issues/")
+        if "/43/" in resource:
+            return [{"body": "Claude owner: native-executor"}]
+        return [{"body": f"Codex owner: {THREAD}\nCodex session: {THREAD}\nOrca executor: {THREAD}"}]
+
+    def address(thread):
+        assert thread == THREAD
+        addresses.append(thread)
+        return binding
+
+    def send(row, message):
+        assert row == binding
+        sends.append(message)
+        return {"request_id": f"request-{len(sends)}", "message_id": f"message-{len(sends)}"}
+
+    def wait(row, request):
+        assert row == binding
+        waits.append(request)
+        return {"request_id": request, "state": "timed_out", "outcome": None}
+
+    monkeypatch.setattr(ding, "gh_records", owners)
+    monkeypatch.setattr(ding, "socket_for_thread", lambda *a: pytest.fail("unexpected App Server lookup"))
+    monkeypatch.setattr(orca, "executor_address", address)
+    monkeypatch.setattr(orca, "send_executor", send)
+    monkeypatch.setattr(orca, "wait_executor", wait)
+    return SimpleNamespace(calls=calls, addresses=addresses, sends=sends, waits=waits)
+
+
+def test_orca_notifications_pin_the_ticket_and_keep_distinct_pending_receipts(orca_notifications, tmp_path):
+    from dkitchen import inbox
+
+    f = orca_notifications
+    draft = tmp_path / "draft.md"
+    draft.write_text("Designer: proceed\nType: actionable\n")
+    settings(tmp_path, 'repo = "o/other"')
+    assert ding.main(["rule", "42", str(draft), "--repo", "o/r", "--offline", "--root", str(tmp_path)]) == 0
+    settings(tmp_path, 'repo = "o/r"')
+    draft.write_text(VERDICT)
+    assert ding.main(["review", "--ticket", "42", "pass", "--body-file", str(draft)]) == 0
+    assert ding.main(["relay", "42", "--queue", "--message", "stage 2"]) == 0
+    assert [text.splitlines()[0] for text in f.sends] == ["[from Designer]", "[from Verifier]", "[from Orchestrator]"]
+    assert URL in f.sends[0] and STAGE_URL in f.sends[1] and f.sends[2].endswith("Orchestrator: stage 2")
+    assert len([call for call in f.calls if call[:3] == ("gh", "issue", "comment")]) == 3
+    results = [event for event in inbox.events(ding.sent_log()) if event["event"] == "send_result"]
+    assert len({event["client_message_id"] for event in results}) == 3
+    assert [event["message_id"] for event in results] == ["message-1", "message-2", "message-3"]
+    assert [event["request_id"] for event in results] == f.waits == ["request-1", "request-2", "request-3"]
+    assert all(e["outcome"] == "accepted" and e["wait_state"] == "timed_out" for e in results)
+    assert ding.main(["relay", "43", "--queue", "--message", "native only"]) == 0
+    assert inbox.take("native-executor")[0]["text"].endswith("Orchestrator: native only")
+    assert len(f.sends) == len(f.waits) == 3
+
+
+@pytest.mark.parametrize("mode", [[], ["--interrupt"], ["--queue", "--interrupt"], ["--queue", "--to", "claude:other"]])
+def test_orca_relay_requires_queue_before_contact_or_comment(orca_notifications, mode, capsys):
+    f = orca_notifications
+    assert ding.main(["relay", "42", "--message", "keep old messages", *mode]) == 1
+    assert "relay --queue" in capsys.readouterr().err
+    assert not f.addresses and not f.sends and not f.waits and not f.calls
+    assert ding.main(["relay", "42", "--message", "keep old messages", "--queue"]) == 0
+    assert len(f.sends) == len(f.waits) == len(f.calls) == 1
+
+
+def test_orca_verdict_without_delivery_confirmation_keeps_one_comment(orca_notifications, tmp_path, monkeypatch, capsys):
+    from dkitchen import orca
+
+    f = orca_notifications
+    draft = tmp_path / "verdict.md"
+    draft.write_text(VERDICT)
+
+    def lose_receipt(row, message):
+        f.sends.append(message)
+        raise orca.ExecutorError("lost response")
+
+    monkeypatch.setattr(orca, "send_executor", lose_receipt)
+    assert ding.main(["review", "--ticket", "42", "pass", "--body-file", str(draft)]) == 1
+    output = capsys.readouterr()
+    assert output.out == STAGE_URL + "\n"
+    assert "Do not repost" in output.err and "ding delivery ID" in output.err
+    assert len(f.sends) == 1 and not f.waits
+    assert [call[:3] for call in f.calls] == [("gh", "api", "repos/o/r/issues/42"), ("gh", "issue", "comment")]
 
 
 @pytest.mark.parametrize("argv", [

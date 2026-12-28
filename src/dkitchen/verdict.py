@@ -96,4 +96,4 @@ def review_ticket(args, config: Config, reviewed: str | None = None) -> int:
     message = template.format(ticket=ticket, url=url, verdict=line, first_line=rule.first_line(draft))
     if "{first_line}" not in template:
         message += "\n" + rule.first_line(draft)
-    return rule.deliver(f"#{ticket}", config.roles.verifier, message, url)
+    return rule.deliver(f"#{ticket}", config.roles.verifier, message, url, repo=repo)
