@@ -56,6 +56,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
 
     [executor]
     default = "codex"                    # `ding new` dispatches to this kind: "codex", "claude", or "agy"; --executor overrides
+    via = "auto"                         # auto follows the calling role, or pin "native" or "orca". --via overrides.
     agy_model = ""                       # optional model ID for `agy` executors (e.g. "gemini-4-neon-high")
     agy_project = ""                     # optional Antigravity Desktop projectId (default: $ANTIGRAVITY_PROJECT_ID)
     agy_fallback = "tmux"                # outside Antigravity Desktop SSH: "tmux" (auto launch agy CLI) or "print"
@@ -260,9 +261,11 @@ class Executor:
     agy_model: str = ""
     agy_project: str = ""
     agy_fallback: str = "tmux"
+    via: str = "auto"
 
 
 EXECUTOR_KINDS = ("codex", "claude", "agy")
+EXECUTOR_ROUTES = ("auto", "native", "orca")
 AGY_FALLBACKS = ("tmux", "print")
 
 
@@ -636,6 +639,9 @@ def section(cls, values: object, name: str):
         elif key == "default" and cls is Executor:
             if value not in EXECUTOR_KINDS:
                 raise ValueError(f"{FILE}: [executor] default must be one of: {', '.join(EXECUTOR_KINDS)}")
+        elif key == "via" and cls is Executor:
+            if value not in EXECUTOR_ROUTES:
+                raise ValueError(f"{FILE}: [executor] via must be one of: {', '.join(EXECUTOR_ROUTES)}")
         elif key == "agy_fallback" and cls is Executor:
             if value not in AGY_FALLBACKS:
                 raise ValueError(f"{FILE}: [executor] agy_fallback must be one of: {', '.join(AGY_FALLBACKS)}")
