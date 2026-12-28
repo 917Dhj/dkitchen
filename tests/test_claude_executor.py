@@ -1326,6 +1326,7 @@ def test_new_executor_agy_fallbacks_tmux_and_print(tmp_path, monkeypatch, capsys
     tmux_cmd = launched[-1]
     assert tmux_cmd[:6] == ["/usr/bin/tmux", "new-session", "-d", "-s", "ding-agy-issue57", "-c"]
     assert "unset CLAUDE_CODE_HOST_SESSION_ID" in " ".join(tmux_cmd)
+    assert "ORCA_AGENT_SESSION_ID ORCA_STRUCTURED_SESSION" in " ".join(tmux_cmd)
     assert "ANTIGRAVITY_CONVERSATION_ID" in " ".join(tmux_cmd)
     assert "--mode" in tmux_cmd and "auto" in tmux_cmd and "--dangerously-skip-permissions" in tmux_cmd
     assert "--model" in tmux_cmd and "gemini-4-neon-high" in tmux_cmd
@@ -1545,3 +1546,332 @@ def test_by_transcript_prechecks_before_json_parse(tmp_path, monkeypatch):
     assert inbox.by_transcript("t-target", root) == "s3"
     assert len(parsed) == 1
 
+
+
+@pytest.fixture
+def orca_bot(claude_designer, monkeypatch):
+    from dkitchen import orca
+
+    def identity():
+        assert orca.in_orca()
+        return orca.Binding(orca.local_host(), os.environ["ORCA_AGENT_SESSION_ID"], "home")
+
+    monkeypatch.setattr(orca, "verify", lambda bot: identity())
+    monkeypatch.setattr(orca, "current", identity)
+    monkeypatch.setattr(orca, "available", lambda binding: False)
+    monkeypatch.setattr(orca, "_metadata", lambda *a, **kw: pytest.fail("unexpected Orca CLI call"))
+
+    def register(session="bot", role="Verifier"):
+        monkeypatch.setenv("ORCA_AGENT_SESSION_ID", session)
+        assert ding.main(["role", "take", role, "--via", "orca-bot", "--bot", session]) == 0
+    register()
+    return register
+
+
+def orca_json(capsys, *argv):
+    capsys.readouterr()
+    assert ding.main(list(argv)) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("env, session", [("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID),
+                                         ("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)])
+def test_orca_and_native_roles_exchange_signed_messages(orca_bot, env, session, monkeypatch, capsys, waiter):
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID")
+    monkeypatch.setenv(env, session)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    assert ding.main(["send", "--role", "Verifier", "A"]) == 0
+    sent = inbox.events(ding.sent_log())[-1]
+    assert sent["outcome"] == "inbox_queued"
+    key = sent["message_id"]
+    assert orca_json(capsys, "delivery", key)["state"] == "queued"
+    status = orca_json(capsys, "status", "--role", "Verifier")
+    assert status["type"] == "unavailable" and status["pending"] == 1
+    waiter(session)
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "bot")
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    assert inbox.current_session() is None
+    claim = orca_json(capsys, "inbox", "--role", "Verifier", "--claim")
+    message, = claim["messages"]
+    assert (message["id"], message["text"], message["sender"]) == (key, "[from Designer]\nA", "Designer")
+    assert orca_json(capsys, "inbox", "--role", "Verifier", "--claim") == {"messages": [], "batch_id": None}
+    assert orca_json(capsys, "delivery", key)["state"] == "claimed"
+    assert orca_json(capsys, "inbox", "--resume", claim["batch_id"]) == claim
+    assert ding.main(["send", "--role", "Design", "B: A"]) == 0
+    reply, = inbox.take(session)
+    assert reply["text"] == "[from Verifier]\nB: A"
+    for _ in range(2):
+        assert ding.main(["inbox", "--ack", claim["batch_id"]]) == 0
+    assert orca_json(capsys, "delivery", key)["state"] == "acknowledged"
+    assert ding.main(["inbox", "--resume", claim["batch_id"]]) == 1
+
+
+def test_orca_native_codex_recipient_keeps_its_app_server_route(orca_bot, monkeypatch):
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID")
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    assert ding.main(["role", "take", "Design"]) == 0
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "bot")
+    sent = []
+    monkeypatch.setattr(ding, "socket_for_thread", lambda thread, path: "fixture")
+
+    def deliver(target, text, path, client, **modes):
+        sent.append((target, text, path))
+        return {"outcome": "started"}
+
+    monkeypatch.setattr(ding, "deliver_message", deliver)
+    assert ding.main(["send", "--role", "Designer", "reply"]) == 0
+    assert sent == [(THREAD_ID, "[from Verifier]\nreply", "fixture")]
+
+
+def test_orca_handoff_keeps_new_mail_and_quarantines_old_claims(orca_bot, monkeypatch, capsys):
+    from dkitchen import config, roles
+
+    address = roles.target("Verifier", config.load())
+    orca_bot()
+    assert roles.target("Verifier", config.load()) == address
+    assert ding.main(["send", address, "first"]) == 0
+    claim = orca_json(capsys, "inbox", "--role", "Verifier", "--claim")
+    first = claim["messages"][0]["id"]
+    assert ding.main(["send", address, "second"]) == 0
+    orca_bot("replacement")
+    assert ding.main(["send", address, "expired"]) == 1
+    assert ding.main(["inbox", "--ack", claim["batch_id"]]) == 1
+    assert orca_json(capsys, "delivery", first)["state"] == "needs_review"
+    assert ding.main(["inbox", "--resume", claim["batch_id"]]) == 1
+    assert orca_json(capsys, "status", "--role", "Verifier")["review_ids"] == [first]
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "bot")
+    assert ding.main(["inbox", "--role", "Verifier", "--claim"]) == 1
+    orca_bot()
+    assert ding.main(["inbox", "--ack", claim["batch_id"]]) == 1
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    capsys.readouterr()
+    assert ding.main(["role", "take", "Verifier"]) == 0
+    output = capsys.readouterr().out
+    assert output.count("second") == 1 and "first" not in output and first in output
+    orca_bot()
+    assert orca_json(capsys, "inbox", "--role", "Verifier", "--claim")["messages"] == []
+
+
+def test_orca_binds_each_claim_to_its_kitchen_role_and_chat(orca_bot, tmp_path, monkeypatch, capsys):
+    assert ding.main(["send", "--role", "Verifier", "one"]) == 0
+    batch = orca_json(capsys, "inbox", "--role", "Verifier", "--claim")["batch_id"]
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "impostor")
+    assert ding.main(["inbox", "--ack", batch]) == 1
+    orca_bot(role="Designer")
+    assert ding.main(["inbox", "--role", "Designer", "--ack", batch]) == 1
+    (tmp_path / ".dkitchen.toml").write_text('repo = "example-isolated/fixture"\n')
+    orca_bot()
+    assert ding.main(["inbox", "--ack", batch]) == 1
+    assert orca_json(capsys, "info", "--role", "Verifier")["generation"] == 1
+    (tmp_path / ".dkitchen.toml").write_text('repo = "example/isolated-fixture"\n')
+    assert ding.main(["inbox", "--ack", batch]) == 0
+
+
+def test_orca_refuses_implicit_or_wrong_host_registration_and_unsupported_commands(orca_bot, monkeypatch):
+    from dkitchen import orca
+
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    assert ding.main(["role", "take", "Designer"]) == 1
+    assert ding.main(["role", "take", "Designer", "--bot", "bot"]) == 1
+    assert ding.main(["role", "take", "Designer", "--via", "orca-bot"]) == 1
+    assert ding.main(["read", "--role", "Verifier"]) == 1
+    assert ding.main(["watch", "--for", "Verifier"]) == 1
+    assert ding.main(["inbox", "--role", "Verifier"]) == 1
+    assert ding.main(["inbox", CLAUDE_ID, "--role", "Verifier", "--claim"]) == 1
+    for mode in ("--interrupt", "--steer", "--supersede"):
+        assert ding.main(["send", "--role", "Verifier", mode, "fail"]) == 1
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "unknown")
+    assert ding.main(["send", "--role", "Verifier", "unsigned"]) == 1
+    monkeypatch.setattr(orca, "local_host", lambda: "other-host")
+    assert ding.main(["role", "take", "Verifier", "--via", "orca-bot", "--bot", "unknown"]) == 1
+    assert ding.main(["send", "--role", "Verifier", "--from", "Test", "fail"]) == 1
+
+
+def test_orca_job_notification_follows_the_role_and_has_a_delivery_receipt(orca_bot, tmp_path, monkeypatch, capsys):
+    def finish(command, env):
+        orca_bot("other", "Designer")
+        return 0, None
+
+    monkeypatch.setattr(ding, "task_exit_code", finish)
+    record = tmp_path / "job.jsonl"
+    assert ding.main(["run", "--role", "Design", "--message", "done", "--record", str(record), "--", "true"]) == 0
+    exit_event, notification = inbox.events(record)
+    key = notification["client_message_id"]
+    assert exit_event["thread_id"] == "claude:" + CLAUDE_ID
+    assert notification["delivery_thread_id"].startswith("orca-bot:")
+    assert orca_json(capsys, "delivery", key, "--record", str(record))["state"] == "queued"
+    message, = orca_json(capsys, "inbox", "--role", "Design", "--claim")["messages"]
+    assert message["text"] == "done" and message["id"] == key
+
+
+def test_orca_handoff_during_identity_check_invalidates_the_claim(orca_bot, monkeypatch, capsys):
+    from dkitchen import orca
+
+    assert ding.main(["send", "--role", "Verifier", "queued"]) == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(orca, "verify_current", lambda binding: orca_bot("other"))
+        assert ding.main(["inbox", "--role", "Verifier", "--claim"]) == 1
+    message, = orca_json(capsys, "inbox", "--role", "Verifier", "--claim")["messages"]
+    assert message["text"].endswith("queued")
+
+
+def test_orca_run_is_visible_without_reading_a_codex_thread(orca_bot, tmp_path, monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(ding, "task_exit_code", lambda command, env: (0, None))
+    record = tmp_path / "bot-run.jsonl"
+    assert ding.main(["run", "--role", "Verifier", "--message", "done", "--record", str(record), "--", "true"]) == 0
+    run, = ding.registered_runs()
+    assert run["thread_id"].startswith("orca-bot:")
+    assert ding.run_state(run) == "exited(0)"
+    monkeypatch.setattr(ding, "list_threads", lambda call: [])
+    monkeypatch.setattr(ding, "app_server", lambda path: nullcontext(lambda *a: pytest.fail("Bot thread lookup")))
+    monkeypatch.setattr(ding, "socket_path", lambda path: "fixture")
+    capsys.readouterr()
+    ding.show_board(None, all_threads=True, no_issue_lookup=True)
+    assert run["thread_id"] in capsys.readouterr().out
+
+
+def test_orca_lost_claim_output_can_be_recovered(orca_bot, monkeypatch, capsys):
+    assert ding.main(["send", "--role", "Verifier", "retained"]) == 0
+    with monkeypatch.context() as patch:
+        def failed_output(*args):
+            raise BrokenPipeError
+        patch.setattr(sys.stdout, "write", failed_output)
+        assert ding.main(["inbox", "--role", "Verifier", "--claim"]) == 1
+    status = orca_json(capsys, "status", "--role", "Verifier")
+    assert status["claimed"] == 1 and status["pending"] == 0
+    batch, = status["batches"]
+    recovered, = orca_json(capsys, "inbox", "--resume", batch)["messages"]
+    assert recovered["text"].endswith("retained")
+
+
+def test_orca_rechecks_automatic_signature_before_dispatch(orca_bot, monkeypatch):
+    def handoff():
+        orca_bot("replacement")
+        return "sent too late"
+
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(read=handoff))
+    assert ding.main(["send", "--role", "Designer", "--message", "-"]) == 1
+    assert not inbox.pending(CLAUDE_ID)
+
+
+def test_orca_concurrent_claims_do_not_split_or_replay_mail(orca_bot):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dkitchen import config, roles
+
+    for text in ("first", "second"):
+        assert ding.main(["send", "--role", "Verifier", text]) == 0
+    settings = config.load()
+    barrier = threading.Barrier(2)
+
+    def claim():
+        barrier.wait(timeout=5)
+        return roles.bot_inbox(settings, "Verifier", None, None)["messages"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(claim) for _ in range(2)]
+        empty, claimed = sorted((f.result(timeout=10) for f in results), key=len)
+    assert empty == []
+    assert [m["text"] for m in claimed] == ["[from Verifier]\nfirst", "[from Verifier]\nsecond"]
+
+
+def test_orca_interrupted_handoff_requires_review_without_replay(orca_bot, monkeypatch, capsys):
+    from dkitchen import orca
+
+    assert ding.main(["send", "--role", "Verifier", "transfer"]) == 0
+    key = inbox.events(ding.sent_log())[-1]["message_id"]
+
+    def interrupted(repo, batch):
+        raise OSError("handoff interrupted")
+
+    capsys.readouterr()
+    with monkeypatch.context() as patch:
+        patch.delenv("ORCA_AGENT_SESSION_ID")
+        patch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+        patch.setattr(orca, "handed_over", interrupted)
+        assert ding.main(["role", "take", "Verifier"]) == 1
+    assert key in capsys.readouterr().out
+    assert not orca_json(capsys, "inbox", "--role", "Verifier", "--claim")["messages"]
+    assert orca_json(capsys, "status", "--role", "Verifier")["review_ids"] == [key]
+    receipt = orca_json(capsys, "delivery", key)
+    assert receipt["state"] == "needs_review"
+    batch = receipt["batch_id"]
+    replay, = orca_json(capsys, "inbox", "--resume", batch)["messages"]
+    assert replay["id"] == key
+    assert ding.main(["inbox", "--ack", batch]) == 0
+    assert orca_json(capsys, "delivery", key)["state"] == "acknowledged"
+
+
+@pytest.mark.parametrize("failure", ["after_enqueue", "notification_record"])
+def test_orca_run_recovers_delivery_after_partial_notification(orca_bot, tmp_path, monkeypatch, capsys, failure):
+    from dkitchen import orca
+
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID")
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    original, enqueue = ding.append_jsonl, orca.enqueue
+
+    def finish(command, env):
+        orca_bot("receiver", "Designer")
+        return 0, None
+
+    def append(path, event):
+        if failure == "notification_record" and event.get("event") == "notification":
+            raise OSError("log unavailable")
+        original(path, event)
+
+    def interrupt(event):
+        enqueue(event)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ding, "task_exit_code", finish)
+    monkeypatch.setattr(ding, "append_jsonl", append)
+    if failure == "after_enqueue":
+        monkeypatch.setattr(orca, "enqueue", interrupt)
+    record = tmp_path / "notification.jsonl"
+    assert ding.main(["run", "--role", "Designer", "--message", "done", "--record", str(record), "--", "true"]) == 0
+    key = inbox.events(record)[0]["client_message_id"]
+    assert orca_json(capsys, "delivery", key, "--record", str(record))["state"] == "queued"
+    message, = orca_json(capsys, "inbox", "--role", "Design", "--claim")["messages"]
+    assert message["id"] == key
+
+
+def test_orca_status_rejects_a_handoff_during_the_probe(orca_bot, monkeypatch, capsys):
+    from dkitchen import orca
+
+    def takeover(binding):
+        orca_bot("new")
+        return True
+
+    monkeypatch.setattr(orca, "available", takeover)
+    assert ding.main(["status", "--role", "Verifier"]) == 1
+    assert "changed hands" in capsys.readouterr().err
+
+
+def test_orca_blocks_ambiguous_legacy_transfer_across_kitchens(tmp_path, monkeypatch, capsys):
+    from dkitchen import orca, roles
+
+    original = "example/isolated-fixture"
+    other = "example-isolated/fixture"
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    settings = tmp_path / ".dkitchen.toml"
+    settings.write_text(f'repo = "{other}"\n')
+    ding.append_jsonl(roles.registry(original), {"role": "Designer", "kind": "claude", "id": CLAUDE_ID,
+                                               "taken_at": "earlier", "generation": 7})
+    path = inbox.paths(CLAUDE_ID)[0]
+    ding.append_jsonl(path, {"event": "message", "id": "legacy", "text": "private"})
+    monkeypatch.setattr(orca, "verify", lambda bot: orca.Binding(orca.local_host(), bot, "home"))
+    take = ["role", "take", "Designer", "--via", "orca-bot", "--bot", "bot"]
+    assert ding.main(take) == 1 and "private" not in capsys.readouterr().out
+    settings.write_text(f'repo = "{original}"\n')
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", CLAUDE_ID)
+    assert ding.main(["role", "take", "Designer"]) == 0
+    settings.write_text(f'repo = "{other}"\n')
+    assert ding.main(take) == 0 and "private" not in capsys.readouterr().out
+    assert roles.holder("Designer", other)["generation"] == 1
+    assert roles.holder("Designer", original)["generation"] == 7
+    assert CLAUDE_ID in roles.all_holder_ids()
+    assert inbox.take(CLAUDE_ID)[0]["text"] == "private"
