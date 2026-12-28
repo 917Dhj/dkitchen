@@ -19,8 +19,8 @@
       "releases": [
         {
           "version": "0.5.1",
-          "commit": "735fb0a2b816549867b742ebe986dc5be3cac7ba",
-          "contentHash": "23586d13951ccf871afe00f73dc21d4bc0e958551970885ff924e128ab36c4fc",
+          "commit": "0c72df74197ad1dda7e0d43c7232519adfed16f6",
+          "contentHash": "078e247358e25068141bf6219bf4bf83a12531f134a4d1d8b837546d6962358f",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.248",
           "name": "dkitchen Watch",
