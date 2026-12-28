@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e '.[dev]'
-      - run: python -m pytest tests/test_codex_session.py tests/test_records.py tests/test_kitchen.py tests/test_reference_scripts.py tests/test_check.py tests/test_claude_executor.py skills/build-runner/reference/test_runner.py
+      - run: python -m pytest tests/test_codex_session.py tests/test_records.py tests/test_kitchen.py tests/test_reference_scripts.py tests/test_check.py tests/test_claude_executor.py tests/test_orca_*.py skills/build-runner/reference/test_runner.py
 
   macos:
     runs-on: macos-latest
@@ -29,4 +29,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -e '.[dev]'
-      - run: python -m pytest tests/test_codex_session.py tests/test_records.py tests/test_kitchen.py tests/test_reference_scripts.py tests/test_check.py tests/test_claude_executor.py skills/build-runner/reference/test_runner.py
+      - run: python -m pytest tests/test_codex_session.py tests/test_records.py tests/test_kitchen.py tests/test_reference_scripts.py tests/test_check.py tests/test_claude_executor.py tests/test_orca_*.py skills/build-runner/reference/test_runner.py

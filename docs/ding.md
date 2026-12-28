@@ -2,7 +2,7 @@
 
 `ding` is the bell in the kitchen. It creates Codex sessions, lets one agent session message another, and wakes a session when the long job it started has finished.
 
-It talks to native Codex sessions through the Codex App Server. A ticket can also go to a [Codex Chat in Orca](#dispatch-an-orca-executor). Claude Code and Antigravity (`agy`) sessions can message Codex sessions and each other with `ding send` (including `--role NAME` for standing roles), and receive messages and wake-ups through a file inbox: a Claude Code executor listens on it with `ding inbox --wait`, a standing role with its `ding watch` (see [Claude Code executors](#claude-code-executors-claim-and-inbox) and [Role holders](#role-holders-role)).
+It talks to native Codex sessions through the Codex App Server. A ticket can also go to a [Worker in Orca](#dispatch-an-orca-executor). Claude Code and Antigravity (`agy`) sessions can message Codex sessions and each other with `ding send` (including `--role NAME` for standing roles), and receive messages and wake-ups through a file inbox: a Claude Code executor listens on it with `ding inbox --wait`, a standing role with its `ding watch` (see [Claude Code executors](#claude-code-executors-claim-and-inbox) and [Role holders](#role-holders-role)).
 
 - [Before you start](#before-you-start)
 - [A quick tour](#a-quick-tour)
@@ -91,7 +91,7 @@ ding new --cwd /work/repo --name 'Evaluation runner' --message-file brief.md
 ding new --cwd /work/worktree-57 --issue 57 --name 'Ablation' --message-file brief.md   # named 【#57】Ablation
 ```
 
-By default, `new` uses the native executor route (`--via native`). For [an Orca Chat](#dispatch-an-orca-executor), explicitly pass `--via orca --executor codex` on that ticket.
+By default, `new` uses the native executor route (`--via native`). For [an Orca Worker](#dispatch-an-orca-executor), pass `--via orca` and select `--executor codex`, `--executor claude` or `--executor agy` on that ticket.
 
 For native Codex, `new` creates a saved, interactive session through the existing Codex Desktop SSH App Server. Run it on the same host and under the same user as that App Server. The session appears in Desktop and can be continued there.
 
@@ -202,9 +202,11 @@ Run the waiter alone: no `&`, no redirection, nothing chained before it, the sam
 
 ## Dispatch an Orca executor
 
-A ticket can go to a local Orca Codex Chat regardless of which [standing roles use Bots](#taking-a-standing-role-in-an-orca-bot). Other tickets can keep their native executors. Use one dispatch host, one local Orca runtime and the same `ding` state directory (`${XDG_STATE_HOME:-~/.local/state}/ding`) for everyone handling the ticket. The lock for each ticket lives there. Upgrade all clients that dispatch or close tickets before using this route.
+Choose the executor for each ticket independently of [standing Bot roles](#taking-a-standing-role-in-an-orca-bot). For example, a native Claude Code orchestrator can delegate to an agy Worker, and an agy Bot can delegate to Codex. Without `--via orca`, dispatch stays native.
 
-Choose an open ticket with no active or unverified owner. Set `WT` to the root of an existing linked Git worktree managed by Orca. A main checkout, a subdirectory and an Orca folder workspace are ineligible. Check that Orca recognizes the same Git worktree on this host.
+Use one host, one local Orca runtime and the same `ding` state directory (`${XDG_STATE_HOME:-~/.local/state}/ding`) for dispatch, claim and handback. Upgrade every client that handles these tickets first. Enable and sign in to the chosen agent in Orca. The local account, its tools and the checkout must be trusted. A Worker runs with the permissions you give it in Orca.
+
+Choose an open ticket with no active or unverified owner. Set `WT` to the root of an existing linked Git worktree. Keep creating worktrees with your usual tools. Register the project as Git in Orca and check that the path resolves to the same local checkout. Main checkouts, subdirectories and Folder workspaces are ineligible.
 
 ```bash
 orca worktree show --worktree "path:$WT" --environment local --json
@@ -212,15 +214,16 @@ ding new --via orca --executor codex --issue 42 --cwd "$WT" \
   --name 'Ablation' --message-file brief.md
 ```
 
-Pass `--via orca --executor codex` even if Codex is the configured executor. Omit `--parent`, `--replace`, `--print`, `--socket`, `--model` and `--project`. The name labels the assignment in the brief. Orca controls the tab title.
+Select `codex`, `claude` or `agy` explicitly. The last selects Orca's `antigravity` agent. Orca controls the Chat or terminal surface and model. Omit `--parent`, `--replace`, `--print`, `--socket`, `--model` and `--project`. To reduce sidebar clutter, enable the relevant external worktree source in Orca and hide sleeping workspaces. Dispatch does not change visibility settings.
 
-1. `ding` records the dispatch before asking Orca to open a blank Chat. It checks the launch receipt, Chat and worktree before sending the brief. A terminal fallback or a changed checkout stops the dispatch.
-2. Keep the client message ID and dispatch path printed on stderr. On acceptance, stdout gives the Orca session ID. The Chat still needs to claim the ticket.
-3. In that Chat, from the worktree root, follow the brief's `ding claim OWNER/REPO#42` command. It verifies the caller, registers the worktree and posts `Codex owner:`, `Codex session:` and `Orca executor:` with the same Codex thread ID. Host, runtime, Chat and checkout identifiers stay local. An unrelated Chat or Bot cannot claim the dispatch.
+1. `ding` reserves the ticket and checkout, then calls `orca orchestration worker-start` with the exact path and `--keep-open`. A Bot or Orca terminal owns its Run directly. From outside Orca, a fresh background terminal coordinates the Run without starting another model. It returns the launch receipt promptly and waits up to 24 hours for `worker_done`. Its exit never stops or restarts the Worker.
+2. Keep the Run, Task and record path from stderr. Stdout prints `dispatch:<id>` on acceptance. Orca sees the title and claim instructions at startup. The full assignment stays in the private dispatch record until the Worker claims it.
+3. The Worker runs the supplied `ding claim OWNER/REPO#42 --orca-worker UUID` command at the worktree root. This checks the live Dispatch, provider, caller and checkout, registers the worktree, posts an `Orca executor: worker <uuid>` marker and prints the assignment. The UUID names the local binding. Host paths and Orca IDs stay off the ticket. Stop on a failed claim.
+4. The Worker uses Orca's native completion protocol. A Bot receives the result in Orca. For an outside coordinator, inspect the result with `ding read` on the dispatch host. No standing role needs to move.
 
 ### Inspect an Orca executor
 
-After the claim, address the ticket. A bare thread ID can only identify the Orca route where the local binding exists.
+Address the claimed Worker by ticket.
 
 ```bash
 ding status --issue 42
@@ -229,17 +232,17 @@ ding read --head '#42'
 ding relay 42 --queue --message 'Check the latest decision on the ticket.'
 ```
 
-`status` reports `transport`, `type` and any `blocker`. A Chat can be `working` while the shared Codex App Server reports `notLoaded`. A missing or changed binding or a failed lookup gives `unknown`. `read` shows a reply only when the Chat is `done`. The board shows a bound Chat once even if the shared socket is down. For `board --no-issue-lookup`, set `repo` in the kitchen config. Only local bindings identify Orca Chats in that mode.
+`status` reports `transport`, `type` and any `blocker`. An open Dispatch or a Worker still finishing its last turn is `working`. A verified successful Dispatch and one matching `worker_done` in the latest 1,000 Run messages are required for `done`. Missing, conflicting or stale evidence gives `unknown`. `read` prints the verified completion report. Set `repo` for `board --no-issue-lookup`.
 
-`send`, `relay --queue`, rulings, review verdicts and job notifications use the Chat queue. Messages appear in the Chat and can start a turn. Omit `--steer`, `--supersede`, `--interrupt` and relay's `--to`. A new message cannot withdraw earlier ones. `rename` is unavailable.
+`send`, `relay --queue`, rulings, review verdicts and job notifications target the original Dispatch. Here `--queue` disables relay's supersede and steer behavior. The Orca handoff requests immediate delivery so a settled Worker cannot spawn a follow-up. A busy or unavailable Worker may refuse it. A caller outside Orca or a Worker notifying itself uses a separate one-shot terminal. Omit `--steer`, `--supersede`, `--interrupt` and relay's `--to`. `rename` is unavailable.
 
 ### Recover a dispatch or hand it back
 
-- **Lost launch reply.** Only a dispatch in phase `retry` has a launch operation safe to replay. Repeat the identical `ding new` command from the same host and directory, with the same brief. `ding` supplies the saved operation ID. If there is no ID, or the phase is `launching`, `sending` or `unconfirmed`, inspect the recorded operation and Chat before taking action. Never start a fresh Chat to recover a missing reply.
-- **Missing send confirmation.** Run [`ding delivery`](#check-a-message-with-ding-delivery) with the client message ID. A successful wait on the original request can confirm the first send. Without a request ID, check the Chat and the ticket manually. Keep all local records.
-- **Interrupted claim.** A pending binding or a `claiming` record blocks normal delivery. Check the owner marker. Repeating `ding claim` from the same Chat verifies the posted claim without posting a second one. If the marker is missing, reconcile the ticket and local record first.
-- **Handback.** Once the executor has finished, run `ding release 42` as the operator on the dispatch host. Check each pending message ID it reports with `ding delivery`, including the initial assignment. Release requires a finished Chat, no outstanding jobs and confirmed notifications. After it succeeds, the Chat and worktree stay in place and the binding becomes read-only. Preview closure with `ding close 42 --dry-run`.
-- **Rollback.** Omit `--via orca` on new tickets. Keep serving existing Chats on the original host until handback. Preserve the bindings, receipts, ticket markers and close guards.
+- If launch is unconfirmed, inspect the local record and the existing Orca Run. Use `orca orchestration worker-show --dispatch ID --environment local --full --json` when the Dispatch ID is known. Preserve the record. Repeating `ding new` cannot start a second Worker.
+- If a claim was interrupted, check the owner marker. The same Worker can repeat `ding claim` to verify a posted claim without posting twice. A missing marker needs manual reconciliation.
+- If a handoff lacks confirmation, check [`ding delivery`](#check-a-message-with-ding-delivery) with the client message ID. Never repeat a job to recover a notification.
+- After completion, the operator runs `ding release 42` on the dispatch host. Handback requires verified idle completion, no outstanding jobs and confirmed notifications. Check pending IDs with `ding delivery`. Release makes the binding read-only. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
+- To roll back, omit `--via orca` on new tickets. Keep using the original host and state for existing Workers and older Codex Chat bindings through handback.
 
 ## Closing a ticket: `own` and `close`
 
@@ -253,7 +256,7 @@ ding close 57 --dry-run                    # print the plan; change nothing
 
 `close` reads the full owner history before it writes to GitHub. If the lookup fails, the ticket stays open. Use `--dry-run` to see the decision without changing anything.
 
-**With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, all bound Chats must be verified, done and explicitly released. A pending dispatch, an unresolved run, a live tmux job or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place. Closing another ticket also preserves copies that overlap a locally bound Orca worktree.
+**With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, all bound executors must be verified, done and explicitly released. A pending dispatch, an unresolved run, a live tmux job or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place. Closing another ticket also preserves copies that overlap a locally bound Orca worktree.
 
 **For native tickets**, `close` closes the issue with `gh` (with `--comment` when given), even if a native owner is working. After a successful close it archives the ticket's idle/unloaded Codex owners (`thread/archive`) and idle Antigravity owners (leaving active sessions alone; with `--dry-run`, it prints what would be closed and archived without changing anything). It then handles each copy registered to that ticket:
 
@@ -396,7 +399,7 @@ What happens depends on what the receiver is doing:
 | Receiver | Result | Exit code | Meaning |
 | --- | --- | --- | --- |
 | Orca Bot role | `inbox_queued` | 0 | The local inbox holds the message until the Bot claims it manually, on [command completion](#waking-an-orca-bot-with-a-background-command) or on a [scheduled wake](#scheduling-an-orca-bot-wake). |
-| [Orca executor](#dispatch-an-orca-executor) | `accepted` | 0 | The Chat took the message. Check the turn with `ding delivery`. |
+| [Orca executor](#dispatch-an-orca-executor) | `accepted` | 0 | Orca accepted the handoff. Check the read receipt with `ding delivery`. |
 | Idle (or not loaded) | `started` | 0 | `ding` restored the session if needed, and the message began running within 60 seconds. |
 | Busy | `queued_behind_active` | 0 | The queue accepted the message behind active work. Its position may already have changed. |
 | Became active during submission | `accepted` | 0 | Codex accepted the message. Its queue entry is gone and the matching turn is still unconfirmed. |
@@ -419,7 +422,7 @@ Every send is written to `~/.local/state/ding/sent.jsonl` before delivery, with 
 
 ## Check a message with `ding delivery`
 
-Use the client message ID printed by `ding send` or `ding new --via orca`. For a job notification, take `client_message_id` from the job's exit record and pass that file too.
+Use the client message ID printed by `ding send`. For a job notification, take `client_message_id` from the job's exit record and pass that file too.
 
 ```bash
 ding delivery "$message_id"
@@ -428,7 +431,7 @@ ding delivery "$message_id" --record "$exit_record"
 
 For an Orca Bot, the command uses the kitchen recorded in the host’s send log, even if the working directory has changed. A message starts as `queued`, becomes `claimed` when the Bot takes its batch and becomes `acknowledged` when the Bot confirms handling it. `handed_over` means a native holder received the message at handoff. `needs_review` flags an external action, an interrupted transfer or a previous holder's open claim. Check the evidence with the holder before acting. A missing inbox entry gives `unknown`.
 
-For an Orca executor, the client message ID identifies a local receipt. It holds the Orca request and message IDs when available. `ding delivery` checks that same request on the original host. A successful check updates the receipt and can restore a pending first dispatch to `sent`. For a job, pass its exit record so the check clears the matching pending notification. The query never resends a message or reruns a job.
+For a Worker, `ding delivery` checks the recorded Run and recipient for a matching handoff. A successful check means Orca marked the handoff read. Check `ding status` for assignment completion. Existing standalone Chat receipts still use the original Orca request. For a job, pass its exit record to reconcile the notification. A query never sends a message or reruns a job.
 
 - `timed_out` means the turn may still be queued or running. Repeat the same query later.
 - Only `state: done` with `outcome: success` confirms a successful turn. Check the ticket for the actual result of the assignment.
@@ -444,7 +447,7 @@ Codex subagents should return the command, working directory, and run requiremen
 
 For native Codex, `launch` checks the caller before preflight with a read-only `thread/read`, including when you pass `--socket`. It refuses a Codex launch only on a confirmed `source.subAgent.thread_spawn.parent_thread_id`. If the lookup fails or the field is missing, launch proceeds as usual.
 
-For an Orca executor, run `launch` from the claimed Chat in its worktree root. Both `launch` and `run` pin the executor before starting the job and check the binding again at exit. A changed binding or missing confirmation leaves the original exit code intact. Check [the notification receipt](#check-a-message-with-ding-delivery) before starting any further work.
+For an Orca executor, run `launch` from the claimed session in its worktree root. Both `launch` and `run` pin the executor before starting the job and check the binding again at exit. A changed binding or missing confirmation leaves the original exit code intact. Check [the notification receipt](#check-a-message-with-ding-delivery) before starting any further work.
 
 From inside a Codex or Claude Code session:
 
@@ -570,7 +573,7 @@ It never reruns the job. The wrapped job and everything it starts see `DING_RUN_
 | `running` | The wrapper is alive and the job has not exited. |
 | `exited(CODE)` | The job exited with `CODE`, and the wake-up started, was queued behind active work, or is still being sent. |
 | `notify_failed` | The job exited and the notification failed or had no inbox listener. |
-| `notify_unknown` | The job exited without a conclusive wake-up receipt. For an Orca executor this includes an accepted message awaiting a successful turn. Check `ding delivery ID --record PATH`. |
+| `notify_unknown` | The job exited without a conclusive wake-up receipt. For an Orca executor this includes a handoff awaiting a read receipt. Check `ding delivery ID --record PATH`. |
 | `lost` | The wrapper died before the job exited, for example after a reboot or `kill -9`. |
 | `unknown` | The record could not be read. `board` prints a warning. |
 
@@ -581,7 +584,7 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | Command | Who runs it | What it does |
 | --- | --- | --- |
 | `ding relay 42 --message TEXT [--comment TEXT]` | Orchestrator | Sends to the executor, then posts a signed ticket comment on acceptance. `--no-comment` skips the comment. For an Orca executor use `--queue` and omit `--to`. For native executors the default relay opens with the `[relay] superseding` line and uses `--steer --supersede`. Use `--queue` for plain delivery, `--interrupt` to stop the current turn first or `--to SESSION` to pick an executor when there is no owner line. |
-| `ding release 42` | Operator on the dispatch host | Records [Orca handback](#recover-a-dispatch-or-hand-it-back) after checking the Chat, jobs and pending messages. Keeps the ticket open and preserves the Chat and worktree. |
+| `ding release 42` | Operator on the dispatch host | Records [Orca handback](#recover-a-dispatch-or-hand-it-back) after checking the executor, jobs and pending messages. Keeps the ticket open and preserves the session and worktree. |
 | `ding review 57 a1b2c3d pass --body-file review.md` | Reviewer | Posts the review comment and a commit status on the full PR HEAD, using `[merge] review_check`. Use `changes` for a failed review. |
 | `ding review --ticket 42 pass\|changes --body-file verdict.md` | Verifier | Posts a verdict on a run stage of ticket #42 and tells its executor. See [Stage verdicts](#stage-verdicts). |
 | `ding review 57 a1b2c3d pass --ticket 42 --body-file review.md` | Reviewer, in a shared code repo | Posts the PR review as a verdict on ticket #42, whose `PR:` line names the PR, and leaves the PR alone. See [A kitchen in its own repo](#a-kitchen-in-its-own-repo). |
@@ -794,7 +797,7 @@ Older registrations omit the repository name. If the owner or repository contain
 
 If a native handoff fails during output, the current Bot can inspect the transfer in `review_batches` with `--resume`. Resolve it with the recipient before acknowledging. Use `--receipt` only for batches explicitly marked with `--review`. An ordinary claim never repeats a transfer that may already have printed.
 
-Bot mail is collected manually by default. `ding read` cannot read Bot transcripts. Bot inboxes refuse `--steer`, `--interrupt` and `--supersede`. A Bot can hold a standing role. Only a dispatched Codex Chat can claim an Orca executor ticket.
+Bot mail is collected manually by default. `ding read` cannot read Bot transcripts. Bot inboxes refuse `--steer`, `--interrupt` and `--supersede`. A Bot can hold a standing role. Only the dispatched Worker can claim its ticket.
 
 For an existing default watch cursor from an older installation, start the updated native watch once in the original kitchen before switching, so it records the repository. This is required when the old filename is ambiguous because the owner or repository contains a hyphen or `.for-`. New watches record their kitchen and use separate paths if two kitchens share the same legacy filename. Native and Bot watches reuse a single default cursor across aliases and width variants. If several matching cursors exist, reconcile the last handled items before choosing one. Keep backups of the other cursors outside the watch directory.
 
@@ -1159,8 +1162,9 @@ Everything lives under `${XDG_STATE_HOME:-~/.local/state}/ding/`, readable only 
 | `github/rate-limit-<resource>.json` | Latest GitHub rate-limit snapshot per resource, such as `core` or `graphql` |
 | `run-locks/<run id>.lock` | Held while a wrapper is alive; this is how `board` tells `running` from `lost` |
 | `copies.jsonl` | Worktrees and directories registered to each ticket. [Close checks](#closing-a-ticket-own-and-close) determine which copies stay. |
-| `orca/dispatch/<owner>/<repo>/<ticket>.json` | Dispatch phase, worktree and Chat identity, assignment digest and operation IDs |
-| `orca/executors/<thread-id>.json` | Local Chat binding, pending claim and handback flags. Older bindings without a worktree instance ID are read-only. |
+| `orca/dispatch/<owner>/<repo>/<ticket>.json` | Dispatch phase, worktree identity, assignment text, digest and receipt IDs |
+| `orca/executors/<thread-id>.json` | Local executor binding, pending claim and handback flags. Older bindings without a worktree instance ID are read-only. |
+| `orca/bridges/<executor-id>/` | One-shot terminal identity, permits and receipts for external coordination |
 | `orca/<repository digest>.sqlite3` | Local Bot mail and watch events, including full text, batch IDs, acknowledgement state and review receipts |
 | `orca/watch/` | Bot watch status, locks, stop requests and background logs by repository and role |
 | `inbox/<session>.jsonl` | A Claude Code session's inbox: `message`, `read`, and `withdrawn` events |

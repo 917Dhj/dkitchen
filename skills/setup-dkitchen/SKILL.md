@@ -15,7 +15,7 @@ Shared install steps, such as prerequisites, language, rendering, and pointer bl
 Read the repo's starting state; assume nothing.
 
 - **Prerequisites**: each one in [Installing](../../kitchen/README.md#installing).
-- If the user wants Orca, distinguish [standing Bot roles](../../docs/ding.md#taking-a-standing-role-in-an-orca-bot) from [Codex Chat executors](../../docs/ding.md#dispatch-an-orca-executor). Record which roles will move and which will stay native. Keep native dispatch as the default. A ticket opts in with `ding new --via orca --executor codex --issue N`.
+- If the user wants Orca, distinguish [standing Bot roles](../../docs/ding.md#taking-a-standing-role-in-an-orca-bot) from [Worker executors](../../docs/ding.md#dispatch-an-orca-executor). Record which roles will move and which will stay native. Keep native dispatch as the default. A ticket opts in with `ding new --via orca --executor codex --issue N --cwd "$WT" --name NAME --message-file BRIEF`. Choose `codex`, `claude` or `agy` per ticket.
 - **Existing setup**: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/CLAUDE.md`, `docs/agents/`, `.dkitchen.toml`, `.claude/settings.json`, and `ding kitchen`, which names a kitchen kept in its own repo and linked on this machine; when there is one, read the existing setup in its checkout. Note which build skills already ran: `docs/agents/roles.md` for `build-team`, `docs/agents/code.md` for `build-repo`, `docs/agents/runner.md` for `build-runner`, `docs/agents/unattended.md` for `build-night`.
 - **The work**: the README, the main code, how tests run, whether scripts loop over items, and whether there are long jobs, several parallel workstreams, or a user who wants progress while away.
 - **Language**: the language the user writes to you in, and the language of the repo's docs.
@@ -71,7 +71,7 @@ Done when every chosen build skill has written its approved draft.
 
 Run the checks in [Installing](../../kitchen/README.md#installing), then each chosen build skill's own verify step. Fix what fails.
 
-For Orca executors, verify that all dispatch and close clients are upgraded and use one host, local Orca runtime and `${XDG_STATE_HOME:-~/.local/state}/ding` directory. Check the proposed checkout with `orca worktree show --environment local --worktree "path:$WT" --json`. It must be an existing linked Git worktree. A folder workspace or main checkout cannot receive a dispatch. Setup alone needs no new Chat or live assignment.
+For Orca executors, verify that all dispatch and close clients are upgraded and use one host, local Orca runtime and `${XDG_STATE_HOME:-~/.local/state}/ding` directory. Check the proposed checkout with `orca worktree show --environment local --worktree "path:$WT" --json`. It must be an existing linked Git worktree. A folder workspace or main checkout cannot receive a dispatch. Orca can reuse externally created worktrees. A Bot coordinates directly. A caller outside Orca uses a model-free terminal. Setup alone needs no live Worker.
 
 Done when every check passes, or the user has been told exactly which one fails and why.
 
