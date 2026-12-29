@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [dkitchen Watch](extensions/orca/) adds an optional status bar popover to Orca on macOS. It discovers Bot roles on the Mac, on a Linux host over SSH, or on both. The popover combines tickets awaiting your reply, recent activity, and role status using the existing GitHub cache.
+
 - **`ding new` now defaults to `--via auto`.** Verified standing Orca Bots dispatch [Orca Workers](docs/ding.md#dispatch-an-orca-executor) from their owner's Home Chat. Native sessions keep native dispatch. In other Orca chats or terminals, choose a route explicitly. Set `via = "native"` under `[executor]` to keep native dispatch after upgrading, or `via = "orca"` to always request Workers. Both routes honor the configured agent and support `--parent`.
 
 ## 0.7.1

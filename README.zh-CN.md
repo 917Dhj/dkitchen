@@ -177,6 +177,10 @@ ding launch train -- python train.py                                    # 在 tm
 
 </details>
 
+### 👀 Orca 插件 dkitchen Watch
+
+在 Mac 上点击 Orca 底栏的 **Kitchen**，就能看到哪些工单等你回应、最近有哪些变化、哪些 Bot 正在工作。[dkitchen Watch](https://github.com/917Dhj/dkitchen/blob/develop/extensions/orca/README.zh-CN.md) 会自动发现本机的 Bot 岗位。也可以通过 SSH 连接一台 Linux 主机，在同一个浮窗里查看两边的厨房。
+
 ### 📜 厨房规矩与 Skills
 
 每个岗位遵守的规则在 [kitchen/](https://github.com/917Dhj/dkitchen/blob/main/kitchen/README.md)（英文），拆成四个按需组合的目录：**团队**（岗位、票、审 PR、止步规则，以及运行预算和模型提示词两个可选模块）、**仓库**（代码规范与 `ding check` CI 关卡）、**运行器**（用于逐条处理任务的可续跑运行器）和 **夜班**（夜间指令与总编排日志）。

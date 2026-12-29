@@ -1,0 +1,45 @@
+{
+  "manifestVersion": 2,
+  "id": "dkitchen-watch",
+  "name": "dkitchen Watch",
+  "version": "0.6.0",
+  "author": { "name": "917Dhj", "url": "https://github.com/917Dhj" },
+  "repository": "https://github.com/917Dhj/dkitchen",
+  "license": "MIT",
+  "description": "在 Orca 底栏查看本机和远程 Kitchen 的待回应工单、最近动态和岗位状态。支持 Mac 本机和 SSH 连接的 Linux 主机。",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.jpg",
+    "alt": "dkitchen 的两位小厨师和 Kitchen 概览浮窗，显示两个示例项目的待回应工单和最近动态。"
+  },
+  "screenshots": [
+    {
+      "path": "assets/tickets.jpg",
+      "alt": "浅色浮窗列出三张待回应工单，每张都有标题、项目名和编号。",
+      "caption": "展开待回应列表，点击工单即可在 GitHub 打开。"
+    },
+    {
+      "path": "assets/roles.jpg",
+      "alt": "深色浮窗列出四个岗位的工作状态、接岗时间和最近心跳。",
+      "caption": "点击右上角的岗位数，查看谁在工作、等待回应或待命。"
+    }
+  ],
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "commands": [{ "id": "overview", "title": "查看 Kitchen 概览" }],
+    "statusBarItems": [
+      {
+        "id": "watch",
+        "icon": "bot",
+        "text": "Kitchen",
+        "tone": "neutral",
+        "command": "overview",
+        "tooltip": "等待首次查询"
+      }
+    ]
+  },
+  "capabilities": []
+}
