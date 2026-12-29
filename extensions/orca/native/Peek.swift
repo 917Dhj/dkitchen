@@ -78,7 +78,7 @@ struct Snapshot: Decodable {
     let projects: [Project]
     let activities: [Activity]
     let activityPartial: Bool
-    let error: String?
+    let error, notice: String?
 
     var count: Int { projects.reduce(0) { $0 + ($1.waiting?.count ?? 0) } }
     var unavailable: String? {
@@ -238,7 +238,7 @@ struct Kitchen: View {
                     .frame(width: 42, height: 42)
                     .background(.orange.opacity(0.15), in: Circle())
                 VStack(alignment: .leading, spacing: 3) {
-                    Text((snapshot.unavailable != nil ? "至少 " : "") + "\(snapshot.count) 张工单等你回应")
+                    Text((snapshot.unavailable != nil || snapshot.notice != nil ? "至少 " : "") + "\(snapshot.count) 张工单等你回应")
                         .font(.system(size: 19, weight: .semibold))
                     Text(snapshot.breakdown)
                         .font(.system(size: 14, weight: .medium))
@@ -373,6 +373,10 @@ struct Kitchen: View {
 
     var content: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let notice = snapshot.notice {
+                Text(notice).font(.system(size: 13)).foregroundStyle(amberInk)
+                    .padding(.horizontal, 22).padding(.bottom, 10)
+            }
             if let error = snapshot.error {
                 Text(error).foregroundStyle(secondary).padding(.horizontal, 22).padding(.bottom, 8)
             } else if page == .roles {

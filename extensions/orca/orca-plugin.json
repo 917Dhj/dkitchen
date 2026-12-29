@@ -2,11 +2,11 @@
   "manifestVersion": 2,
   "id": "dkitchen-watch",
   "name": "dkitchen Watch",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "author": { "name": "917Dhj", "url": "https://github.com/917Dhj" },
   "repository": "https://github.com/917Dhj/dkitchen",
   "license": "MIT",
-  "description": "在 Mac 底栏查看待回应工单、最近动态和岗位状态。通过 SSH 连接运行 dkitchen 的 Linux 主机。",
+  "description": "在 Orca 底栏查看本机和远程 Kitchen 的待回应工单、最近动态和岗位状态。支持 Mac 本机和 SSH 连接的 Linux 主机。",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.jpg",

@@ -179,7 +179,7 @@ ding launch train -- python train.py                                    # 在 tm
 
 ### 👀 Orca 插件 dkitchen Watch
 
-在 Mac 上点击 Orca 底栏的 **Kitchen**，就能看到哪些工单等你回应、最近有哪些变化、哪些 Bot 正在工作。[安装这个可选插件](https://github.com/917Dhj/dkitchen/blob/develop/extensions/orca/README.zh-CN.md)后，它通过 SSH 连接 Linux 上的厨房，直接读取已有的 GitHub 缓存。
+在 Mac 上点击 Orca 底栏的 **Kitchen**，就能看到哪些工单等你回应、最近有哪些变化、哪些 Bot 正在工作。[dkitchen Watch](https://github.com/917Dhj/dkitchen/blob/develop/extensions/orca/README.zh-CN.md) 会自动发现本机的 Bot 岗位。也可以通过 SSH 连接一台 Linux 主机，在同一个浮窗里查看两边的厨房。
 
 ### 📜 厨房规矩与 Skills
 

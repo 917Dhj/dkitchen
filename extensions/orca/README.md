@@ -2,7 +2,9 @@
 
 English · [简体中文](README.zh-CN.md)
 
-When your kitchen runs on a Linux server and you use Orca on a Mac, click **Kitchen** in Orca’s status bar to see tickets awaiting your reply, recent ticket activity, and which Bots are working—without switching to a terminal or refreshing GitHub. Click a ticket to open it on GitHub, hover an item in **Recent activity** for its full title when available, or click the role count to inspect each Bot’s status. The popover UI is in Chinese.
+Click **Kitchen** in Orca’s status bar on your Mac to see tickets awaiting your reply, recent ticket activity, and which Bots are working. Click a ticket to open it on GitHub, hover an item in **Recent activity** for its full title when available, or click the role count to inspect each Bot’s status. The popover UI is in Chinese.
+
+**Local kitchens appear automatically without SSH.** You can also connect to a Linux host, with or without a local kitchen. When both are active, role details show 本机 (local) or 远程 (remote). The same ticket counts only once.
 
 ![Kitchen overview with sample projects and recent activity](assets/cover.jpg)
 
@@ -10,10 +12,14 @@ More previews: [Tickets awaiting a reply](assets/tickets.jpg) · [Bot roles](ass
 
 ## Before installing
 
-- **Mac** — A Mac that can run Orca desktop 1.4.248+ and compile with Swift 6 (check with `xcrun swiftc --version`; run `xcode-select --install` if Xcode or Apple Command Line Tools are missing). You do not need dkitchen on the Mac.
-- **Linux** — Use the same account that runs Orca and holds the [Bot roles](https://github.com/917Dhj/dkitchen/blob/develop/docs/ding.md#taking-a-standing-role-in-an-orca-bot). Check that `~/.local/bin/ding role take --help` lists `--via {orca-bot}` (`v0.7.1` does not include Orca Bot support yet; for a fresh install, run `pipx install .` with Python 3.10+ from the matching dkitchen branch).
+- **On your Mac**, use Orca desktop 1.4.248+ and Swift 6. Check with `xcrun swiftc --version` and run `xcode-select --install` if the tools are missing. For a remote-only setup, the Mac does not need dkitchen.
+- **On each kitchen host**, use the account that runs Orca and holds the [Bot roles](https://github.com/917Dhj/dkitchen/blob/develop/docs/ding.md#taking-a-standing-role-in-an-orca-bot). Check that `ding role take --help` lists `--via {orca-bot}`. The `v0.7.1` tag lacks Bot support. For a fresh install, run `pipx install .` with Python 3.10+ from the matching dkitchen branch.
+
+Watch looks for `ding` in common Mac install locations and on Orca’s `PATH`. If you set `XDG_STATE_HOME`, use the same directory for Orca and your kitchen. The remote host needs `~/.local/bin/ding` and a Python interpreter beside the resolved executable.
 
 ## Install and configure
+
+**For a local kitchen, skip to step 3.** Existing SSH configurations keep working.
 
 1. On your Mac, verify the server's SSH host key and confirm non-interactive login works (replace `my-ssh-alias` with your SSH alias):
 
@@ -49,9 +55,9 @@ orca plugin uninstall local.dkitchen-watch --json  # remove the plugin
 
 ## Data and permissions
 
-The plugin connects to one Linux host over a persistent SSH session and reads role states plus dkitchen’s existing GitHub cache every 15 seconds. It never modifies kitchen data—tickets, role assignments, and inbox state stay untouched, and refreshes do not call GitHub (clicking a ticket opens GitHub in your browser). If the cache is missing or stale, the waiting count is shown as unknown.
+Every 15 seconds, Watch reads role states and dkitchen’s GitHub cache independently on each host. Only the remote host uses SSH, over one persistent connection. If either host disconnects, the other keeps updating. For each repository, Watch uses the most recently validated waiting list and marks it unavailable if no valid copy exists.
 
-Only role summaries, project and repository names, ticket numbers and titles, and event types/timestamps are sent back to the Mac. Chat replies, comment bodies, and session IDs stay on the server. Because it runs local SSH and the Swift popover, the plugin uses the **trusted-worker** execution mode, which has your Mac user’s file and network access.
+Refreshes do not call GitHub or change tickets, role assignments or inbox state. Clicking a ticket opens GitHub in your browser. The popover receives role summaries, project and repository names, ticket numbers and titles, event types and timestamps. Chat replies, comment bodies and session IDs stay on their respective hosts. The plugin runs as a **trusted-worker** with your Mac user’s file and network access.
 
 ## Development
 

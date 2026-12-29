@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { prepareHelper } from './helper.mjs'
-import { openSSH, readConfig } from './ssh.mjs'
-import { summarize } from './status.mjs'
+import { connect, readSources } from './sources.mjs'
+import { summarize, valid } from './status.mjs'
 
 const timeout = 35000
 const maxFrameBytes = 1024 * 1024
@@ -9,17 +9,7 @@ let stop
 
 export default function activate(orca) {
   const peek = popover(orca)
-  let config
-  try {
-    config = readConfig()
-  } catch {
-    const error = '请检查 ~/.config/dkitchen-orca/config.json 后重载插件'
-    const { item, snapshot } = summarize({ error }, null, Date.now())
-    peek.update(snapshot, item)
-    stop = peek.close
-    return
-  }
-  const disconnect = start(orca, config, openSSH, peek.update)
+  const disconnect = start(orca, readSources(), connect, peek.update)
   stop = () => {
     disconnect()
     peek.close()
@@ -117,15 +107,46 @@ async function update(orca, item) {
   }
 }
 
-export function start(orca, config, connect, onSnapshot) {
-  let previous, active, retry, watchdog
-  let delay = 2000
-  let attempt = 0
+export function start(orca, sources, open, onSnapshot) {
+  const samples = sources.map(source => ({ error: source.error ?? '正在连接' }))
+  let previous
 
-  function show(result) {
-    previous = summarize(result, previous, Date.now())
+  function refresh() {
+    const now = Date.now()
+    const rows = {}, projects = [], errors = []
+    const mixed = samples.filter(sample => Object.keys(sample.rows ?? {}).length).length > 1
+    for (const [i, sample] of samples.entries()) {
+      const label = sources[i].local ? '本机' : '远程'
+      if (sample.error) errors.push(sample.error === '正在连接' ? sample.error : label + ' · ' + sample.error)
+      for (const [key, row] of Object.entries(sample.rows ?? {})) {
+        // A frame from the other host must not reset a heartbeat or a stopped-watch timer.
+        rows[i + ':' + key] = { ...row, source: mixed ? label : '', receivedAt: sample.receivedAt }
+      }
+      if (sample.projects) projects.push(...sample.projects)
+    }
+    const error = [...new Set(errors)].join(' · ')
+    previous = summarize({ rows, projects, error }, previous, now)
     onSnapshot(previous.snapshot, previous.item)
   }
+
+  refresh()
+  const stops = sources.map((source, i) => {
+    if (source.error) return
+    return stream(orca, source, open, sample => {
+      if (sample === null && samples[i].idle) return
+      samples[i] = sample ?? { idle: true }
+      refresh()
+    })
+  })
+  return () => stops.forEach(close => close?.())
+}
+
+function stream(orca, source, open, show) {
+  const label = source.local ? 'Local' : 'SSH'
+  const invalid = source.local ? '本机返回' : '远端返回'
+  let active, retry, watchdog
+  let delay = 2000
+  let attempt = 0
 
   function disconnect() {
     clearTimeout(watchdog)
@@ -135,18 +156,31 @@ export function start(orca, config, connect, onSnapshot) {
   }
 
   function listen() {
-    const child = connect(config)
+    let child
+    try {
+      child = open(source)
+    } catch {
+      show({ error: source.local ? '请检查本机 ding 安装' : 'SSH 启动失败' })
+      retry = setTimeout(listen, 15000)
+      return
+    }
+    if (!child) {
+      // A Mac without local roles needs no Python process. Check again after setup.
+      show(null)
+      retry = setTimeout(listen, 15000)
+      return
+    }
     active = child
     attempt++
     let pending = ''
-    let failure = 'SSH 连接已断开'
+    let failure = source.local ? '采样已停止' : 'SSH 连接已断开'
     let lastValid
 
     function reconnect(reason) {
       if (active !== child) return
       disconnect()
       show({ error: `${reason}，${delay / 1000} 秒后重连` })
-      orca.log(`SSH #${attempt} ${reason} · retry ${delay}ms`)
+      orca.log(`${label} #${attempt} ${reason} · retry ${delay}ms`)
       retry = setTimeout(listen, delay)
       delay = Math.min(60000, delay * 2)
     }
@@ -164,23 +198,28 @@ export function start(orca, config, connect, onSnapshot) {
       try {
         sample = JSON.parse(line)
       } catch {
-        return reconnect('远端返回无效')
+        return reconnect(invalid + '无效')
       }
       if (!sample?.rows || typeof sample.rows !== 'object' || Array.isArray(sample.rows) ||
-          !Array.isArray(sample.projects) || !Number.isSafeInteger(sample.elapsed_ms)) return reconnect('远端返回无效')
-      show({ rows: sample.rows, projects: sample.projects })
-      if (!previous.states.length || previous.states.some(state => state !== 'unknown')) {
+          !Array.isArray(sample.projects) || !Number.isSafeInteger(sample.elapsed_ms)) return reconnect(invalid + '无效')
+      const roles = Object.values(sample.rows)
+      if (!roles.length || roles.some(valid)) {
         armTimeout()
         delay = 2000
       }
+      show({ rows: sample.rows, projects: sample.projects, receivedAt: Date.now() })
       child.stdin.write('ok\n')
-      orca.log(`SSH #${attempt} ${sample.elapsed_ms}ms ${previous.states.join('/')} ${previous.item.tone}`)
+      orca.log(`${label} #${attempt} ${sample.elapsed_ms}ms ${roles.map(row => valid(row) ? row.state : 'unknown').join('/')}`)
     }
 
-    child.on('error', () => reconnect('SSH 启动失败'))
+    child.on('error', () => reconnect(source.local ? '本机采样启动失败' : 'SSH 启动失败'))
     child.on('close', () => reconnect(failure))
     child.stdin.on('error', () => reconnect(failure))
     child.stderr.on('data', chunk => {
+      if (source.local) {
+        if (/ImportError|ModuleNotFoundError/.test(chunk)) failure = '请检查 dkitchen 版本和安装'
+        return
+      }
       if (/permission denied/i.test(chunk)) failure = 'SSH 认证失败'
       if (/timed out/i.test(chunk)) failure = 'SSH 超时'
     })
@@ -191,15 +230,14 @@ export function start(orca, config, connect, onSnapshot) {
       pending = lines.pop()
       for (const line of lines) {
         if (active !== child) return
-        if (Buffer.byteLength(line) > maxFrameBytes) return reconnect('远端返回过长')
+        if (Buffer.byteLength(line) > maxFrameBytes) return reconnect(invalid + '过长')
         receive(line)
       }
-      if (Buffer.byteLength(pending) > maxFrameBytes) reconnect('远端返回过长')
+      if (Buffer.byteLength(pending) > maxFrameBytes) reconnect(invalid + '过长')
     })
     armTimeout()
   }
 
-  show({ error: '正在连接' })
   listen()
   return () => {
     clearTimeout(retry)

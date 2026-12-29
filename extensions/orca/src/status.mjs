@@ -9,7 +9,7 @@ function display(value, limit) {
   return Array.from(line).slice(0, limit).join('')
 }
 
-function valid(row) {
+export function valid(row) {
   return row?.kind === 'orca-bot' && Number.isSafeInteger(row.generation) &&
     watchStates.has(row.state) &&
     typeof row.has_error === 'boolean' &&
@@ -46,8 +46,12 @@ function overview(sources, now) {
     const key = repo.toLowerCase()
     const project = repos.get(key) ?? { repo, name: display(source.name, 64) || repo.split('/')[1], waiting: null }
     repos.set(key, project)
-    if (Array.isArray(source.waiting) && source.waiting.every(ticket => positive(ticket?.number))) {
-      project.waiting ??= new Map()
+    // Each host caches a complete list. An older copy must not resurrect a resolved ticket.
+    const checked = Number.isFinite(source.waitingAt) ? source.waitingAt : 0
+    if ((!project.waiting || checked > project.checked) &&
+        Array.isArray(source.waiting) && source.waiting.every(ticket => positive(ticket?.number))) {
+      project.checked = checked
+      project.waiting = new Map()
       for (const { number, title } of source.waiting) {
         project.waiting.set(number, { number, title: display(title, 80) })
       }
@@ -91,7 +95,7 @@ export function summarize({ rows, projects, error }, previous, now) {
       states.push('unknown')
       invalid++
       counts.状态待确认++
-      return { name, detail: '等待重新查询', state: '状态待确认', tone: 'warning' }
+      return { name, detail: [row?.source, '等待重新查询'].filter(Boolean).join(' · '), state: '状态待确认', tone: 'warning' }
     }
     const { state, activity, generation, heartbeat_ns, heartbeat_age, has_error, needs_review, taken_at } = row
     states.push(state)
@@ -123,6 +127,7 @@ export function summarize({ rows, projects, error }, previous, now) {
     }
     counts[label]++
 
+    if (row.source) notes.unshift(row.source)
     if (positive(taken_at) && taken_at <= now / 1000) {
       const date = new Date(taken_at * 1000)
       const day = [date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('/')
@@ -139,13 +144,13 @@ export function summarize({ rows, projects, error }, previous, now) {
       notes.push(row.type === 'unavailable' ? 'Orca 不可用' : 'Orca 状态未知')
     }
     const heartbeat = Number.isSafeInteger(heartbeat_age) && heartbeat_age >= 0
-      ? now / 1000 - heartbeat_age : undefined
+      ? (row.receivedAt ?? now) / 1000 - heartbeat_age : undefined
     return { name, detail: notes.join(' · '), heartbeat, state: label, tone }
   })
 
   const total = details.length
   const stamp = localTime(now)
-  const lastSuccess = total && !invalid ? now : previous?.lastSuccess
+  const lastSuccess = total && !invalid && !error ? now : previous?.lastSuccess
   const data = overview(total && Array.isArray(projects) ? projects : [], now)
   const known = data.projects.filter(project => project.waiting !== null)
   const count = known.reduce((n, project) => n + project.waiting.length, 0)
@@ -160,13 +165,14 @@ export function summarize({ rows, projects, error }, previous, now) {
     item.tooltip = snapshot.error = reason
   } else {
     const hints = []
-    if (count) hints.push(`${incomplete ? '已知 ' : ''}${count} 张等你回应`)
+    if (error) hints.push(snapshot.notice = error)
+    if (count) hints.push(`${incomplete || error ? '已知 ' : ''}${count} 张等你回应`)
     else if (incomplete) hints.push('待回应工单信息不全')
     if (incomplete && known.length) hints.push(`已查 ${known.length}/${data.projects.length} 个项目`)
     hints.push(summary, ...faults)
     if (unavailable) hints.push('Orca 状态异常')
     item.tooltip = hints.join(' · ')
-    const attention = counts.等待回应 || counts.状态待确认 || faults.size || count || incomplete || reviews || unavailable
+    const attention = error || counts.等待回应 || counts.状态待确认 || faults.size || count || incomplete || reviews || unavailable
     item.tone = counts.异常 === total ? 'danger' : attention ? 'warning' : 'success'
   }
   return { item, snapshot, states, stopped, lastSuccess }

@@ -11,12 +11,12 @@ const project = { repo: 'owner/one', name: '甲', waiting: [], events: [], parti
 const frame = (a, b, projects = [project]) => JSON.stringify({ rows: { 甲: a, 乙: b }, projects, elapsed_ms: 400 }) + '\n'
 const healthy = frame(live, live)
 
-function setup(t) {
+function setup(t, sources = [{ host: 'example' }], available = () => true) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
   const children = [], items = [], snapshots = [], logs = []
   const orca = { log(line) { logs.push(line) } }
-  const config = { host: 'example' }
-  const stop = start(orca, config, () => {
+  const stop = start(orca, sources, source => {
+    if (!available(source)) return null
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
       kill() { this.killed = true }
@@ -137,6 +137,81 @@ test('no bindings keeps discovery alive and later bindings appear on the same st
   assert.equal(items.at(-1).text, 'Kitchen')
   assert.equal(snapshots.at(-1).error, undefined)
   assert.equal(children.length, 1)
+})
+
+const both = [{ local: true }, { host: 'example' }]
+const localFrame = frame({ ...live, activity: 'working', heartbeat_age: 4 }, undefined,
+  [{ ...project, waiting: [{ number: 1, title: 'Local' }], waitingAt: 100 }])
+
+test('local discovery needs no host and picks up the first installation without restarting', t => {
+  let installed = false
+  const { children, snapshots, tick, stop } = setup(t, [{ local: true }], () => installed)
+  assert.equal(children.length, 0)
+  assert.equal(snapshots.at(-1).error, '未发现已绑定的岗位')
+  installed = true
+  tick(15000)
+  children[0].stdout.write(localFrame)
+  assert.equal(snapshots.at(-1).rows[0].state, '工作中')
+  assert.doesNotMatch(snapshots.at(-1).rows[0].detail, /本机|远程/)
+  stop()
+  assert.ok(children[0].killed)
+})
+
+test('local and remote streams isolate role IDs, heartbeat times, failures and cleanup', t => {
+  const { children, snapshots, items, tick, stop } = setup(t, both)
+  const [local, remote] = children
+  local.stdout.write(localFrame)
+  const heartbeat = snapshots.at(-1).rows[0].heartbeat
+  tick(8000)
+  remote.stdout.write(healthy)
+  const mixed = snapshots.at(-1)
+  assert.equal(mixed.rows.length, 3)
+  assert.equal(mixed.rows[0].heartbeat, heartbeat)
+  assert.match(mixed.rows[0].detail, /本机/)
+  assert.match(mixed.rows[1].detail, /远程/)
+  assert.equal(mixed.projects.length, 1)
+  assert.equal(mixed.projects[0].waiting.length, 1)
+  remote.emit('close', 1)
+  assert.equal(snapshots.at(-1).rows.length, 1)
+  assert.equal(snapshots.at(-1).error, undefined)
+  assert.match(snapshots.at(-1).notice, /远程/)
+  assert.match(items.at(-1).tooltip, /已知 1 张/)
+  tick(2000)
+  children[2].stdout.write(healthy)
+  assert.equal(snapshots.at(-1).notice, undefined)
+  assert.equal(snapshots.at(-1).rows.length, 3)
+  local.stdout.write('bad data\n')
+  assert.match(snapshots.at(-1).notice, /本机/)
+  assert.equal(snapshots.at(-1).rows.length, 2)
+  assert.equal(snapshots.at(-1).projects[0].waiting.length, 0)
+  assert.equal(items.at(-1).tone, 'warning')
+  stop()
+  tick(60000)
+  assert.equal(children.length, 3)
+  assert.ok(children.every(child => child.killed))
+})
+
+test('a healthy sibling cannot keep an unresponsive process alive', t => {
+  const { children, snapshots, tick } = setup(t, both)
+  children[0].stdout.write(localFrame)
+  for (let i = 0; i < 2; i++) {
+    tick(15000)
+    children[1].stdout.write(healthy)
+  }
+  tick(5000)
+  assert.ok(children[0].killed)
+  assert.ok(!children[1].killed)
+  assert.equal(snapshots.at(-1).rows.length, 2)
+  assert.match(snapshots.at(-1).notice, /本机.*35 秒/)
+})
+
+test('bad SSH configuration keeps the local Kitchen visible', t => {
+  const { children, snapshots } = setup(t, [{ local: true }, { error: '配置错误' }])
+  assert.equal(children.length, 1)
+  children[0].stdout.write(localFrame)
+  assert.equal(snapshots.at(-1).error, undefined)
+  assert.match(snapshots.at(-1).notice, /配置错误/)
+  assert.equal(snapshots.at(-1).rows[0].state, '工作中')
 })
 
 test('large multi-repository samples fit, and no ticket data reaches logs or survives a disconnect', t => {

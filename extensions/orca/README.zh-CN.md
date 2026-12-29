@@ -2,7 +2,9 @@
 
 [English](README.md) · 简体中文
 
-厨房跑在 Linux 服务器、日常在 Mac 上用 Orca 时，不用切回终端敲 `ding board` 或刷 GitHub。点击 Mac 上 Orca 底栏的 **Kitchen**，就能看到等你回应的工单、最近的工单动态，以及各 Bot 岗位的工作状态。点击工单可在浏览器打开 GitHub，悬停在**最近动态**上可查看完整标题，点右上角岗位数查看谁在忙、谁在等你。
+点击 Mac 上 Orca 底栏的 **Kitchen**，就能看到等你回应的工单、最近的工单动态，以及各 Bot 岗位的工作状态。点击工单可在浏览器打开 GitHub，悬停在**最近动态**上可查看完整标题，点右上角岗位数查看谁在忙、谁在等你。
+
+**本机厨房会自动出现，无需配置 SSH。** 也可以只连一台 Linux 服务器，或同时查看两边的厨房。混用时，岗位详情会标明「本机」或「远程」，同一张工单只计一次。
 
 ![dkitchen Watch 概览，展示待回应工单和最近动态](assets/cover.jpg)
 
@@ -10,10 +12,14 @@
 
 ## 准备条件
 
-- **Mac** — 能运行 Orca 桌面端 1.4.248+ 且支持 Swift 6 编译的 Mac（用 `xcrun swiftc --version` 检查；缺少 Xcode 或 Apple 命令行工具时运行 `xcode-select --install`）。Mac 上无需安装 dkitchen。
-- **Linux** — 使用同一账户运行 Orca 并登记 [Orca Bot 岗位](https://github.com/917Dhj/dkitchen/blob/develop/docs/ding.md#taking-a-standing-role-in-an-orca-bot)。运行 `~/.local/bin/ding role take --help`，确认输出包含 `--via {orca-bot}`（`v0.7.1` 尚未包含该支持；全新环境可在本仓库对应分支根目录用 Python 3.10+ 运行 `pipx install .`）。
+- **看浮窗的 Mac** 需要 Orca 桌面端 1.4.248+ 和 Swift 6。用 `xcrun swiftc --version` 检查，缺少开发工具时运行 `xcode-select --install`。只看远程厨房时，Mac 无需安装 dkitchen。
+- **运行厨房的机器** 需要用同一账户运行 Orca 并登记 [Orca Bot 岗位](https://github.com/917Dhj/dkitchen/blob/develop/docs/ding.md#taking-a-standing-role-in-an-orca-bot)。用 `ding role take --help` 确认支持 `--via {orca-bot}`。`v0.7.1` 标签缺少此功能。新环境建议在对应分支的仓库根目录用 Python 3.10+ 运行 `pipx install .`。
+
+插件会在 Mac 的常用安装位置和 Orca 的 `PATH` 中查找 `ding`。若自定义了 `XDG_STATE_HOME`，请确保 Orca 和厨房使用同一目录。远程主机需要有 `~/.local/bin/ding`，以及它指向的虚拟环境中的 Python。
 
 ## 安装与配置
+
+**只看本机可直接跳到第 3 步。** 已有远程配置可以继续使用。
 
 1. 在 Mac 上确认服务器 SSH 主机指纹，并验证免交互登录可用（把 `my-ssh-alias` 换成你自己的 SSH 别名）：
 
@@ -49,9 +55,9 @@ orca plugin uninstall local.dkitchen-watch --json  # 卸载
 
 ## 数据与权限
 
-插件通过一条 SSH 连接连到配置的 Linux 主机，每 15 秒读取一次岗位状态和服务器上已有的 GitHub 缓存。它不会修改任何厨房数据：不改动工单、岗位绑定或收信状态，刷新时也不请求 GitHub（仅在点击工单时用浏览器打开）。若缓存过期或缺失，对应项目的待回应数量会标为未知。
+每 15 秒，插件在 Mac 本机和已配置的远程主机上分别读取岗位状态和已有的 GitHub 缓存。只有远程查询使用 SSH，且复用同一条连接。某一端断开时，另一端仍会更新。同一仓库的待回应列表以最近核实的有效缓存为准，缺少有效缓存时会提示暂不可用。
 
-传回 Mac 的内容仅限于岗位摘要、项目与仓库名、工单编号和标题，以及动态动作和时间；聊天回复、评论正文与会话 ID 均留在服务器上。由于需要调用本机 SSH 和 Swift 浮窗，插件以 **trusted-worker** 权限运行，拥有当前 Mac 用户的文件与网络访问能力。
+刷新不会请求 GitHub，也不会修改工单、岗位绑定或收信状态。点击工单时会在浏览器打开 GitHub。浮窗接收岗位摘要、项目信息、工单编号和标题、动态及时间。聊天回复、评论正文与会话 ID 留在各自的主机上。插件以 **trusted-worker** 权限运行，拥有当前 Mac 用户的文件与网络访问能力。
 
 ## 开发与测试
 

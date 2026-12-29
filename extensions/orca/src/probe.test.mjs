@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -11,6 +11,9 @@ import test from 'node:test'
 const python = process.env.PYTHON || execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim()
 const probe = readFileSync(new URL('./probe.py', import.meta.url), 'utf8')
   .replace('INTERVAL = 15', 'INTERVAL = 0.05')
+
+// Local workers supply the Orca CLI path. Remote probes add it themselves.
+const env = home => ({ HOME: home, PATH: process.platform === 'darwin' ? join(home, '.orca/cli/bin') : '/nonexistent' })
 
 const fake = `
 import json, shutil, sys
@@ -31,7 +34,7 @@ def read_cache_with_timestamp(key, *, ttl):
     cache = Path.home() / "cache.json"
     page = json.loads(cache.read_text()).get(key) if cache.exists() else None
     if page:
-        return SimpleNamespace(**page), 123
+        return SimpleNamespace(**page), 123.5 if "labels=waiting" in key else 123
 def bot_binding(row):
     return SimpleNamespace(**row) if row["kind"] == "orca-bot" else None
 def _metadata(*args, runtime_id=None, timeout=None):
@@ -77,6 +80,8 @@ def bot_status(binding, repo, role, generation):
                            last_error="private error" if repo == "b" else None))
 
 FILE = ".dkitchen.toml"
+def load(cwd):
+    return read(cwd / FILE, cwd)
 def read(path, root):
     return SimpleNamespace(repo=path.read_text(), labels=SimpleNamespace(awaiting_user="waiting"),
         roles=SimpleNamespace(verifier="Check", executor="Run", signature=lambda role: role + ": "),
@@ -111,7 +116,7 @@ test('one roster and status per round, one Home check per bot, no stale runtime 
   writeFileSync(join(home, 'roles.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'))
   writeFileSync(join(home, 'agents.json'), JSON.stringify({ agents: [] }))
   const child = spawn(python, ['-B', '-c', probe], {
-    cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin' }, timeout: 5000
+    cwd: home, env: env(home), timeout: 5000
   })
   t.after(() => child.kill())
   const closed = once(child, 'close')
@@ -156,7 +161,7 @@ for (const ack of [true, false]) {
     set('b', bot('设计乙'), bot('异常', '异常'))
 
     const child = spawn(python, ['-B', '-c', ack ? probe : probe.replace('ACK_TIMEOUT = 30', 'ACK_TIMEOUT = 0.2')], {
-      cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin' }, timeout: 5000
+      cwd: home, env: env(home), timeout: 5000
     })
     t.after(() => child.kill())
     const closed = once(child, 'close')
@@ -197,6 +202,15 @@ for (const ack of [true, false]) {
   })
 }
 
+function sampleOnce(home, source = probe) {
+  const result = spawnSync(python, ['-B', '-c', source], {
+    cwd: home, env: env(home), input: '', timeout: 5000, encoding: 'utf8'
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.doesNotMatch(result.stdout, /private|\bpid\b/)
+  return JSON.parse(result.stdout)
+}
+
 function kitchen(t) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'kitchen-cache-')))
   t.after(() => rmSync(home, { recursive: true, force: true }))
@@ -229,13 +243,9 @@ function kitchen(t) {
     sample(agents) {
       if (agents) writeFileSync(join(home, 'agents.json'), JSON.stringify(agents))
       writeFileSync(join(home, 'cache.json'), JSON.stringify(cache))
-      const result = spawnSync(python, ['-B', '-c', probe.replace('/proc/', './proc/')], {
-        cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin' }, input: '', timeout: 5000, encoding: 'utf8'
-      })
-      assert.equal(result.status, 0, result.stderr)
-      assert.doesNotMatch(result.stdout, /private|\bpid\b/)
-      assert.match(result.stdout, /厨房设计/)
-      return JSON.parse(result.stdout)
+      const frame = sampleOnce(home, 'import sys\nsys.platform = "linux"\n' + probe.replace('/proc/', './proc/'))
+      assert.ok(Object.values(frame.rows).some(row => row.name === '厨房设计'))
+      return frame
     }
   }
 }
@@ -254,6 +264,37 @@ const comment = (repo, number, id, body) => ({
 })
 const report = state => 'Task: ' + state + '\nNeeds: none\n\nCodex session: private'
 const claim = report('started') + '\nCodex owner: private'
+
+test('hosts without local Bot roles make no Orca queries', t => {
+  const { home } = kitchen(t)
+  const rows = [{ ...bot('设计甲'), host: 'elsewhere', repo: 'org/a' }, { kind: 'native', repo: 'org/b', role: '设计' }]
+  writeFileSync(join(home, 'roles.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'))
+  const result = sampleOnce(home)
+  assert.deepEqual(result.rows, {})
+  assert.deepEqual(result.projects, [])
+  assert.equal(existsSync(join(home, 'calls')), false)
+})
+
+test('resolve a live watch cwd on this OS and reject a mismatched kitchen', async t => {
+  const { home } = kitchen(t)
+  const cwd = join(home, '厨房 private workspace')
+  mkdirSync(cwd)
+  writeFileSync(join(cwd, '.dkitchen.toml'), 'org/a')
+  const child = spawn('/bin/sleep', ['20'], { cwd })
+  t.after(() => child.kill())
+  await once(child, 'spawn')
+  const rows = ['org/a', 'org/b'].map(repo => ({ ...bot('厨房设计'), pid: child.pid, repo }))
+  writeFileSync(join(home, 'roles.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'))
+  const cache = {}
+  for (const { repo } of rows) {
+    cache['rest:repos/' + repo + '/issues?state=open&labels=waiting&per_page=100'] =
+      { fresh: true, body: [issue(repo, 7)] }
+  }
+  writeFileSync(join(home, 'cache.json'), JSON.stringify(cache))
+  const { projects } = sampleOnce(home)
+  assert.deepEqual(projects[0].waiting?.map(ticket => ticket.number), [7])
+  assert.equal(projects[1].waiting, null)
+})
 
 test('chat activity follows the exact binding, independent of watch exit, without forwarding identity or text', t => {
   const { register, sample } = kitchen(t)
@@ -313,10 +354,12 @@ test('probe scopes waiting to fresh open issues, and preserves unknown projects 
   const row = Object.values(rows).find(r => r.name === '厨房设计')
   assert.deepEqual([row.queued, row.claimed, row.taken_at], [0, 1, at(2)])
   assert.deepEqual(projects[0], { repo: 'org/a', name: '厨房', events: [], partial: false,
-    waiting: [{ number: 4, title: '标题 ' + '字'.repeat(77) }] })
+    waiting: [{ number: 4, title: '标题 ' + '字'.repeat(77) }], waitingAt: 123.5 })
   assert.deepEqual(projects[1].waiting, [])
+  assert.equal(projects[1].waitingAt, 123.5)
   for (const project of projects.slice(2)) {
     assert.equal(project.waiting, null)
+    assert.equal(project.waitingAt, undefined)
     assert.equal(project.events, null)
     assert.equal(project.partial, true)
   }

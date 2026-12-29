@@ -1,4 +1,4 @@
-"""dkitchen-orca-stream-v1: keep identifiers and error details on the SSH host."""
+"""dkitchen-orca-stream-v1: keep identifiers and error details on the sampled host."""
 from datetime import datetime
 import hashlib
 import json
@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 from select import select
 import signal
+import subprocess
 import sys
 from time import monotonic, time_ns
 
@@ -16,7 +17,8 @@ INTERVAL = 15
 ACK_TIMEOUT = 30
 SESSION = re.compile(r"(?m)^[ \t]*(Codex|Claude|Agy) session:[ \t]*`?([\w-]+)`?[ \t]*\r?$")
 # Non-interactive SSH sessions can omit the Orca CLI that ding uses to verify Bots.
-os.environ["PATH"] = os.pathsep.join([os.path.expanduser("~/.orca/cli/bin"), *os.get_exec_path()])
+if sys.platform != "darwin":
+    os.environ["PATH"] = os.pathsep.join([os.path.expanduser("~/.orca/cli/bin"), *os.get_exec_path()])
 
 
 class QueryTimeout(Exception):
@@ -86,11 +88,22 @@ def query(binding, repo, role, generation):
 def settings(repo, pid):
     # Read the active watch's own TOML. Config.repository() can call GitHub.
     try:
-        root = Path(f"/proc/{pid}/cwd").resolve(strict=True)
-        cfg = config.read(root / config.FILE, root)
+        if sys.platform == "darwin":
+            result = subprocess.run(
+                ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-d", "cwd", "-F", "pfn"],
+                capture_output=True, text=True, check=True, timeout=2,
+            )
+            process, fd, name = result.stdout.splitlines()
+            # Never treat lsof's escaped control characters as a literal path.
+            if process != f"p{pid}" or fd != "fcwd" or not name.startswith("n/") or "\\" in name:
+                return None
+            cfg = config.load(Path(name[1:]))
+        else:
+            root = Path(f"/proc/{pid}/cwd").resolve(strict=True)
+            cfg = config.read(root / config.FILE, root)
         if cfg.repo == repo:
             return cfg
-    except (OSError, ValueError, TypeError, RuntimeError):
+    except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
         return None
 
 
@@ -101,10 +114,15 @@ def timestamp(value):
     return int(stamp.timestamp())
 
 
-def page(repo, suffix):
+def page_with_timestamp(repo, suffix):
     found = github.read_cache_with_timestamp(f"rest:repos/{repo}/issues{suffix}", ttl=300)
     if found and found[0].fresh and isinstance(found[0].body, list):
-        return found[0].body
+        return found[0].body, found[1]
+    return None, None
+
+
+def page(repo, suffix):
+    return page_with_timestamp(repo, suffix)[0]
 
 
 def ticket(repo, issue):
@@ -121,7 +139,7 @@ def waiting(repo, cfg):
     if not cfg or not cfg.labels.awaiting_user:
         return None
     label = cfg.labels.awaiting_user
-    issues = page(repo, f"?state=open&labels={label}&per_page=100")
+    issues, validated_at = page_with_timestamp(repo, f"?state=open&labels={label}&per_page=100")
     if issues is None or len(issues) >= 100:
         return None
     found = {}
@@ -138,7 +156,7 @@ def waiting(repo, cfg):
             found[number] = {"number": number, "title": title}
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
-    return list(found.values())
+    return {"waiting": list(found.values()), "waitingAt": validated_at}
 
 
 def comment_event(repo, cfg, comment, states):
@@ -279,12 +297,7 @@ def discover():
 
 def sample():
     host = orca.local_host()
-    try:
-        bots, runtime = orca._metadata("bot", "list")
-        names = {bot["id"]: bot["name"] for bot in bots["bots"]}
-    except (ValueError, KeyError, TypeError):
-        names, runtime = {}, None
-
+    names = runtime = None
     rows, projects, configs, bindings = {}, {}, {}, {}
     for path in sorted(roles.registry("_").parent.glob("*.jsonl")):
         first_taken_at = {}
@@ -310,6 +323,12 @@ def sample():
                 continue
             if binding.host != host:
                 continue
+            if names is None:
+                try:
+                    bots, runtime = orca._metadata("bot", "list")
+                    names = {bot["id"]: bot["name"] for bot in bots["bots"]}
+                except (ValueError, KeyError, TypeError):
+                    names, runtime = {}, None
             name = names.get(binding.bot_id) or fallback
             generation = record.get("generation")
             details, pid = query(binding, repo, role, generation)
@@ -334,7 +353,7 @@ def sample():
             rows[bindings[session][0]]["activity"] = state
     for repo, project in projects.items():
         cfg = configs.get(repo)
-        project["waiting"] = waiting(repo, cfg)
+        project.update(waiting(repo, cfg) or {"waiting": None})
         project["events"], project["partial"] = recent(repo, cfg)
     # Calculate age at the end of the round, on the same clock as the watches.
     now = time_ns()

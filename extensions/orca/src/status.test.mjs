@@ -155,6 +155,19 @@ const other = { ...project, repo: 'owner/two', name: '乙' }
 const waiting = [{ number: 1, title: '示例' }]
 const event = (number, kind, at) => ({ number, kind, at, role: '' })
 
+test('the freshest verified queue wins across hosts even when empty, while activity merges by ticket', () => {
+  const old = { ...project, waiting, waitingAt: 100.1, events: [event(1, 'claimed', 80), event(2, 'done', 70)] }
+  const fresh = { ...project, repo: 'Owner/ONE', waiting: [], waitingAt: 100.9, events: [event(1, 'closed', 100)] }
+  for (const sources of [[old, fresh], [fresh, old]]) {
+    const { snapshot, item } = view(...sources)
+    assert.equal(item.tone, 'success')
+    assert.equal(snapshot.projects.length, 1)
+    assert.deepEqual(snapshot.projects[0].waiting, [])
+    assert.deepEqual(snapshot.activities.map(e => e.kind), ['closed', 'done'])
+  }
+  assert.deepEqual(view(old, { ...fresh, waiting: null }).snapshot.projects[0].waiting, waiting)
+})
+
 test('only a verified empty list clears the warning, independent of activity coverage', () => {
   const clear = view({ ...project, events: null })
   assert.equal(clear.item.tone, 'success')
