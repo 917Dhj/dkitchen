@@ -6,7 +6,7 @@
   "plugins": [
     {
       "id": "917dhj.dkitchen-watch",
-      "description": "在 Mac 底栏查看待回应工单、最近动态和岗位状态。通过 SSH 连接运行 dkitchen 的 Linux 主机。",
+      "description": "在 Orca 底栏查看本机和远程 Kitchen 的待回应工单、最近动态和岗位状态。支持 Mac 本机和 SSH 连接的 Linux 主机。",
       "categories": [
         "integrations"
       ],
@@ -18,9 +18,9 @@
       },
       "releases": [
         {
-          "version": "0.5.1",
-          "commit": "0c72df74197ad1dda7e0d43c7232519adfed16f6",
-          "contentHash": "078e247358e25068141bf6219bf4bf83a12531f134a4d1d8b837546d6962358f",
+          "version": "0.6.0",
+          "commit": "33c871fc89debbebf0e9759fd044851541e5ede0",
+          "contentHash": "b40cb2948886db109ea0d666390e494725c9c6219377a2590d9c2b1cf80d9eec",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.248",
           "name": "dkitchen Watch",
