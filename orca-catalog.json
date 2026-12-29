@@ -1,0 +1,76 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-catalog.v2.schema.json",
+  "catalogVersion": 2,
+  "name": "dkitchen",
+  "owner": "917dhj",
+  "plugins": [
+    {
+      "id": "917dhj.dkitchen-watch",
+      "description": "在 Orca 底栏查看本机和远程 Kitchen 的待回应工单、最近动态和岗位状态。支持 Mac 本机和 SSH 连接的 Linux 主机。",
+      "categories": [
+        "integrations"
+      ],
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/917Dhj/dkitchen.git",
+        "ref": "main",
+        "path": "extensions/orca"
+      },
+      "releases": [
+        {
+          "version": "0.8.0",
+          "commit": "b90b7f10e39ed20fdca76cb59a303e52192acab9",
+          "contentHash": "729131db27dbb58ddc2d36e5b06162b3020ee60edb2be33a309f6cf0bb5cca8c",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.248",
+          "name": "dkitchen Watch",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "查看 Kitchen 概览"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Kitchen"
+            }
+          ],
+          "images": {
+            "icon": {
+              "path": "extensions/orca/assets/icon.png",
+              "alt": "dkitchen Watch",
+              "sha256": "20111f224ccd780bad0ccfa3e00a0e2b876684187ba75e6587ea7a86b10511e1",
+              "width": 384,
+              "height": 384
+            },
+            "cover": {
+              "path": "extensions/orca/assets/cover.jpg",
+              "alt": "dkitchen 的两位小厨师和 Kitchen 概览浮窗，显示两个示例项目的待回应工单和最近动态。",
+              "sha256": "d0d33c8937e461060c5e7aee414daffb1ed9bc135a9f917b78b63077a28ce663",
+              "width": 1600,
+              "height": 1000
+            },
+            "screenshots": [
+              {
+                "path": "extensions/orca/assets/tickets.jpg",
+                "alt": "浅色浮窗列出三张待回应工单，每张都有标题、项目名和编号。",
+                "sha256": "c87215304fe681e9563db3c34f3beded0a477396986628bdc89ed7a6d6d7686f",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "extensions/orca/assets/roles.jpg",
+                "alt": "深色浮窗列出四个岗位的工作状态、接岗时间和最近心跳。",
+                "sha256": "4fba398e1419b9a999faeaf440e6ed209f4f9c36cec284b67b163826c758f4e9",
+                "width": 1600,
+                "height": 1000
+              }
+            ]
+          },
+          "capabilities": [],
+          "license": "MIT",
+          "repository": "https://github.com/917Dhj/dkitchen"
+        }
+      ]
+    }
+  ]
+}

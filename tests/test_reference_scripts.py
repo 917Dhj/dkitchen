@@ -1,9 +1,11 @@
 """The setup skill's reference repo scripts, loaded from their files as an installed repo would run them."""
-from importlib.util import module_from_spec, spec_from_file_location
 import json
-from pathlib import Path
+import os
+import shlex
 import subprocess
 import sys
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
 
 import pytest
 
@@ -212,6 +214,47 @@ def test_plugin_lists_every_skill_under_its_own_name():
     assert agy_manifest["description"].strip()
     assert (ROOT / agy_manifest["logo"]).is_file()
     assert 1 <= len(agy_manifest.get("suggestedPrompts", [])) <= 3
+
+
+ORCA_WATCH = "ding watch --via orca-bot --for Designer --until-ready --generation 1"
+
+
+def agy_watch_hook(command, *, session="fixture", tool="run_command", **args):
+    config = json.loads((ROOT / "hooks.json").read_text())
+    entry, = config["dkitchen"]["PreToolUse"]
+    hook, = entry["hooks"]
+    assert entry["matcher"] == "^run_command$" and hook["type"] == "command"
+    env = {"PATH": os.environ["PATH"]}
+    if session is not None:
+        env["ORCA_AGENT_SESSION_ID"] = session
+    event = {"toolCall": {"name": tool, "args": {"CommandLine": command, "WaitMsBeforeAsync": 1800, **args}}}
+    result = subprocess.run(shlex.split(hook["command"]), cwd=ROOT, env=env, input=json.dumps(event),
+                            stdout=subprocess.PIPE, text=True, check=True, timeout=hook["timeout"])
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("role, args", [
+    ("Designer", {}), ("总设计（训练）", {"IsDaemon": False}), ("'Training designer'", {}),
+])
+def test_agy_watch_hook_sets_daemon_mode(role, args):
+    assert agy_watch_hook(ORCA_WATCH.replace("Designer", role), **args) == {
+        "decision": "allow", "overwrite": {"IsDaemon": True, "WaitMsBeforeAsync": 500},
+    }
+
+
+@pytest.mark.parametrize("context", [{"session": None}, {"session": "  "}, {"tool": "other"}])
+def test_agy_watch_hook_requires_orca_run_command(context):
+    assert agy_watch_hook(ORCA_WATCH, **context) == {"decision": "allow"}
+
+
+@pytest.mark.parametrize("command", [
+    "echo hello", "ding watch --for Designer", "ding watch --via orca-bot --for Designer --background",
+    ORCA_WATCH + " --stop", ORCA_WATCH.replace("Designer", "--help"), ORCA_WATCH.replace("Designer", "$ROLE"),
+    ORCA_WATCH.replace("--generation 1", "--generation 0"), "cd repo && " + ORCA_WATCH,
+    ORCA_WATCH + "; echo done", ORCA_WATCH + "\ntrue", ORCA_WATCH + " | cat", ORCA_WATCH + " >out", ORCA_WATCH + " &",
+])
+def test_agy_watch_hook_leaves_other_commands_unchanged(command):
+    assert agy_watch_hook(command) == {"decision": "allow"}
 
 
 def test_rendering_every_folder_installs_every_template_once(tmp_path):

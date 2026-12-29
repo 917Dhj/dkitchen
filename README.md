@@ -78,6 +78,8 @@ For Antigravity (`agy` CLI and Antigravity App):
 agy plugin install https://github.com/917Dhj/dkitchen
 ```
 
+The agy plugin runs a local Python hook before `run_command`. It sets daemon mode only for the [Orca Bot inbox watch](docs/ding.md#waking-an-orca-bot-with-a-background-command). All commands still go through the usual permission checks.
+
 ### 3. Set up your kitchen
 
 Inside your repo, open Claude Code or Antigravity (`agy`) and run:
@@ -151,6 +153,8 @@ ding send '#42' --from orchestrator --message-file note.md              # messag
 ding launch train -- python train.py                                    # run in tmux, wake me when it exits
 ```
 
+By default, `ding new` from a registered Orca Bot's owner Home Chat starts an [Orca Worker](docs/ding.md#dispatch-an-orca-executor) in an existing linked Git worktree. Native sessions keep native dispatch. Choose the route with `--via auto|native|orca` and the agent with `--executor codex|claude|agy`.
+
 You can address a session by its ID, its name, a standing role (`--role Designer`), or a GitHub issue such as `'#42'`. On Linux, `ding board` also lists long-running processes started without `ding`, so you can spot jobs nobody will be woken for. The full CLI guide is in [docs/ding.md](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md).
 
 <details>
@@ -172,6 +176,10 @@ The roles' everyday steps are `ding` commands too, so they run the same careful 
 - `ding pr` and `ding code-issue` open a PR or an issue in the code repo and record it on the ticket. When the kitchen lives in its own repo, they refuse text that carries kitchen internals, and in a shared repo they require your approval. `ding kitchen link` tells a machine where the kitchen and the code repo are checked out.
 
 </details>
+
+### 👀 dkitchen Watch for Orca
+
+Click **Kitchen** in Orca’s status bar on your Mac to see which tickets need your reply, what changed recently, and which Bots are working. [dkitchen Watch](https://github.com/917Dhj/dkitchen/tree/main/extensions/orca) finds Bot roles on your Mac automatically. You can also connect a Linux host over SSH and see both in the same popover. The interface is in Chinese.
 
 ### 📜 House rules & skills
 

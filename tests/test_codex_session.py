@@ -383,9 +383,11 @@ def test_multi_socket_probes_all_daemons_for_name_uuid_role_and_run(tmp_path, mo
     assert delivered[-1] == (missing_id, "explicit", s1)
 
     # Role held by Codex thread probes all live sockets and routes to the matching daemon.
-    from dkitchen import config, roles
+    from dkitchen import config
     monkeypatch.setattr(config, "load", lambda *a: config.Config(root=tmp_path, repo="example/project"))
-    monkeypatch.setattr(roles, "target", lambda role, cfg: third_id)
+    with monkeypatch.context() as env:
+        env.setenv("CODEX_THREAD_ID", third_id)
+        assert ding.main(["role", "take", "Designer"]) == 0
     assert ding.main(["send", "--role", "Designer", "--message", "hi role"]) == 0
     assert delivered[-1] == (third_id, "hi role", s2)
 
@@ -2395,6 +2397,7 @@ def test_active_delivery_acknowledged_immediately(tmp_path, monkeypatch, capsys,
         return 7, None
 
     monkeypatch.setattr(ding, "task_exit_code", child)
+    monkeypatch.setattr(ding, "time", SimpleNamespace(**vars(ding.time)))
     monkeypatch.setattr(ding.time, "sleep", lambda seconds: pytest.fail("active delivery must not wait"))
 
     def call(method, params):
@@ -4453,6 +4456,7 @@ def test_refused_preflight_preserves_and_hashes_opaque_receipt(tmp_path, preflig
 def test_board_template_ticket_precedes_owner_fallback(tmp_path, monkeypatch, capsys, legacy):
     from dkitchen import config
     monkeypatch.setattr(config, "load", lambda: config.Config(root=tmp_path, repo="o/r"))
+    monkeypatch.setattr(ding, "gh_json", lambda argv: {"state": "OPEN", "comments": []})
     threads = [thread(name="【#26】worker", cwd=str(tmp_path))]
     if legacy:
         threads.append(thread(OTHER_ID, name="Legacy worker", cwd=str(tmp_path)))
@@ -4905,3 +4909,848 @@ def test_process_snapshot_skips_foreign_uid_cmdline_and_second_stat(tmp_path, mo
     assert stat_reads.count("12") == 1
 
 
+@pytest.fixture
+def orca_executor(monkeypatch):
+    from dkitchen import orca
+
+    row = {"repo": "example/kitchen", "ticket": 42, "thread_id": THREAD_ID, "host": orca.local_host(),
+           "runtime_id": "runtime", "session_id": "local-chat", "worktree_id": "repo-id::/work/issue42",
+           "released": True, "pending": False}
+    path = orca.executor_path(THREAD_ID)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(row))
+    place = {"kind": "chat", "agent": "codex", "hostId": "local", "orcaSessionId": row["session_id"],
+             "worktreeId": row["worktree_id"], "state": "done", "title": "Build", "lastAssistantMessage": "Test reply"}
+    result = {"kind": "chat", "orcaSessionId": row["session_id"], "places": [place]}
+    response = {"ok": True, "result": result, "_meta": {"runtimeId": row["runtime_id"]}}
+    calls = []
+
+    def run(argv, **kwargs):
+        assert argv == ["orca", "agent", "show", "local-chat", "--environment", "local", "--json"]
+        assert kwargs["check"] and kwargs["stderr"] == subprocess.DEVNULL
+        assert 0 < kwargs["timeout"] <= 3
+        calls.append(kwargs["timeout"])
+        return SimpleNamespace(stdout=json.dumps(response))
+
+    monkeypatch.setattr(orca.subprocess, "run", run)
+    return SimpleNamespace(row=row, path=path, place=place, result=result, response=response, calls=calls)
+
+
+@pytest.mark.parametrize("state,released,pending,reason", [
+    ("done", True, False, None), ("working", True, False, "working"),
+    ("done", False, False, "not released"), ("done", True, True, "pending"),
+])
+def test_orca_executor_only_clears_a_returned_finished_chat(orca_executor, state, released, pending, reason):
+    from dkitchen import orca
+
+    f = orca_executor
+    f.path.write_text(json.dumps({**f.row, "released": released, "pending": pending}))
+    f.place["state"] = state
+    key = ("example/kitchen", 42, THREAD_ID)
+    assert list(orca.executor_keys()) == [key]
+    status = orca.executor_status(*key)
+    assert (status.thread_id, status.state, status.name, status.cwd, status.reply) == (
+        THREAD_ID, state, "Build", "/work/issue42", "Test reply")
+    assert len(f.calls) == 1
+    if reason:
+        assert reason in status.blocker
+    else:
+        assert status.blocker is None
+
+
+@pytest.mark.parametrize("change", [
+    {"repo": "example/other"}, {"ticket": 43}, {"ticket": 42.0}, {"thread_id": OTHER_ID},
+    {"host": "remote"}, {"session_id": "--environment"}, {"worktree_id": "repo-id::relative"},
+    {"runtime_id": None}, {"released": 1}, {"pending": 0}, {"extra": False},
+])
+def test_orca_executor_refuses_an_invalid_or_foreign_local_binding(orca_executor, change):
+    from dkitchen import orca
+
+    f = orca_executor
+    f.path.write_text(json.dumps({**f.row, **change}))
+    status = orca.executor_status("example/kitchen", 42, THREAD_ID)
+    assert status.state == "unknown" and status.blocker and status.reply is None
+    assert not f.calls
+
+
+def test_orca_executor_refuses_conflicting_local_bindings(orca_executor):
+    from dkitchen import orca
+
+    f = orca_executor
+    with pytest.raises(ValueError):
+        orca.executor_path("../other")
+    f.path.write_text('{"released": false,' + json.dumps(f.row)[1:])
+    assert orca.executor_status("example/kitchen", 42, THREAD_ID).state == "unknown"
+    f.path.write_text(json.dumps(f.row))
+    orca.executor_path(OTHER_ID).write_text(json.dumps({**f.row, "thread_id": OTHER_ID}))
+    assert "conflicting" in orca.executor_status("example/kitchen", 42, THREAD_ID).blocker
+    assert not f.calls
+
+
+@pytest.mark.parametrize("target,change", [
+    ("response", {"_meta": {"runtimeId": "other"}}),
+    ("result", {"kind": "terminal"}), ("result", {"orcaSessionId": "other"}), ("result", {"places": []}),
+    ("place", {"kind": "terminal"}), ("place", {"agent": "agy"}), ("place", {"hostId": "remote"}),
+    ("place", {"server": "another"}), ("place", {"state": None}),
+    ("place", {"worktreeId": "other::/work/issue42"}), ("place", {"orcaSessionId": "other"}),
+    ("place", {"state": "unavailable"}), ("place", {"mainAgentState": "working"}),
+])
+def test_orca_executor_hides_unverified_chat_metadata(orca_executor, target, change):
+    from dkitchen import orca
+
+    getattr(orca_executor, target).update(change)
+    status = orca.executor_status("example/kitchen", 42, THREAD_ID)
+    assert status.state == "unknown" and status.blocker and status.reply is None
+    assert status.name != "Build" and not status.cwd
+
+
+def test_orca_executor_limits_chat_queries_to_the_remaining_budget(orca_executor, monkeypatch):
+    from dkitchen import orca
+
+    f = orca_executor
+    f.result["places"].append(f.place)
+    assert orca.executor_status("example/kitchen", 42, THREAD_ID).state == "unknown"
+    assert orca.executor_status("example/kitchen", 42, THREAD_ID, deadline=0).state == "unknown"
+    assert len(f.calls) == 1
+
+    def timeout(argv, **kwargs):
+        assert 0 < kwargs["timeout"] <= 0.5
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output="private output")
+
+    monkeypatch.setattr(orca.subprocess, "run", timeout)
+    status = orca.executor_status("example/kitchen", 42, THREAD_ID, deadline=orca.time.monotonic() + 0.5)
+    assert status.state == "unknown" and "private" not in status.blocker
+
+
+def test_orca_executor_rechecks_the_local_binding_after_the_query(orca_executor, monkeypatch):
+    from dkitchen import orca
+
+    f = orca_executor
+    show = orca.subprocess.run
+
+    def reassign(argv, **kwargs):
+        f.path.write_text(json.dumps({**f.row, "pending": True}))
+        return show(argv, **kwargs)
+
+    monkeypatch.setattr(orca.subprocess, "run", reassign)
+    status = orca.executor_status("example/kitchen", 42, THREAD_ID)
+    assert status.state == "unknown" and "binding changed" in status.blocker and status.reply is None
+
+
+@pytest.fixture
+def orca_ticket(monkeypatch, orca_executor):
+    from dkitchen import config, orca
+
+    fixture = orca_executor
+    fixture.comments = [{"body": f"Codex owner: {THREAD_ID}\nCodex session: {THREAD_ID}\nOrca executor: {THREAD_ID}"}]
+    monkeypatch.setattr(config, "load", lambda *args: config.Config(root=Path("/work"), repo=fixture.row["repo"]))
+    monkeypatch.setattr(ding, "gh_json", lambda argv: {"body": ""})
+    monkeypatch.setattr(ding, "gh_records", lambda resource: fixture.comments)
+    monkeypatch.setattr(ding, "app_server", lambda *a: pytest.fail("must not connect to a shared App Server"))
+    fixture.target = orca.CHAT_PREFIX + THREAD_ID
+    return fixture
+
+
+def test_orca_executor_queries_use_only_the_bound_chat(orca_ticket, capsys):
+    f = orca_ticket
+    f.place["state"] = "working"
+    for target in (["--issue", "42"], ["#42"], ["example/kitchen#42"], [THREAD_ID]):
+        assert ding.main(["status", *target]) == 0
+        status = json.loads(capsys.readouterr().out)
+        assert status["type"] == "working" and status["transport"] == "orca"
+    assert ding.main(["read", "--issue", "42"]) == 1
+    assert not capsys.readouterr().out
+    f.place["state"] = "done"
+    assert ding.main(["info", "#42"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["id"] == THREAD_ID and info["status"]["blocker"] is None
+    assert ding.main(["read", "#42", "--head"]) == 0
+    assert capsys.readouterr().out == "Test reply\n"
+    f.path.unlink()
+    assert ding.main(["status", "#42"]) == 0
+    assert json.loads(capsys.readouterr().out)["type"] == "unknown"
+    assert ding.main(["read", "#42"]) == 1
+    assert not capsys.readouterr().out
+
+
+def test_orca_executor_history_protects_earlier_owner_without_replacing_current(orca_ticket, monkeypatch):
+    f = orca_ticket
+    f.comments.insert(0, {"body": f"Codex owner: {THREAD_ID}"})
+    f.comments.append({"body": f"Codex owner: {OTHER_ID}"})
+    assert ding.issue_session(42) == OTHER_ID
+    assert ding.ticket_owners(f.row["repo"], 42) == [f.target, OTHER_ID]
+    f.place["state"] = "working"
+    monkeypatch.setattr(ding, "socket_candidates", lambda path: ["/test"])
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(
+        lambda *args: {"data": [thread(THREAD_ID, status="notLoaded"), thread(OTHER_ID, status="idle")]}))
+    status = ding.inspect_ticket_owners(f.row["repo"], 42, None)
+    assert [t["id"] for t in status.idle_codex] == [OTHER_ID]
+    assert [t["id"] for t in status.working] == [f.target]
+
+
+@pytest.mark.parametrize("marker", ["", "invalid", OTHER_ID, THREAD_ID + "\nOrca executor: " + THREAD_ID])
+def test_orca_executor_rejects_conflicting_marker(orca_ticket, marker):
+    f = orca_ticket
+    f.comments[0]["body"] = f"Codex owner: {THREAD_ID}\nOrca executor: {marker}"
+    with pytest.raises(ValueError, match="Orca executor"):
+        ding.inspect_ticket_owners(f.row["repo"], 42, None)
+    assert not f.calls
+
+
+def test_orca_executor_guards_commands_and_replacement_even_without_mapping(orca_ticket, monkeypatch, tmp_path, capsys):
+    f = orca_ticket
+    f.path.unlink()
+    monkeypatch.setattr(ding.inbox, "current_session", lambda: ("codex", OTHER_ID))
+    monkeypatch.setattr(ding, "socket_for_thread", lambda *a: pytest.fail("unexpected socket routing"))
+    monkeypatch.setattr(ding, "task_exit_code", lambda *a, **kw: pytest.fail("unexpected job"))
+    for command in (["claim", "#42", "--replace"], ["new", "--issue", "42", "--print", "--message", "Go", "--replace"],
+                    ["rename", "#42", "--name", "new"],
+                    ["run", "#42", "--message", "exit", "--record", str(tmp_path / "job"), "--", "true"]):
+        assert ding.main(command) == 1
+        assert "Orca" in capsys.readouterr().err
+    assert not f.calls
+
+
+def test_orca_executor_guard_does_not_fall_back_to_a_socket(orca_ticket, capsys):
+    f = orca_ticket
+    f.path.write_text("corrupt")
+    for command in (["send", "--from", "fixture", THREAD_ID, "hello"],
+                    ["send", "--from", "fixture", "#42", "hello"]):
+        assert ding.main(command) == 1
+        assert "read-only" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="read-only"):
+        ding.wake_socket(THREAD_ID, None, "/hint")
+    f.comments = [{"body": f"Codex owner: {THREAD_ID}"}]
+    with pytest.raises(ValueError, match="binding"):
+        ding.inspect_ticket_owners(f.row["repo"], 42, None)
+
+
+def test_orca_executor_checks_every_job_until_its_notification_finishes(orca_ticket, tmp_path):
+    f = orca_ticket
+    record = tmp_path / "job.jsonl"
+    def blocker():
+        return ding.inspect_ticket_owners(f.row["repo"], 42, None).orca_owners[0].blocker
+    with ding.registered_run(THREAD_ID, record) as started:
+        ding.append_jsonl(record, {"event": "task_exit", "run_id": started, "thread_id": THREAD_ID, "exit_code": 0})
+        with ding.registered_run(THREAD_ID, record) as later:
+            ding.append_jsonl(record, {"event": "task_exit", "run_id": later, "thread_id": THREAD_ID, "exit_code": 0})
+            ding.append_jsonl(record, {"event": "notification", "run_id": later, "thread_id": THREAD_ID,
+                                       "outcome": "started"})
+        assert "running" in blocker()
+    assert "notify_unknown" in blocker()
+    ding.append_jsonl(record, {"event": "notification", "run_id": started, "thread_id": THREAD_ID, "outcome": "started"})
+    assert blocker() is None
+    ding.run_registry().write_text("{")
+    with pytest.raises(ValueError, match="verify Orca executor jobs"):
+        blocker()
+
+
+def test_orca_executor_protects_overlapping_native_copies(orca_executor, tmp_path):
+    from dkitchen import copies
+
+    root = tmp_path / "nested"
+    root.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    orca_executor.path.write_text(json.dumps({**orca_executor.row, "worktree_id": f"id::{root}"}))
+    for path, action in ((tmp_path, "keep"), (root, "keep"), (other, "remove")):
+        entry = {"ticket": "example/kitchen#41", "kind": "dir", "path": str(path)}
+        assert copies.plan(entry, [entry])[0] == action
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_orca_executor_board_checks_ticket_before_reading_shared_replies(orca_ticket, monkeypatch, capsys, named):
+    f = orca_ticket
+    f.path.unlink()
+    def call(method, params):
+        assert method == "thread/list"
+        name = "【#42】worker" if named else "worker"
+        return {"data": [thread(THREAD_ID, name=name, status="idle", cwd="/work")]}
+    def view(argv):
+        assert argv[:3] == ["issue", "view", "42"]
+        return {"state": "OPEN", "comments": f.comments}
+    def lookup():
+        assert not named
+        return {f.target: {42}}
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(call))
+    monkeypatch.setattr(ding, "gh_json", view)
+    monkeypatch.setattr(ding, "issue_map", lookup)
+    monkeypatch.setattr(ding, "claude_rows", lambda *a, **kw: [])
+    assert ding.main(["board", "--all", "--socket", "/test.sock"]) == 0
+    _, row = capsys.readouterr().out.splitlines()
+    assert row.split("\t")[2:5] == ["unknown", "#42", ""]
+    assert not f.calls
+
+
+def test_orca_executor_board_deduplicates_and_keeps_unknown_out_of_idle(orca_ticket, monkeypatch, capsys):
+    from dkitchen import watch
+    f = orca_ticket
+    f.place.update(state="working", title="【#999】wrong name")
+    def call(method, params):
+        assert method == "thread/list"
+        return {"data": [thread(THREAD_ID, status="notLoaded", cwd="/work")]}
+    monkeypatch.setattr(ding, "app_server", lambda path: server_calls(call))
+    monkeypatch.setattr(ding, "claude_rows", lambda *a, **kw: [])
+    for state in ("working", "unknown"):
+        if state == "unknown":
+            f.place.update(hostId="remote")
+        assert ding.main(["board", "--all", "--no-issue-lookup", "--socket", "/test.sock"]) == 0
+        table = capsys.readouterr().out
+        _, row = table.splitlines()
+        assert row.split("\t")[2:5] == [state, "#42", ""]
+        assert watch.board_running(table) == {42}
+
+@pytest.fixture
+def orca_dispatch(tmp_path, monkeypatch):
+    """All state transitions use the real dispatcher. No GitHub, Chat, tmux or socket connections."""
+    import os
+
+    from dkitchen import agy, copies, orca, orca_mail, orca_worker
+
+    cwd = ticket_repo(tmp_path)
+    monkeypatch.chdir(cwd)
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID", raising=False)
+    monkeypatch.delenv("ORCA_STRUCTURED_SESSION", raising=False)
+    f = SimpleNamespace(repo="example/project", ticket=42, launches=[], sends=[], waits=[], owners=[], comments=[],
+                        result="timed_out", failure="", cwd=cwd, worktree={
+                            "host": orca.local_host(), "runtime_id": "runtime",
+                            "worktree_id": f"test::{cwd}", "instance_id": "instance"})
+    f.path = ding.dispatch_path(f.repo, 42)
+    f.brief = ["--cwd", str(cwd), "--name", "probe", "--message", "Write tests"]
+    f.argv = ["new", "--via", "orca", "--executor", "codex", "--issue", "42", *f.brief]
+    f.intent = lambda: json.loads(f.path.read_text())
+    f.mode = "structured"
+
+    def launch(row, spec):
+        assert ding.dispatch_record(f.repo, row["ticket"])["phase"] == "launching"
+        assert "ding claim example/project#" in spec and "Write tests" not in spec
+        f.launches.append((row["executor"], spec))
+        f.thread = row["thread_id"]
+        f.binding = orca.executor_path(f.thread)
+        if f.failure == "lost":
+            raise orca.ExecutorError("lost")
+        if f.failure == "mismatch":
+            raise orca_worker.LaunchError({"dispatchId": "ctx_1", "taskId": "task_1"})
+        if f.failure == "replaced":
+            f.worktree["instance_id"] = "changed"
+        return {"run_id": "run_1", "task_id": "task_1", "dispatch_id": "ctx_1",
+                "session_id": "handle", "mode": f.mode, "process_id": "incarnation", "request_id": OTHER_ID,
+                "chat_id": "chat" if f.mode == "structured" else None}
+
+    def verify(row, *, caller=False):
+        if caller and (os.environ.get("ORCA_AGENT_SESSION_ID") != row["chat_id"]
+                       or f.mode == "terminal" and os.environ.get("ORCA_TERMINAL_HANDLE") != "handle"):
+            raise orca.ExecutorError("wrong caller")
+
+    def send(binding, text, client_id):
+        assert binding["session_id"] == "handle" and binding["dispatch_id"] == "ctx_1"
+        assert "brief" not in binding
+        f.sends.append((text, client_id))
+        if f.failure == "lost":
+            raise orca.ExecutorError("lost", request_id=client_id)
+        return {"request_id": client_id, "message_id": "msg_1"}
+
+    def wait(binding, request, **kw):
+        assert request == f.sends[-1][1] and kw["message"] == f.sends[-1][0]
+        f.waits.append(request)
+        return {"request_id": request, "message_id": "msg_1", "state": f.result,
+                "outcome": "success" if f.result == "done" else None}
+
+    def post(repo, number, body):
+        assert f.intent()["phase"] == "claiming"
+        assert json.loads(f.binding.read_text())["pending"]
+        assert ding.owner_references(body) == [orca.CHAT_PREFIX + f.thread]
+        assert not any(value in body for value in ("runtime", str(cwd), "instance", "Write tests", "Codex owner"))
+        f.comments.append(body)
+        f.owners.append(orca.CHAT_PREFIX + f.thread)
+        if f.failure == "post":
+            raise ValueError("lost GitHub reply")
+        return "fixture"
+
+    def claim(chat="chat"):
+        if f.mode == "structured":
+            monkeypatch.setenv("ORCA_AGENT_SESSION_ID", chat)
+        else:
+            monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "handle" if chat == "chat" else "wrong")
+        return ding.main(["claim", "example/project#42", "--orca-worker", f.thread])
+
+    f.claim = claim
+    monkeypatch.setattr(copies, "linked_worktree", lambda path: cwd)
+    monkeypatch.setattr(ding, "ticket_owners", lambda *a: f.owners.copy())
+    monkeypatch.setattr(ding, "ticket_body", lambda *a: "")
+    monkeypatch.setattr(ding, "ticket_state", lambda *a: "open")
+    monkeypatch.setattr(ding, "post_owner", post)
+    monkeypatch.setattr(ding, "gh_json", lambda *a: pytest.fail("unexpected gh request"))
+    monkeypatch.setattr(ding, "app_server", lambda *a: pytest.fail("unexpected App Server"))
+    monkeypatch.setattr(ding, "socket_for_thread", lambda *a: pytest.fail("unexpected socket routing"))
+    monkeypatch.setattr(agy, "available", lambda: pytest.fail("unexpected native agy probe"))
+    monkeypatch.setattr(orca, "_metadata", lambda *a, **kw: pytest.fail("unexpected Orca invocation"))
+    monkeypatch.setattr(orca, "executor_worktree", lambda *a, **kw: f.worktree.copy())
+    monkeypatch.setattr(orca_worker, "verify", verify)
+    monkeypatch.setattr(orca_worker, "start", launch)
+    monkeypatch.setattr(orca_worker, "status", lambda row, **kw: orca.ExecutorStatus(
+        f.thread, "working", "test", str(cwd), None, "still working"))
+    monkeypatch.setattr(orca_mail, "send", send)
+    monkeypatch.setattr(orca_mail, "wait", wait)
+    return f
+
+
+@pytest.fixture
+def dispatch_bot(orca_dispatch, monkeypatch):
+    from dkitchen import orca
+
+    f = orca_dispatch
+    binding = orca.Binding(orca.local_host(), "bot", "home")
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "continuation")
+    monkeypatch.setattr(orca, "current", lambda: binding)
+    monkeypatch.setattr(orca, "verify", lambda bot: binding)
+    assert ding.main(["role", "take", "Orchestrator", "--via", "orca-bot", "--bot", "bot"]) == 0
+    f.argv = ["new", "--issue", "42", *f.brief]
+    return f
+
+
+@pytest.mark.parametrize("provider", ["CODEX_THREAD_ID", "CLAUDE_CODE_HOST_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"])
+def test_new_defaults_to_worker_for_standing_bot_even_with_native_id(dispatch_bot, monkeypatch, provider):
+    f = dispatch_bot
+    monkeypatch.setenv(provider, THREAD_ID)
+    assert ding.main(f.argv) == 0
+    assert [agent for agent, _ in f.launches] == ["codex"]
+
+
+@pytest.mark.parametrize("config_via,override", [("orca", None), ("native", "orca")])
+def test_orca_route_and_executor_defaults_are_independent(orca_dispatch, config_via, override):
+    f = orca_dispatch
+    (f.cwd / ".dkitchen.toml").write_text(
+        f'repo = "example/project"\n[executor]\nvia = "{config_via}"\ndefault = "agy"\n')
+    flags = ["--via", override] if override else []
+    assert ding.main(["new", *flags, "--issue", "42", *f.brief]) == 0
+    assert [agent for agent, _ in f.launches] == ["agy"]
+
+
+def test_auto_overrides_native_kitchen_from_bot(dispatch_bot, capsys):
+    f = dispatch_bot
+    (f.cwd / ".dkitchen.toml").write_text(
+        'repo = "example/project"\n[executor]\nvia = "native"\ndefault = "claude"\n')
+    assert ding.main(f.argv) == 0
+    assert "Claude Code session" in capsys.readouterr().err and not f.launches
+    assert ding.main([*f.argv, "--via", "auto", "--executor", "codex"]) == 0
+    assert [agent for agent, _ in f.launches] == ["codex"]
+
+
+@pytest.mark.parametrize("flags", [[], ["--via", "auto"], ["--via", "native"]])
+def test_native_caller_ignores_another_sessions_standing_bot(dispatch_bot, monkeypatch, capsys, flags):
+    f = dispatch_bot
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID")
+    monkeypatch.setenv("CLAUDE_CODE_HOST_SESSION_ID", THREAD_ID)
+    if flags:
+        (f.cwd / ".dkitchen.toml").write_text('repo = "example/project"\n[executor]\nvia = "orca"\n')
+    assert ding.main([*f.argv, "--executor", "claude", *flags]) == 0
+    assert "Claude Code session" in capsys.readouterr().err and not f.launches
+
+
+def test_auto_uses_split_kitchen_role_and_code_worktree(dispatch_bot, monkeypatch):
+    from dkitchen import kitchens
+
+    f = dispatch_bot
+    kitchen = f.cwd / "kitchen"
+    kitchen.mkdir()
+    (kitchen / ".dkitchen.toml").write_text(
+        'repo = "example/project"\ncode = "example/code"\n[executor]\ndefault = "claude"\n')
+    kitchens.write({"example/code": kitchens.Entry(kitchen=kitchen, code=f.cwd)})
+    monkeypatch.setattr(kitchens, "origin", lambda path: "example/code" if path == f.cwd else None)
+    monkeypatch.chdir(kitchen)
+    assert ding.main(f.argv) == 0
+    assert [agent for agent, _ in f.launches] == ["claude"]
+    row = f.intent()
+    assert row["repo"] == f.repo and row["cwd"] == str(f.cwd)
+    assert str(kitchen / "AGENTS.md") in row["brief"]
+
+
+@pytest.mark.parametrize("marker", ["ORCA_AGENT_SESSION_ID", "ORCA_STRUCTURED_SESSION", "ORCA_TERMINAL_HANDLE"])
+def test_auto_refuses_unknown_orca_caller_before_opening_ticket(orca_dispatch, monkeypatch, capsys, marker):
+    from dkitchen import orca
+
+    f = orca_dispatch
+    monkeypatch.setenv(marker, "unverified")
+    monkeypatch.setattr(orca, "current", lambda: orca.Binding(orca.local_host(), "unregistered", "home"))
+    args = ["new", "--parent", "41", *f.brief]
+    assert ding.main(args) == 1
+    assert "--via" in capsys.readouterr().err and not f.launches
+    assert ding.main(["new", "--via", "native", "--executor", "claude", "--issue", "42", *f.brief]) == 0
+    assert "Claude Code session" in capsys.readouterr().err
+
+
+def test_auto_does_not_route_a_bot_from_another_kitchen(dispatch_bot, capsys):
+    f = dispatch_bot
+    (f.cwd / ".dkitchen.toml").write_text('repo = "other/kitchen"\n')
+    assert ding.main(f.argv) == 1
+    assert "standing role" in capsys.readouterr().err and not f.launches
+
+
+def test_auto_refuses_bot_holding_multiple_roles(dispatch_bot, capsys):
+    assert ding.main(["role", "take", "Designer", "--via", "orca-bot", "--bot", "bot"]) == 0
+    assert ding.main(dispatch_bot.argv) == 1
+    assert "standing role" in capsys.readouterr().err and not dispatch_bot.launches
+
+
+def test_auto_does_not_fall_back_when_orca_is_unavailable(dispatch_bot, monkeypatch, capsys):
+    from dkitchen import orca
+
+    def down():
+        raise ValueError("Local Orca CLI is unavailable")
+
+    monkeypatch.setattr(orca, "current", down)
+    assert ding.main([*dispatch_bot.argv, "--executor", "claude"]) == 1
+    captured = capsys.readouterr()
+    assert "unavailable" in captured.err and "Write tests" not in captured.out
+    assert not dispatch_bot.launches
+
+
+@pytest.mark.parametrize("executor", ["codex", "claude", "agy"])
+@pytest.mark.parametrize("mode", ["structured", "terminal"])
+def test_orca_dispatch_shares_brief_only_with_verified_worker(orca_dispatch, capsys, executor, mode):
+    f = orca_dispatch
+    f.mode = mode
+    f.argv[4] = executor
+    assert ding.main(f.argv) == 0
+    assert capsys.readouterr().out == "dispatch:ctx_1\n"
+    assert f.launches[0][0] == executor and f.path.stat().st_mode & 0o777 == 0o600
+    assert f.claim("other") == 1
+    assert not f.comments and "Write tests" not in capsys.readouterr().out
+    assert f.claim() == 0
+    assert "Write tests" in capsys.readouterr().out
+    assert ding.calling_executor()["dispatch_id"] == "ctx_1"
+    assert "brief" not in json.loads(f.binding.read_text())
+    assert len(f.comments) == 1 and not f.sends
+    assert ding.main(["claim", "43"]) == 1
+
+
+def test_orca_new_issue_serializes_two_dispatchers_and_guards_the_unclaimed_worktree(orca_dispatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dkitchen import orca
+
+    f = orca_dispatch
+    sync = threading.Barrier(2)
+
+    def new(_):
+        sync.wait(timeout=5)
+        return ding.main(f.argv)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(new, [0, 1])) == [0, 1]
+    assert len(f.launches) == 1 and not f.sends and not f.comments
+    assert f.intent()["phase"] == "sent"
+    assert orca.protects_copy(f.cwd) and orca.protects_copy(f.cwd.parent)
+    assert ding.main(["close", "42"]) == 1
+    assert ding.main(["new", "--issue", "42", "--print", "--replace", "--message", "replace"]) == 1
+    assert ding.main(["relay", "42", "--to", "claude:other", "--message", "replace"]) == 1
+    assert not ding.inbox.take("other")
+
+
+@pytest.mark.parametrize("failure", ["lost", "mismatch", "replaced"])
+def test_orca_new_issue_never_launches_twice_after_lost_response(orca_dispatch, failure):
+    f = orca_dispatch
+    f.failure = failure
+    assert ding.main(f.argv) == 1
+    assert not f.sends and not f.comments
+    f.failure = ""
+    assert ding.main([*f.argv[:-1], "a different assignment"]) == 1
+    assert f.intent()["phase"] == "unconfirmed"
+    if failure == "mismatch":
+        assert f.intent()["dispatch_id"] == "ctx_1"
+    assert ding.main(f.argv) == f.claim() == 1
+    assert len(f.launches) == 1 and not f.sends and not f.comments
+    assert ding.main(["relay", "42", "--to", "claude:other", "--message", "replace"]) == 1
+
+
+@pytest.mark.parametrize("option", [["--replace"], ["--socket", "/test.sock"], ["--print"], ["--model", "other"],
+                                    ["--project", "other"]])
+def test_orca_new_issue_rejects_unsupported_options(orca_dispatch, option):
+    f = orca_dispatch
+    assert ding.main([*f.argv, *option]) == 1
+    assert ding.main(["new", "--executor", "codex", "--via", "orca", "--parent", "42", "--message", "go"]) == 1
+    assert not f.path.exists() and not f.launches
+
+
+def test_auto_parent_opens_and_dispatches_only_the_child(dispatch_bot, monkeypatch, capsys):
+    f = dispatch_bot
+    created = []
+
+    def create(repo, parent, title, body):
+        created.append((repo, parent, title, body))
+        return 42
+
+    monkeypatch.setattr(ding, "create_sub_issue", create)
+    monkeypatch.setattr(ding, "ticket_body", lambda repo, n: "Depends on: #40" if n == 41 else "")
+    args = ["new", "--parent", "41", "--title", "Child", *f.brief]
+    assert ding.main(args) == 1
+    assert not created and not f.launches
+    args += ["--deps-open", "independent"]
+    assert ding.main(args) == 0
+    body = "Parent: #41\n\nDependencies still open at dispatch: example/project#40. Reason: independent"
+    assert created == [(f.repo, 41, "Child", body)]
+    assert f.intent()["name"] == "【#42】probe" and f.intent()["deps_open"] is None
+    assert "ding claim example/project#42 --orca-worker" in f.launches[0][1]
+    assert not ding.dispatch_record(f.repo, 41)
+    assert ding.main(args) == 1
+    assert len(created) == len(f.launches) == 1
+    assert f.claim() == 0
+    assert "Write tests" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failure", ["main", "unrecognized", "options", "handoff"])
+def test_auto_parent_preflights_before_creating_child(dispatch_bot, monkeypatch, failure):
+    from dkitchen import copies, orca, roles
+
+    f = dispatch_bot
+    args = ["new", "--parent", "41", *f.brief]
+    if failure == "main":
+        monkeypatch.setattr(copies, "linked_worktree", lambda path: None)
+    elif failure == "unrecognized":
+        def missing(cwd):
+            raise orca.ExecutorError("unrecognized worktree")
+        monkeypatch.setattr(orca, "executor_worktree", missing)
+    elif failure == "options":
+        args += ["--print"]
+    else:
+        def handoff(*args):
+            record = roles.holder("Orchestrator", f.repo)
+            ding.append_jsonl(roles.registry(f.repo), dict(record, generation=2))
+            return ""
+        monkeypatch.setattr(ding, "ticket_body", handoff)
+    assert ding.main(args) == 1
+    assert not f.launches and not f.path.exists()
+
+
+@pytest.mark.parametrize("changed", ["worktree", "holder"])
+def test_orca_parent_rechecks_worktree_and_role_before_launch(dispatch_bot, monkeypatch, capsys, changed):
+    from dkitchen import roles
+
+    f = dispatch_bot
+
+    def create(*args):
+        if changed == "worktree":
+            f.worktree["instance_id"] = "another"
+        else:
+            record = roles.holder("Orchestrator", f.repo)
+            ding.append_jsonl(roles.registry(f.repo), dict(record, generation=2))
+        return 42
+
+    monkeypatch.setattr(ding, "create_sub_issue", create)
+    assert ding.main(["new", "--parent", "41", *f.brief]) == 1
+    assert not f.launches and not f.path.exists()
+    assert ("#42" if changed == "worktree" else "changed hands") in capsys.readouterr().err
+
+
+def test_orca_parent_lost_launch_does_not_dispatch_or_open_another_child(dispatch_bot, monkeypatch, capsys):
+    f = dispatch_bot
+    created = []
+    monkeypatch.setattr(ding, "create_sub_issue", lambda *args: created.append(args) or 42)
+    f.failure = "lost"
+    args = ["new", "--parent", "41", *f.brief]
+    assert ding.main(args) == 1
+    assert "unconfirmed" in capsys.readouterr().err
+    assert ding.main(args) == 1
+    assert f.intent()["phase"] == "unconfirmed" and len(created) == len(f.launches) == 1
+
+
+def test_orca_parent_concurrent_dispatchers_create_only_one_child(dispatch_bot, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    f = dispatch_bot
+    created = []
+    monkeypatch.setattr(ding, "create_sub_issue", lambda *args: created.append(args) or 42)
+    sync = threading.Barrier(2)
+
+    def dispatch(_):
+        sync.wait(timeout=5)
+        return ding.main(["new", "--parent", "41", *f.brief])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(dispatch, [0, 1])) == [0, 1]
+    assert len(created) == len(f.launches) == 1
+
+
+def test_orca_parent_reports_child_after_attachment_timeout(dispatch_bot, monkeypatch, capsys):
+    f = dispatch_bot
+
+    def gh(argv):
+        if argv[1].endswith("/sub_issues"):
+            raise subprocess.TimeoutExpired("gh", 60)
+        return {"number": 42, "id": 9000}
+
+    monkeypatch.setattr(ding, "gh_json", gh)
+    assert ding.main(["new", "--parent", "41", *f.brief]) == 1
+    assert "--issue 42" in capsys.readouterr().err
+    assert not f.path.exists() and not f.launches
+
+
+def test_orca_assignment_mismatch_blocks_claim(orca_dispatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == 0
+    f.path.write_text(json.dumps(dict(f.intent(), brief="another brief")))
+    assert f.claim() == 1 and not f.comments
+
+
+def test_orca_worktree_is_reserved_across_tickets(orca_dispatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == 0
+    f.argv[6] = "43"
+    assert ding.main(f.argv) == 1
+    assert len(f.launches) == 1 and not ding.dispatch_record(f.repo, 43)
+
+
+def test_orca_claim_reconciles_a_lost_owner_response_without_reposting(orca_dispatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == 0
+    f.failure = "post"
+    assert f.claim() == 1
+    assert f.intent()["phase"] == "claiming" and json.loads(f.binding.read_text())["pending"]
+    assert f.claim(OTHER_ID) == 1
+    assert f.claim() == f.claim() == 0
+    assert f.intent()["phase"] == "claimed" and not json.loads(f.binding.read_text())["pending"]
+    assert len(f.comments) == 1
+    assert ding.main(f.argv) == 1
+    assert not f.sends
+
+
+def test_orca_run_preserves_exit_and_checks_only_the_original_request(orca_dispatch, monkeypatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == f.claim() == 0
+    job = f.cwd / "run.jsonl"
+    commands = []
+    monkeypatch.setattr(ding, "task_exit_code", lambda cmd, **kw: (commands.append(cmd) or 7, None))
+    f.failure = "lost"
+    assert ding.main(["run", f.thread, "--record", str(job), "--message", "update", "--", "task"]) == 7
+    exited, notification = map(json.loads, job.read_text().splitlines())
+    assert exited["exit_code"] == 7 and notification["outcome"] == "unknown"
+    assert notification["request_id"] == f.sends[-1][1] and notification["client_message_id"] == exited["client_message_id"]
+    run, = ding.registered_runs()
+    assert ding.run_state(run, strict=True) == "notify_unknown"
+    f.result = "done"
+    assert ding.main(["delivery", exited["client_message_id"], "--record", str(job)]) == 0
+    assert ding.run_state(run, strict=True) == "exited(7)"
+    assert commands == [["task"]] and len(f.sends) == 1
+
+def test_orca_release_waits_for_reply_and_keeps_worktree(orca_dispatch, monkeypatch, capsys):
+    from dkitchen import orca
+
+    f = orca_dispatch
+    assert ding.main(f.argv) == f.claim() == 0
+    assert ding.main(["send", f.thread, "--from", "Verifier", "check"]) == 0
+    before = json.loads(f.binding.read_text())
+    chat = orca.ExecutorStatus(f.thread, "done", "test", str(f.cwd), None, orca.HANDBACK_REQUIRED)
+    monkeypatch.setattr(orca, "executor_status", lambda *args, **kwargs: chat)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    assert ding.main(["release", "42"]) == 1
+    assert "ding delivery" in capsys.readouterr().err
+    assert json.loads(f.binding.read_text()) == before
+    f.result = "done"
+    assert ding.main(["delivery", f.sends[-1][1]]) == 0
+    assert ding.main(["release", "42"]) == ding.main(["release", "42"]) == 0
+    assert json.loads(f.binding.read_text()) == dict(before, released=True)
+    assert orca.protects_copy(f.cwd) and len(f.sends) == len(f.launches) == 1
+
+
+def test_orca_run_rejects_another_ticket_and_session_before_starting(orca_dispatch, monkeypatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == f.claim() == 0
+    monkeypatch.setattr(ding, "task_exit_code", lambda *a, **kw: pytest.fail("unexpected job"))
+    with pytest.raises(ValueError, match="different ticket"):
+        ding.executor_route(f.thread, "example/other#42")
+    row = json.loads(f.binding.read_text())
+    f.binding.write_text(json.dumps(dict(row, session_id="substituted")))
+    assert ding.main(["run", f.thread, "--record", str(f.cwd / "log"), "--message", "go", "--", "job"]) == 1
+    assert not ding.registered_runs()
+
+
+def test_orca_release_cannot_clear_a_different_dispatch(orca_dispatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == f.claim() == 0
+    changed = dict(f.intent(), dispatch_id="different")
+    f.path.write_text(json.dumps(changed))
+    assert ding.main(["release", "42"]) == 1
+    assert f.intent() == changed and not json.loads(f.binding.read_text())["released"]
+
+
+def test_orca_worker_refusal_and_unknown_handoff_have_distinct_release_effects(orca_dispatch, monkeypatch):
+    from dkitchen import orca, orca_mail
+
+    f = orca_dispatch
+    assert ding.main(f.argv) == f.claim() == 0
+    cmd = ["send", f.thread, "--from", "Verifier", "update"]
+    f.failure = "lost"
+    assert ding.main(cmd) == 1
+    lost = f.sends[-1][1]
+    assert ding.outstanding_messages(f.intent()) == {lost}
+
+    def refuse(*args):
+        raise orca.HandoffRefused("busy")
+
+    monkeypatch.setattr(orca_mail, "send", refuse)
+    assert ding.main(cmd) == 1
+    refused = json.loads(ding.sent_log().read_text().splitlines()[-1])["client_message_id"]
+    assert ding.check_delivery(refused, ding.sent_log(), None) == {"state": "refused"}
+    assert ding.outstanding_messages(f.intent()) == {lost}
+    f.result = "done"
+    assert ding.main(["delivery", lost]) == 0
+    assert len(f.sends) == 1 and not ding.outstanding_messages(f.intent())
+
+
+def test_orca_claimed_worker_launch_routes_back_to_dispatch(orca_dispatch, monkeypatch):
+    f = orca_dispatch
+    f.mode = "terminal"
+    f.argv[4] = "agy"
+    assert ding.main(f.argv) == f.claim() == 0
+    calls = []
+
+    def run(argv, **kw):
+        if argv[:2] == ["git", "rev-parse"]:
+            return subprocess.CompletedProcess(argv, 0, str(f.cwd), "")
+        assert Path(argv[0]).name == "tmux"
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(ding.shutil, "which", lambda *_: "/bin/tmux")
+    monkeypatch.setattr(ding, "prune_launch_logs", lambda *args: None)
+    assert ding.main(["launch", "job", "--", "example"]) == 0
+    assert len(calls) == 1
+    command = calls[0][-1]
+    assert "unset ORCA_AGENT_SESSION_ID ORCA_TERMINAL_HANDLE" in command
+    assert f"run {f.thread}" in command and "--orca-pin" in command
+    assert "CODEX_THREAD_ID=" not in " ".join(calls[0])
+
+
+def test_orca_bootstrap_never_falls_through_to_native_claim(orca_dispatch, monkeypatch):
+    f = orca_dispatch
+    assert ding.main(f.argv) == 0
+    spec = f.launches[0][1]
+    command = shlex.split(spec.split("`")[1])
+    assert command == ["ding", "claim", "example/project#42", "--orca-worker", f.thread]
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "some-terminal")
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD_ID)
+    monkeypatch.setattr(ding, "claim_native", lambda *args: pytest.fail("native claim"))
+    assert ding.main([*command[1:-1], OTHER_ID]) == 1
+    monkeypatch.setenv("XDG_STATE_HOME", str(f.cwd / "other-state"))
+    assert ding.main(command[1:]) == 1
+    assert not f.comments
+
+
+@pytest.mark.parametrize("provider, variable", [
+    ("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"), ("agy", "ANTIGRAVITY_CONVERSATION_ID"),
+])
+def test_orca_worker_signs_with_provider_id_but_routes_by_dispatch(orca_dispatch, monkeypatch, provider, variable):
+    from dkitchen import orca
+
+    f = orca_dispatch
+    f.argv[4] = provider
+    assert ding.main(f.argv) == 0
+    monkeypatch.setenv(variable, OTHER_ID)
+    assert f.claim() == 0
+    assert f"{provider.capitalize()} session: {OTHER_ID}" in f.comments[0]
+    assert ding.owner_references(f.comments[0]) == [orca.CHAT_PREFIX + f.thread]
+    assert ding.calling_executor()["thread_id"] == f.thread

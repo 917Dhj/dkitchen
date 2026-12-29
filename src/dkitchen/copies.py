@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-from dkitchen import ding, inbox, kitchens
+from dkitchen import ding, inbox, kitchens, orca
 from dkitchen.config import Config, validate_scratch_root
 from dkitchen.orchestrate import call, fail
 
@@ -177,6 +177,8 @@ def plan(entry: dict, registered: list[dict], *, ignore_dirty: tuple[str, ...] =
         return "gone", "no longer exists"
     if reason := protected(path):
         return "keep", reason
+    if orca.protects_copy(path):
+        return "keep", "cannot exclude an Orca executor worktree"
     if Path.cwd().resolve().is_relative_to(path):
         return "keep", "holds the current directory"
     others = sorted({other["ticket"] for other in registered
@@ -206,6 +208,8 @@ def remove(entry: dict, *, ignore_dirty: tuple[str, ...] = ()) -> str | None:
     """Delete the copy; the reason it stayed, or None."""
     path = Path(entry["path"])
     try:
+        if orca.protects_copy(path):
+            return "cannot exclude an Orca executor worktree"
         if entry["kind"] == "dir":
             shutil.rmtree(path)
             return None
@@ -611,9 +615,64 @@ def archive_codex_owners(idle_codex: list[dict], *, dry_run: bool = False) -> No
                 print(f"ding: could not archive {_format_owner(owner)}: {reason}", file=sys.stderr)
 
 
+def ticket_roots(repo: str, number: int, chats) -> set[Path]:
+    roots = {Path(chat.cwd).resolve() for chat in chats if chat.cwd}
+    roots.update(Path(entry["path"]).resolve() for entry in entries() if entry["ticket"] == f"{repo}#{number}")
+    return roots
+
+
+def _orca_close_blocker(repo: str, number: int, status: ding.TicketOwnerStatus) -> str | None:
+    from dkitchen.watch import SHELLS
+
+    for chat in status.orca_owners:
+        if chat.blocker is not None:
+            return f"Orca executor {chat.thread_id}: {chat.blocker}"
+    if status.working:
+        return "executor still working: " + ", ".join(_format_owner(owner) for owner in status.working)
+    if (status.codex_unreachable or status.probe_errors or status.missing_codex
+            or any(owner.get("status") not in {"idle", "notLoaded"} for owner in status.idle_codex)):
+        return "could not verify all Codex owners"
+
+    # The watch poll treats an unavailable tmux as empty. Closing needs a fresh, successful check.
+    try:
+        result = subprocess.run(["tmux", "list-panes", "-a", "-F",
+                                 "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{pane_current_path}"],
+                                capture_output=True, text=True, timeout=1, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return "could not verify tmux jobs"
+    if result.returncode:
+        if re.fullmatch(r"no server running on .+|error connecting to .+ \(No such file or directory\)",
+                        result.stderr.strip()):
+            return None
+        return "could not verify tmux jobs"
+    roots = ticket_roots(repo, number, status.orca_owners)
+    for line in result.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 4 or fields[1] not in {"0", "1"}:
+            return "could not verify tmux pane"
+        name, dead, command, cwd = fields
+        if dead == "1" or command in SHELLS:
+            continue
+        if not command or not Path(cwd).is_absolute():
+            return "could not verify tmux pane"
+        path = Path(cwd).resolve()
+        if re.search(rf"issue{number}(?!\d)", name) or any(path.is_relative_to(root) for root in roots):
+            return "tmux job still running"
+    return None
+
+
 def close(args, settings: Config) -> int:
     repo = settings.kitchen_repo()
     ticket = f"{repo}#{args.ticket}"
+    owner_status = None
+    try:
+        owners = ding.ticket_owners(repo, args.ticket)
+        if args.dry_run or ding.orca_owner_threads(repo, args.ticket, owners):
+            owner_status = ding.inspect_ticket_owners(repo, args.ticket, args.socket, owners=owners)
+            if owner_status.orca_owners and (reason := _orca_close_blocker(repo, args.ticket, owner_status)):
+                return fail(f"cannot close {ticket}: {reason}")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return fail(f"could not verify owners for {ticket}: {exc}")
     if args.dry_run:
         print(f"would close {ticket}")
     else:
@@ -622,19 +681,23 @@ def close(args, settings: Config) -> int:
         if result.returncode:
             return fail(f"could not close {ticket}: {result.stderr.strip() or result.returncode}")
         print(f"closed {ticket}")
+    if owner_status is None:
+        # A native executor can start work while gh is closing the ticket.
+        try:
+            owner_status = ding.inspect_ticket_owners(repo, args.ticket, args.socket)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"ding: keeping sessions and copies for {ticket}: {exc}", file=sys.stderr)
+            return 0
+    if owner_status.orca_owners:
+        print(f"keep all sessions and registered copies for {ticket} (Orca executor)")
+        return 0
     unverified_reason: str | None = None
-    try:
-        owner_status = ding.inspect_ticket_owners(repo, args.ticket, args.socket)
-        if owner_status.codex_unreachable:
-            if owner_status.probe_errors:
-                failed = "; ".join(owner_status.probe_errors)
-                unverified_reason = f"could not verify Codex owners (failed sockets: {failed})"
-            else:
-                unverified_reason = "could not check Codex owners (App Server unreachable)"
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"ding: could not look up owners for {ticket}: {exc}", file=sys.stderr)
-        owner_status = ding.TicketOwnerStatus(owners=[], working=[], idle_codex=[], codex_unreachable=True)
-        unverified_reason = "could not verify ticket owners"
+    if owner_status.codex_unreachable:
+        if owner_status.probe_errors:
+            failed = "; ".join(owner_status.probe_errors)
+            unverified_reason = f"could not verify Codex owners (failed sockets: {failed})"
+        else:
+            unverified_reason = "could not check Codex owners (App Server unreachable)"
     working_ids = {owner["id"] for owner in owner_status.working}
     if not args.dry_run:
         archive_agy_owners(repo, args.ticket, owners=owner_status.owners, skip=working_ids)

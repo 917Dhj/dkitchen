@@ -1,4 +1,5 @@
-"""Wait for GitHub activity the orchestrator must handle, print it, and exit; read-only, no model calls.
+"""Watch for role activity without model calls. Native watches print one batch and exit.
+Orca Bot watches queue each batch in the role inbox. With --until-ready they exit on queued mail.
 
 Wakes on:
 - executor comments whose status is not "in progress", or whose "waiting on" names a role or the user;
@@ -40,12 +41,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import itertools
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -53,12 +56,14 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
 from typing import TypeVar
 import unicodedata
-from urllib.parse import quote
+from urllib.parse import quote, unquote
+from uuid import uuid4
 
 from dkitchen import github, inbox, kitchens, truncate
 from dkitchen.config import Config, Sessions
@@ -76,6 +81,7 @@ WAITER_LOOKBACK_DAYS = 7  # older inbox records are not rechecked; a silent exec
 TICKET_NAMED = re.compile(r"(?<![A-Za-z0-9_/#])#([1-9]\d*)(?!\d)")
 RECENT: ContextVar[dict[tuple, object] | None] = ContextVar("RECENT", default=None)
 CACHE_TTL: ContextVar[float] = ContextVar("CACHE_TTL", default=0.0)
+BOT_NOTIFICATION: ContextVar[bool] = ContextVar("BOT_NOTIFICATION", default=False)
 ISSUE_AUTHOR_TTL = 7 * 86400
 T = TypeVar("T")
 
@@ -89,6 +95,11 @@ def poll_scope(ttl: float = 0.0):
     finally:
         CACHE_TTL.reset(ttl_token)
         RECENT.reset(recent_token)
+
+
+def poll_warning(message: str, summary: str) -> None:
+    # agy includes stderr in task notifications. Keep command output and API errors local.
+    print(summary if BOT_NOTIFICATION.get() else message, file=sys.stderr)
 
 
 def cache_ttl(interval: float) -> float:
@@ -187,7 +198,13 @@ def issue_author(code: str, number: int) -> str:
     return _cached(("author", code, number), fetch)
 
 
-def outside_comments(config: Config, since: str) -> list[tuple[str, str, bool]]:
+def comment_version(comment: dict) -> str:
+    # Two edits can have the same one-second timestamp and the same truncated summary.
+    body = (comment.get("body") or "").encode()
+    return f"{comment['html_url']}@{comment['updated_at']}:{hashlib.sha256(body).hexdigest()}"
+
+
+def outside_comments(config: Config, since: str, versions: dict[str, str] | None = None) -> list[tuple[str, str, bool]]:
     """Comments by other people, since `since`, on code repo PRs and issues the kitchen's account opened.
 
     They wake the orchestrator; they never count as the user's words, even when they come from the user's login."""
@@ -221,10 +238,12 @@ def outside_comments(config: Config, since: str) -> list[tuple[str, str, bool]]:
         number = issue_number(comment.get("issue_url") or comment.get("pull_request_url"))
         if issue_author(code, number) != me:
             continue
-        edited = " (edited)" if comment["created_at"] < since else ""
+        edited = " (edited)" if comment["created_at"] < comment["updated_at"] else ""
         first = next((line.strip() for line in (comment.get("body") or "").splitlines() if line.strip()), "")
-        found.append((comment["updated_at"], f"{code}#{number} code repo comment by @{author}{edited}: "
-                      f"{truncate(first, 120)} {comment['html_url']}", True))
+        line = f"{code}#{number} code repo comment by @{author}{edited}: {truncate(first, 120)} {comment['html_url']}"
+        if versions is not None:
+            versions[line] = comment_version(comment)
+        found.append((comment["updated_at"], line, True))
     return found
 
 
@@ -448,9 +467,11 @@ def summary(body: str, config: Config) -> str:
     return truncate("; ".join(picked), 160)
 
 
-def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[str],
-            skip: set[int], role: str | None = None) -> list[tuple[str, str, bool]]:
-    """(time, line, wakes) for every item after the given times; comment and PR times use `since`."""
+def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[str] | dict[str, str],
+            skip: set[int], role: str | None = None, versions: dict[str, str] | None = None) -> list[tuple[str, str, bool]]:
+    """Return (time, line, wakes) and record full comment identities for the cursor."""
+    if versions is None:
+        versions = {}
     awaiting = config.labels.awaiting_user
     if role is None:
         prefetch = [
@@ -486,13 +507,14 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
                 continue
         elif not (who in {verifier, user} or (who == executor and executor_wakes(body, number in waiting, config))):
             continue
-        kind = f"{who} comment" if comment["created_at"] >= since else f"{who} edited a comment"
+        kind = f"{who} edited a comment" if comment["created_at"] < comment["updated_at"] else f"{who} comment"
         listed = who == verifier and role is None
         changes = listed and changes_verdict(body, config)
         note = (f" ({config.review.verdict_changes})" if changes else
                 f" ({verifier.lower()} reports separately; for reference)" if listed else "")
-        found.append((comment["updated_at"], f"#{number} {kind}{note}: {summary(body, config)} {comment['html_url']}",
-                      changes or not listed))
+        line = f"#{number} {kind}{note}: {summary(body, config)} {comment['html_url']}"
+        versions[line] = comment_version(comment)
+        found.append((comment["updated_at"], line, changes or not listed))
     if role is None:
         for event in recent_events(repo, labels_since):
             label = (event.get("label") or {}).get("name", "")
@@ -501,14 +523,24 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
         for pull in newer(f"repos/{repo}/pulls?state=all&sort=created&direction=desc", "created_at", since, pages=1):
             found.append((pull["created_at"], f"PR #{pull['number']} opened: {truncate(pull['title'], 80)} {pull['html_url']}", True))
         if config.split:
-            found += outside_comments(config, since)
-    # Times have one-second resolution: the boundary second is rechecked and its reported lines skipped.
-    return sorted({item for item in found if item[1] not in seen})
+            found += outside_comments(config, since, versions)
+
+    def reported(stamp: str, line: str) -> bool:
+        if line in versions and versions[line] in seen:
+            return True
+        # Old cursors stored rendered lines. A first poll could label an edit as a new comment.
+        legacy = line
+        if line in versions:
+            legacy = line.replace(" edited a comment", " comment", 1).replace(" (edited): ", ": ", 1)
+        return any(key in seen and (not isinstance(seen, dict) or not seen[key] or seen[key] == stamp)
+                   for key in (line, legacy))
+
+    return sorted({item for item in found if not reported(item[0], item[1])})
 
 
 def board_tickets(cells: list[str], sessions: Sessions, repo: str) -> set[int]:
     name = json.loads('"' + cells[0] + '"')
-    number = sessions.issue_number(name, repo)
+    number = None if name.startswith("Orca: ") else sessions.issue_number(name, repo)
     return {number} if number is not None else {int(value) for value in re.findall(r"#(\d+)", cells[3])}
 
 
@@ -519,7 +551,8 @@ def board_running(output: str, sessions: Sessions = Sessions(), repo: str = "") 
         if not line.strip():
             break  # the unwrapped-process table follows a blank line
         cells = line.split("\t")
-        if len(cells) >= 6 and cells[5] == "running":
+        if len(cells) >= 6 and (cells[5] == "running" or
+                                cells[0].startswith("Orca: ") and cells[2] in {"working", "unknown"}):
             running.update(board_tickets(cells, sessions, repo))
     return running
 
@@ -569,7 +602,7 @@ def own_run(run: dict, config: Config) -> bool:
 
 
 def _issue_map(repo: str, *, raise_errors: bool = False) -> dict[str, set[int]]:
-    from dkitchen import ding
+    from dkitchen import ding, orca
     shared = RECENT.get()
     key = ("issue_map", repo)
     if shared is not None and key in shared:
@@ -583,6 +616,9 @@ def _issue_map(repo: str, *, raise_errors: bool = False) -> dict[str, set[int]]:
             limit = github.cached_rate_limit("core")
             if limit is not None and limit.remaining == 0 and time.time() < limit.reset_at:
                 raise github.RateLimitError("core", limit.reset_at, limit=limit.limit)
+    for target in list(owned):
+        if target.startswith(orca.CHAT_PREFIX):
+            owned.setdefault(target.removeprefix(orca.CHAT_PREFIX), set()).update(owned[target])
     if shared is not None and (raise_errors or owned):
         shared[key] = owned
     return owned
@@ -1314,7 +1350,8 @@ def missing_waiters(config: Config, repo: str, reported: set[int], skip: set[int
             raise
         except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             # One unreadable ticket in an old record must not stop the watch.
-            print(f"ding: could not check #{number} for {label} session {entry['id']}: {error}", file=sys.stderr)
+            poll_warning(f"ding: could not check #{number} for {label} session {entry['id']}: {error}",
+                         f"ding: could not check #{number}")
             continue
         owner = owner or next(reversed(owner_references(issue.get("body"))), None)
         if (last is None or owner != inbox.target(entry["id"], kind) or last["id"] in reported
@@ -1442,8 +1479,8 @@ def job_tickets(runs: list[dict], repo: str) -> dict[str, str]:
     try:
         owned = _issue_map(repo, raise_errors=True)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
-        print(f"ding: job ticket lookup failed; reporting jobs on the next poll: {' '.join(str(exc).split())}",
-              file=sys.stderr)
+        summary = "ding: job ticket lookup failed; reporting jobs on the next poll"
+        poll_warning(f"{summary}: {' '.join(str(exc).split())}", summary)
         return {}
     return {run["run_id"]: ", ".join(f"#{number}" for number in sorted(owned.get(run["thread_id"], set())))
             or "no ticket found" for run in runs}
@@ -1585,8 +1622,9 @@ def command_wakes(commands: list, checkout: Path, last: dict[str, str], due: dic
         except RuntimeError as error:
             if command.run not in failed:
                 failed.add(command.run)
-                print(f"{now()} watch command {command.run!r} failed: {error}; "
-                      f"retrying every {command.every_minutes:g} minutes", file=sys.stderr)
+                retry = f"retrying every {command.every_minutes:g} minutes"
+                poll_warning(f"{now()} watch command {command.run!r} failed: {error}; {retry}",
+                             f"ding: watch command failed; {retry}")
             continue
         failed.discard(command.run)
         if output and output != pending.get(command.run):
@@ -1595,23 +1633,54 @@ def command_wakes(commands: list, checkout: Path, last: dict[str, str], due: dic
     return found, pending
 
 
-def default_state(repo: str, role: str | None = None) -> Path:
+def _cursor_paths(repo: str, role: str | None) -> tuple[Path, Path]:
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     suffix = ".for-" + quote(role, safe="") if role is not None else ""
-    return state / "ding/watch" / f"{repo.replace('/', '-')}{suffix}.json"
+    path = state / "ding/watch" / f"{repo.replace('/', '-')}{suffix}.json"
+    return path, path.parent / "scoped" / quote(repo, safe="") / path.name
+
+
+def default_state(repo: str, role: str | None = None) -> Path:
+    # OWNER-REPO is ambiguous when either part contains a hyphen.
+    path, scoped = _cursor_paths(repo, role)
+    if path.exists() and json.loads(path.read_text()).get("watch_repo", repo) != repo:
+        return scoped
+    if scoped.exists():
+        if path.exists():
+            raise ValueError(f"Multiple legacy watch cursors for {repo}. Reconcile them before starting the watch")
+        return scoped
+    return path
 
 
 ROLE_MOVED = 79  # Private watch worker exit, distinct from lock and stdout errors.
 
 
+def role_state(config: Config, repo: str, role: str | None) -> Path:
+    if role is None or role == config.roles.orchestrator:
+        return default_state(repo)
+    # An alias and the canonical spelling can collide with different kitchens.
+    variants = role_variants(role, config)
+    prefix = repo.replace("/", "-") + ".for-"
+    existing = []
+    for path in _cursor_paths(repo, role):
+        for candidate in path.parent.glob(f"{prefix}*.json"):
+            alias = unquote(candidate.stem[len(prefix):])
+            if normalized(alias) in variants and json.loads(candidate.read_text()).get("watch_repo", repo) == repo:
+                existing.append(candidate)
+    if len(existing) > 1:
+        raise ValueError(f"Multiple legacy watch cursors for {role}. Reconcile them before starting the watch")
+    return existing[0] if existing else default_state(repo, role)
+
+
 def target(args, config: Config, repo: str) -> tuple[str | None, Path]:
+    from dkitchen import roles
+
     role = getattr(args, "role", None)
-    if role and getattr(args, "background", False):
-        from dkitchen import roles
+    if role:
         role = roles.canonical(role, config) or role
-    if role is not None and role_variants(role, config) & role_variants(config.roles.orchestrator, config):
+    if role == config.roles.orchestrator:
         role = None
-    return role, args.state or default_state(repo, role)
+    return role, args.state or role_state(config, repo, role)
 
 
 def holder_check(config: Config, repo: str, watched: str | None):
@@ -1626,13 +1695,19 @@ def holder_check(config: Config, repo: str, watched: str | None):
     if role is None:
         return lambda: None
     if caller is None:
-        print(f"ding: no Claude Code, Antigravity (agy), or Codex session id here, so the holder of {role} is not checked",
+        def bot_taken() -> str | None:
+            if (roles.holder(role, repo) or {}).get("kind") == "orca-bot":
+                return f"{role} is an Orca Bot role. Use ding watch --via orca-bot"
+            return None
+
+        print(f"ding: no Claude Code, Antigravity (agy), or Codex session id here, so the native holder of {role} is not checked",
               file=sys.stderr)
-        return lambda: None
+        return bot_taken
     warned = False
+    generation = None
 
     def moved() -> str | None:
-        nonlocal warned
+        nonlocal warned, generation
         record = roles.holder(role, repo)
         if record is None:
             if not warned:
@@ -1640,6 +1715,10 @@ def holder_check(config: Config, repo: str, watched: str | None):
                 warned = True
             return None
         if (record.get("kind"), record["id"]) == caller:
+            if generation is None:
+                generation = record.get("generation", 0)
+            elif generation != record.get("generation", 0):
+                return f"role {role} changed hands since this watch started"
             return None
         return f"role {role} is held by {record['id']} since {record.get('taken_at')}"
     return moved
@@ -1664,7 +1743,7 @@ def unread_roles(config: Config, repo: str, reported: set[str]) -> list[tuple[st
         try:
             if inbox.listener(session_id) is not None:
                 continue
-            messages = inbox.pending(session_id)
+            messages = [m for m in inbox.pending(session_id) if inbox.for_role(m, repo, role, legacy=True)]
         except (OSError, ValueError):
             continue
         if not messages or messages[0].get("id") in reported:
@@ -1695,32 +1774,204 @@ def own_inbox(stack: ExitStack) -> tuple[str, Callable[[], list[dict]]] | None:
     return session_id, check
 
 
+def _replace(path: Path, value: dict, *, durable: bool = False) -> None:
+    from dkitchen import ding
+
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            json.dump(value, out, ensure_ascii=False)
+            out.flush()
+            if durable:
+                os.fsync(out.fileno())
+            tmp.replace(path)
+            if durable:
+                ding._fsync_directory(path.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _publish_pending(path: Path, state: dict, repo: str, role: str, generation: int) -> None:
+    from dkitchen import orca
+
+    pending = state.get("bot_pending")
+    if not pending:
+        return
+    if (pending["repo"], pending["role"], pending["generation"]) != (repo, role, generation):
+        raise ValueError("Pending watch batch belongs to another kitchen or assignment")
+    orca.enqueue({**pending, "client_message_id": pending["id"], "message": pending["text"]})
+    del state["bot_pending"]
+    _replace(path, state, durable=True)
+
+
+def recover_bot_mail(config: Config, repo: str, role: str, generation: int) -> None:
+    """Finish a cursor commit under the role lock before the previous Bot loses the role."""
+    path = role_state(config, repo, role)
+    if path.exists():
+        _publish_pending(path, json.loads(path.read_text()), repo, role, generation)
+
+
+def _health_path(repo: str, role: str) -> Path:
+    from dkitchen.config import state_root
+
+    key = hashlib.sha256(f"{repo}\0{role}".encode()).hexdigest()
+    return state_root() / "orca/watch" / f"{key}.json"
+
+
+def bot_health(repo: str, role: str, generation: int) -> dict:
+    path = _health_path(repo, role)
+    try:
+        status = json.loads(path.read_text())
+        if status["generation"] != generation:
+            return {"state": "stopped"}
+        if not isinstance(status["state"], str) or not isinstance(status["heartbeat_ns"], int):
+            raise TypeError("Invalid Bot watch health record")
+        with path.with_suffix(".lock").open("r") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.time_ns() - status["heartbeat_ns"] > 60 * 10**9:
+                    status["state"] = "stale"
+                elif _stop_requested(path, status["run_id"]):
+                    status["state"] = "stopping"
+            else:
+                status["state"] = "stopped"
+        return status
+    except FileNotFoundError:
+        return {"state": "stopped"}
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Invalid Bot watch health record") from exc
+
+
+def _stop_requested(path: Path, run_id: str) -> bool:
+    try:
+        return json.loads(path.with_suffix(".stop").read_text())["run_id"] == run_id
+    except FileNotFoundError:
+        return False
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Invalid Bot watch stop record") from exc
+
+
+class BotWatch:
+    def __init__(self, owner, *, until_ready: bool = False):
+        self.owner = owner
+        self.until_ready = until_ready
+        self.path = _health_path(owner.repo, owner.role)
+        self.status = {"run_id": str(uuid4()), "pid": os.getpid(), "generation": owner.generation,
+                       "state": "starting", "last_error": None, "heartbeat_ns": 0}
+
+    def update(self, state: str, error: str | None = None) -> None:
+        self.status.update(state=state, last_error=error, heartbeat_ns=time.time_ns())
+        _replace(self.path, self.status)
+
+    def moved(self) -> str | None:
+        try:
+            self.owner.validate()
+        except ValueError:
+            return f"{self.owner.role} changed hands"
+        if _stop_requested(self.path, self.status["run_id"]):
+            return "stop requested"
+        if time.time_ns() - self.status["heartbeat_ns"] >= 10 * 10**9:
+            self.update(self.status["state"], self.status["last_error"])
+        return None
+
+    def notify_ready(self) -> bool:
+        from dkitchen import ding, orca, roles
+
+        if not self.until_ready or not orca.has_mail(self.owner.repo, self.owner.role):
+            return False
+        # Serialize the final check with handoff, stop and claim. An idle watch never takes this lock.
+        with ding.writer(roles.registry(self.owner.repo), blocking=True):
+            if self.moved() or not orca.has_mail(self.owner.repo, self.owner.role):
+                return False
+            print("ORCA_INBOX_READY", flush=True)
+            return True
+
+    def commit(self, path: Path, state: dict, lines: list[str]) -> None:
+        if lines:
+            state["bot_pending"] = {**self.owner.route, "id": str(uuid4()), "time_ns": time.time_ns(),
+                                    "sender": "ding watch", "text": "\n".join(lines)}
+        _replace(path, state, durable=True)
+        _publish_pending(path, state, **self.owner.route)
+
+    def start_background(self, options: list[str]) -> int:
+        log = self.path.with_suffix(".log")
+        command = [sys.executable, "-m", "dkitchen.ding", "watch", *options, "--bot-worker", self.owner.thread_id]
+        with os.fdopen(os.open(log, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600), "a") as out:
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and child.poll() is None:
+            health = bot_health(**self.owner.route)
+            if health.get("pid") == child.pid and health["state"] in ("running", "error"):
+                print(f"Watching {self.owner.role} (pid {child.pid}). Log: {log}")
+                return 0
+            time.sleep(0.05)
+        raise ValueError(f"Could not confirm watch startup. Check {log} and ding status --role {self.owner.role}")
+
+
+def bot_watch(args, config: Config, options: list[str]) -> int:
+    from dkitchen import ding, orca, roles
+
+    if args.until_ready != (args.generation is not None):
+        raise ValueError("Use --until-ready and --generation together")
+    if args.until_ready and (args.background or args.stop or args.bot_worker is not None):
+        raise ValueError("--until-ready runs in the Bot's owner Home Chat without --background, --stop or --bot-worker")
+    if args.state or args.socket or args.watch_worker or (args.stop and args.background):
+        raise ValueError("Bot watches use the role's default cursor and no Codex socket. Choose --stop or --background")
+    if not math.isfinite(args.interval) or args.interval <= 0 or not math.isfinite(args.settle) or args.settle < 0:
+        raise ValueError("Use a positive poll interval and a nonnegative settle time")
+    owner = roles.assignment(args.role or config.roles.orchestrator, config)
+    roles.bot_owner(owner, args.generation)
+    if args.until_ready:
+        orca.verify_current(owner.binding)
+    if args.bot_worker and args.bot_worker != owner.thread_id:
+        raise ValueError("Bot assignment changed before watch startup")
+    args.role = owner.role
+    bot = BotWatch(owner, until_ready=args.until_ready)
+    if args.stop:
+        with owner.locked():
+            health = bot_health(**owner.route)
+            if health["state"] != "stopped":
+                _replace(bot.path.with_suffix(".stop"), {"run_id": health["run_id"]})
+                print(f"Stop requested for {owner.role}")
+            else:
+                print(f"{owner.role} watch already stopped")
+        return 0
+    bot.path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    if args.background and not args.bot_worker:
+        return bot.start_background(options)
+    with ding.writer(bot.path.with_suffix(".lock")), poll_scope(cache_ttl(args.interval)), ExitStack() as stack:
+        owner.validate()
+        try:
+            return watch_until_wake(args, config, stack=stack, bot=bot)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            bot.status["last_error"] = f"Watch failed ({type(exc).__name__})"
+            if isinstance(exc, (KeyError, TypeError)):
+                raise ValueError(bot.status["last_error"]) from exc
+            raise
+        finally:
+            bot.update("stopped", bot.status["last_error"])
+
+
 def watch(args, config: Config) -> int:
     with poll_scope(cache_ttl(getattr(args, "interval", 0))), ExitStack() as stack:
         return watch_until_wake(args, config, stack=stack)
 
 
-def print_messages(own: tuple[str, Callable[[], list[dict]]], messages: list[dict]) -> None:
-    session_id, _ = own
-    print(f"{len(messages)} message(s) in this session's inbox (ding send):")
-    inbox.show(session_id, messages, sys.stdout)
-
-
 def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dict]]] | None = None, *,
-                     stack: ExitStack | None = None) -> int:
+                     stack: ExitStack | None = None, bot: BotWatch | None = None) -> int:
     try:
         discarded = os.path.samestat(os.fstat(sys.stdout.fileno()), os.stat(os.devnull))
     except (AttributeError, OSError, ValueError):
         discarded = False
-    if discarded:
+    if discarded and (not bot or bot.until_ready):
         print("ding: watch stdout is /dev/null; use a pipe or a file so its batch is not lost", file=sys.stderr)
         return 3
-    repo = config.repository()
+    repo = bot.owner.repo if bot else config.repository()
     role, path = target(args, config, repo)
-    background = getattr(args, "watch_worker", False)
-    moved_exit = ROLE_MOVED if background else 3
-    collect_options = {"role": role} if role is not None else {}
-    moved = holder_check(config, repo, role)
+    background = bot is not None or getattr(args, "watch_worker", False)
+    moved_exit = 0 if bot else ROLE_MOVED if background else 3
+    moved = bot.moved if bot else holder_check(config, repo, role)
     if message := moved():
         print(f"ding: {message}; this watch is not started", file=sys.stderr)
         return moved_exit
@@ -1732,13 +1983,17 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     except BlockingIOError:
         print(f"ding: another watch is using {path}; stop it before starting a new one", file=sys.stderr)
         return 3
-    if own is None and stack is not None:
+    if stack is not None:
+        stack.callback(lock.close)
+    if own is None and stack is not None and not bot:
         own = own_inbox(stack)
     started = now()
     state = (json.loads(path.read_text()) if path.exists()
              else {"since": args.since or started, "seen": [], "stale": []})
+    if state.get("watch_repo", repo) != repo:
+        raise ValueError("Watch cursor belongs to another kitchen. Retry with the default state path")
     since, seen, reported = state["since"], state["seen"], set(state.get("stale", []))
-    seen = seen if isinstance(seen, dict) else dict.fromkeys(seen, since)
+    seen = seen if isinstance(seen, dict) else dict.fromkeys(seen, "")
     observed, idle_reported = state.get("idle_observed", {}), set(state.get("idle_reported", []))
     design_reported = set(state.get("design_reported", []))
     unrouted_reported = set(state.get("unrouted_reported", []))
@@ -1747,7 +2002,13 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     close_reported, close_checked = set(state.get("close_reported", [])), set()
     pr_reported, pr_observed = set(state.get("pr_reported", [])), state.get("pr_observed", {})
     stalled_reported = state.get("stalled_reported", {})
+    from dkitchen import roles
     watched = role if role is not None else config.roles.orchestrator
+    standing = roles.canonical(watched, config)
+
+    def commit_lock():
+        return roles.role_lock(repo, standing) if standing else nullcontext()
+
     commands = [command for command in config.watch.commands
                 if role_variants(command.role or config.roles.orchestrator, config) & role_variants(watched, config)]
     command_observed, command_due, command_failed = state.get("command_output", {}), {}, set()
@@ -1755,49 +2016,66 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     skip = set(args.skip_issue) | ({config.log.issue} if config.log.issue else set())
     # Label changes made while the orchestrator was handling the last batch are its own; skip them.
     labels_since = state.get("labels_since", max(since, started) if path.exists() else since)
-    if background and not path.exists():
-        # A handoff can interrupt the first poll before the first batch is committed.
-        state["labels_since"] = labels_since
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False))
-        tmp.replace(path)
+    # Pin the starting point before the first poll. The holder can change while a batch settles.
+    if bot or (not args.state and not state.get("watch_repo")) or (background and not path.exists()):
+        with commit_lock():
+            if moved():
+                return moved_exit
+            if not args.state and not state.get("watch_repo"):
+                if bot and path.exists() and "-" in repo:
+                    raise ValueError("Ambiguous legacy cursor. Start a native watch in the original kitchen first")
+                state["watch_repo"] = repo
+            if bot:
+                _publish_pending(path, state, **bot.owner.route)
+            state["labels_since"] = labels_since
+            _replace(path, state, durable=True)
+            if bot:
+                bot.update("running")
     detail = (f"comments and PRs since {since}, labels since {labels_since}" if role is None
               else f"requests and handoffs to {role!r} since {since}")
     also = " and this session's inbox" if own else ""
     print(f"Watching {repo}{f' and its code repo {config.code_repo()}' if config.split else ''}: {detail}{also}",
           file=sys.stderr)
 
-    def nap(seconds: float) -> list[dict]:
-        """Sleep, but return early with any messages that reach this session's inbox meanwhile."""
+    def nap(seconds: float) -> int | None:
+        """Sleep until the next poll or return the watch exit code on an inbox wake."""
         if background:
             deadline = time.monotonic() + seconds
             while seconds > 0:
+                if bot and bot.notify_ready():
+                    return 0
                 time.sleep(min(seconds, INBOX_POLL_SECONDS))
                 seconds = deadline - time.monotonic()
                 if moved():
                     break
-            return []
+            return None
         if own is None:
             time.sleep(seconds)
-            return []
+            return None
         remaining = seconds
         while True:
             if messages := own[1]():
-                return messages
+                return woken_by_inbox(messages)
             if remaining <= 0:
-                return []
+                return None
             step = min(INBOX_POLL_SECONDS, remaining)
             before = time.monotonic()
             time.sleep(step)
             remaining -= max(step, time.monotonic() - before)
 
     def woken_by_inbox(messages: list[dict]) -> int:
-        if not path.exists():
-            # A first watch keeps its start, so the next one still reports what GitHub had meanwhile.
-            path.write_text(json.dumps(state, ensure_ascii=False))
-        print_messages(own, messages)
-        print("After handling them, start the watch again with the same command.")
-        return 0
+        with commit_lock():
+            if message := moved():
+                print(f"{message}; this watch exits without advancing its state")
+                return moved_exit
+            if not path.exists():
+                # A first watch keeps its start, so the next one still reports what GitHub had meanwhile.
+                path.write_text(json.dumps(state, ensure_ascii=False))
+            if inbox.show(own[0], messages, sys.stdout, heading=True):
+                print("After handling them, start the watch again with the same command.")
+            else:
+                print("Inbox messages already consumed. Restart the watch with the same command.")
+            return 0
 
     def read_while(poll: Callable[[], SimpleNamespace]) -> tuple[SimpleNamespace | None, list[dict]]:
         """Run one poll; with an inbox, return its messages as soon as any arrive, without waiting for the poll.
@@ -1815,13 +2093,15 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             except BaseException as error:  # re-raised in the watch's own thread
                 outcome["error"] = error
         context = copy_context()
+        if bot and bot.until_ready:
+            context.run(BOT_NOTIFICATION.set, True)
         worker = threading.Thread(target=run, name="ding-watch-poll", daemon=True)
         worker.start()
         while True:
             worker.join(INBOX_POLL_SECONDS)
             if not worker.is_alive():
                 break
-            if background and moved():
+            if background and (moved() or (bot and bot.notify_ready())):
                 return None, []
             if own and (messages := own[1]()):
                 return None, messages
@@ -1846,12 +2126,16 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
         if message := moved():
             print(f"{message}; this watch exits without advancing its state")
             return moved_exit
+        if bot and bot.notify_ready():
+            return 0
         polled = now()
         RECENT.get().clear()
 
-        def poll(polled_at=polled, observed=observed, pr_observed=pr_observed, stalled_reported=stalled_reported,
+        def poll(polled_at=polled, since=since, labels_since=labels_since, seen=seen,
+                 observed=observed, pr_observed=pr_observed, stalled_reported=stalled_reported,
                  command_observed=command_observed, next_stale=next_stale, next_idle=next_idle) -> SimpleNamespace:
-            found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
+            versions = {}
+            found = collect(config, repo, since, labels_since, seen, skip, role, versions)
             pr_found, pr_pending = pr_wakes(config, config.code_repo(), role, pr_reported, pr_observed,
                                             set() if config.split else skip)
             quiet, idle_found, design_found, pending, stale_ids = [], [], [], observed, set()
@@ -1886,8 +2170,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                 role_inbox_found = unread_roles(config, repo, role_inbox_reported) if role is None else []
                 quiet += role_inbox_found
             actionable = pr_found + wait_found + close_found + job_stall_found + job_overrun_found
-            quiet += actionable
-            if any(wakes for _, _, wakes in found) or quiet:
+            if any(wakes for _, _, wakes in found) or quiet or actionable:
                 # A waking poll advances `since` to `polled_at`, so its listing must be read after that moment: a
                 # cached one may predate it and would drop comments made in between. Settle batches comments only
                 # when nothing found here can be acted on at once.
@@ -1895,12 +2178,19 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                     time.sleep(args.settle)
                 polled_at = now()
                 with poll_scope(0.0):
-                    found = collect(config, repo, since, labels_since, seen, skip, **collect_options)
+                    versions.clear()
+                    found = collect(config, repo, since, labels_since, seen, skip, role, versions)
+                    if bot and role is None:
+                        wait_found = finished_waits(config, repo, since, wait_reported, wait_checked, skip)
+                        close_found = closable_tickets(config, repo, since, close_reported, close_checked, skip)
+            else:
+                # A command alone can wake immediately, but a cached GitHub listing cannot advance the cursor.
+                polled_at = since
             command_found, command_pending = command_wakes(commands, checkout, command_observed, command_due,
                                                            command_failed)
-            quiet += command_found
+            quiet += pr_found + wait_found + close_found + job_stall_found + job_overrun_found + command_found
             return SimpleNamespace(
-                polled=polled_at, found=found, quiet=quiet, pending=pending, pr_pending=pr_pending,
+                polled=polled_at, versions=versions, found=found, quiet=quiet, pending=pending, pr_pending=pr_pending,
                 command_pending=command_pending, stale_ids=stale_ids, stalled_found=stalled_found,
                 stalled_current=stalled_current, idle_found=idle_found, design_found=design_found,
                 unrouted_found=unrouted_found, waiter_found=waiter_found, role_inbox_found=role_inbox_found,
@@ -1910,11 +2200,15 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
 
         try:
             result, messages = read_while(poll)
-            if background and (result is None or moved()):
-                return ROLE_MOVED
+            if background and result is None:
+                return moved_exit
+            if bot and bot.status["state"] == "error":
+                bot.update("running")
             errors = 0
             last_rate_limit_log = None
         except github.RateLimitError as limit:
+            if bot:
+                bot.update("error", "GitHub rate limit")
             wait = max(0.0, limit.reset_at - time.time()) + rate_limit_jitter()
             key = (limit.resource, int(limit.reset_at))
             if key != last_rate_limit_log:
@@ -1926,24 +2220,27 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             step = max(args.interval, 30.0) if args.interval > 0 else remaining
             while remaining > 0:
                 chunk = min(remaining, step)
-                if messages := nap(chunk):
-                    return woken_by_inbox(messages)
+                if (exit_code := nap(chunk)) is not None:
+                    return exit_code
                 remaining -= chunk
                 if remaining > 0 and (message := moved()):
                     print(f"{message}; this watch exits without advancing its state")
                     return moved_exit
             continue
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
-            if background and moved():
-                return ROLE_MOVED
+            if background and (moved() or (bot and bot.notify_ready())):
+                return moved_exit
             errors += 1
-            print(f"{polled} poll failed {errors}/{args.max_errors}: {error}", file=sys.stderr)
+            if bot:
+                bot.update("error", f"Poll {errors} failed ({type(error).__name__})")
+            detail = type(error).__name__ if bot and bot.until_ready else error
+            print(f"{polled} poll failed {errors}/{args.max_errors}: {detail}", file=sys.stderr)
             if errors >= args.max_errors:
                 print(f"{errors} polls failed in a row; the watch exits without advancing its state. "
                       "Rerun the same command once fixed.")
                 return 2
-            if messages := nap(min(args.interval, idle_every)):
-                return woken_by_inbox(messages)
+            if (exit_code := nap(min(args.interval, idle_every))) is not None:
+                return exit_code
             continue
         if messages:
             return woken_by_inbox(messages)
@@ -1974,45 +2271,64 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                    or last_idle_at != state.get("last_idle_at"))
         stalled_reported = stalled_now
         observed, pr_observed, command_observed = pending, pr_pending, command_pending
-        if wakes:
-            for _, line in sorted([(time_, line) for time_, line, _ in found] + [(time_, line) for time_, line, _ in quiet]):
-                print(line)
-            if own and (messages := own[1]()):
-                print_messages(own, messages)
-            print(f"{len(found) + len(quiet)} items ({since} to {polled}). "
-                  "After handling them, start the watch again with the same command.")
-            state.pop("labels_since", None)
-            # A line stamped after the poll stays in the next query window, so it stays seen until the clock passes it.
-            lines = {**seen, **{line: time_ for time_, line, _ in found}}
-            state.update(since=polled, seen={line: time_ for line, time_ in lines.items() if time_ >= polled},
-                         stale=sorted(reported | stale_ids),
-                         idle_reported=sorted(idle_reported | {id_ for _, _, id_ in idle_found}),
-                         design_reported=sorted(design_reported | {id_ for _, _, id_ in design_found}),
-                         unrouted_reported=sorted(unrouted_reported | {id_ for _, _, id_ in unrouted_found}),
-                         waiter_reported=sorted(waiter_reported | {id_ for _, _, id_ in waiter_found}),
-                         role_inbox_reported=sorted(role_inbox_reported | {id_ for _, _, id_ in role_inbox_found}),
-                         wait_reported=sorted(wait_reported | {key for _, _, key in wait_found}),
-                         close_reported=sorted(close_reported | {key for _, _, key in close_found}),
-                         pr_reported=sorted(pr_reported | {key for _, _, key in pr_found}),
-                         job_stall_reported=sorted(job_stall_reported | {key for _, _, key in job_stall_found}),
-                         job_overrun_reported=sorted(job_overrun_reported | {key for _, _, key in job_overrun_found}))
-        if changed and not wakes:
-            state["labels_since"] = labels_since
-        if wakes or changed:
-            state["idle_observed"] = observed
-            state["pr_observed"] = pr_observed
-            state["stalled_reported"] = stalled_reported
-            state["command_output"] = command_observed
-            if last_stale_at is not None:
-                state["last_stale_at"] = last_stale_at
-            if last_idle_at is not None:
-                state["last_idle_at"] = last_idle_at
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state, ensure_ascii=False))
-            tmp.replace(path)
-        if wakes:
+        messages = own[1]() if wakes and own else []
+        with commit_lock() if wakes or changed else nullcontext():
+            if message := moved():
+                print(f"{message}; this watch exits without advancing its state")
+                return moved_exit
+            batch = []
+            if wakes:
+                batch = [line for _, line in sorted((stamp, line) for stamp, line, _ in found + quiet)]
+                if bot:
+                    labels_since = max(labels_since, polled)
+                    state["labels_since"] = labels_since
+                else:
+                    for line in batch:
+                        print(line)
+                    if messages:
+                        inbox.show(own[0], messages, sys.stdout, heading=True)
+                    print(f"{len(batch)} items ({since} to {polled}). "
+                          "After handling them, start the watch again with the same command.")
+                    state.pop("labels_since", None)
+                # A line stamped after the poll stays in the next query window, so it stays seen until the clock passes it.
+                lines = {**seen, **{result.versions.get(line, line): time_ for time_, line, _ in found}}
+                since, seen = polled, {line: stamp for line, stamp in lines.items() if stamp >= polled}
+                reported.update(stale_ids)
+                state.update(since=since, seen=seen, stale=sorted(reported))
+                for key, previous, new in (
+                    ("idle_reported", idle_reported, idle_found),
+                    ("design_reported", design_reported, design_found),
+                    ("unrouted_reported", unrouted_reported, unrouted_found),
+                    ("waiter_reported", waiter_reported, waiter_found),
+                    ("role_inbox_reported", role_inbox_reported, role_inbox_found),
+                    ("wait_reported", wait_reported, wait_found),
+                    ("close_reported", close_reported, close_found),
+                    ("pr_reported", pr_reported, pr_found),
+                    ("job_stall_reported", job_stall_reported, job_stall_found),
+                    ("job_overrun_reported", job_overrun_reported, job_overrun_found),
+                ):
+                    previous.update(item[2] for item in new)
+                    state[key] = sorted(previous)
+            if changed and not wakes:
+                state["labels_since"] = labels_since
+            if wakes or changed:
+                state["idle_observed"] = observed
+                state["pr_observed"] = pr_observed
+                state["stalled_reported"] = stalled_reported
+                state["command_output"] = command_observed
+                if last_stale_at is not None:
+                    state["last_stale_at"] = last_stale_at
+                if last_idle_at is not None:
+                    state["last_idle_at"] = last_idle_at
+                if bot:
+                    bot.commit(path, state, batch)
+                else:
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(state, ensure_ascii=False))
+                    tmp.replace(path)
+        if wakes and not bot:
             return 0
-        if messages := nap(min(args.interval, max(0, next_stale - time.monotonic()),
-                               max(0, next_idle - time.monotonic()),
-                               *(max(0, command_due[command.run] - time.monotonic()) for command in commands))):
-            return woken_by_inbox(messages)
+        delay = min(args.interval, max(0, next_stale - time.monotonic()), max(0, next_idle - time.monotonic()),
+                    *(max(0, command_due[command.run] - time.monotonic()) for command in commands))
+        if (exit_code := nap(delay)) is not None:
+            return exit_code

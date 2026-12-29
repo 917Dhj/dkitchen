@@ -78,6 +78,8 @@ Antigravity（`agy` CLI 与 Antigravity App 通用）：
 agy plugin install https://github.com/917Dhj/dkitchen
 ```
 
+agy 插件会在 `run_command` 执行前运行一个本地 Python 钩子，只为 [Orca Bot 的收信监听](docs/ding.md#waking-an-orca-bot-with-a-background-command)自动设置守护模式。所有命令仍按原有规则检查权限。
+
 ### 3. 搭你自己的厨房
 
 在你的仓库里打开 Claude Code 或 Antigravity（`agy`），运行：
@@ -151,6 +153,8 @@ ding send '#42' --from orchestrator --message-file note.md              # 给认
 ding launch train -- python train.py                                    # 在 tmux 里跑，退出时唤醒我
 ```
 
+默认情况下，在已接岗的 Orca Bot 主聊天里运行 `ding new`，会在已有的独立 Git 工作树里启动 [Orca Worker](docs/ding.md#dispatch-an-orca-executor)。原生会话继续走原生派发。用 `--via auto|native|orca` 选择派发方式，用 `--executor codex|claude|agy` 选择执行者。
+
 指定会话可以用 ID、会话名、常驻岗位（`--role 总设计`），或者 GitHub issue（如 `'#42'`）。在 Linux 上，`ding board` 还会列出没用 `ding` 启动的长时间进程，方便你发现那些跑完了也没人会被唤醒的任务。完整用法见 [docs/ding.md](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md)（英文）。
 
 <details>
@@ -172,6 +176,10 @@ ding launch train -- python train.py                                    # 在 tm
 - `ding pr` 和 `ding code-issue` 在代码仓库里开 PR 或 issue，并记到票上。厨房单独放在一个仓库时，带有厨房内部信息的文字会被拒绝；在多人仓库里，它们还需要你的批准。`ding kitchen link` 告诉一台机器厨房和代码仓库各 checkout 在哪里。
 
 </details>
+
+### 👀 Orca 插件 dkitchen Watch
+
+在 Mac 上点击 Orca 底栏的 **Kitchen**，就能看到哪些工单等你回应、最近有哪些变化、哪些 Bot 正在工作。[dkitchen Watch](https://github.com/917Dhj/dkitchen/blob/main/extensions/orca/README.zh-CN.md) 会自动发现本机的 Bot 岗位。也可以通过 SSH 连接一台 Linux 主机，在同一个浮窗里查看两边的厨房。
 
 ### 📜 厨房规矩与 Skills
 

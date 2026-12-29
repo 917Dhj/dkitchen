@@ -19,13 +19,13 @@ import unicodedata
 from uuid import UUID, uuid4
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Iterator
 
 import fcntl
 
-from dkitchen import inbox
+from dkitchen import inbox, orca
 
 
 SOCKET_DIRECTORY = Path(f"/tmp/codex-daemon-{os.getuid()}")
@@ -301,7 +301,7 @@ def list_threads(call, *, cwd: list[str] | None = None) -> list[dict]:
         seen_cursors.add(cursor)
 
 
-def board_threads(call, roots: list[Path]) -> list[dict]:
+def board_threads(call, roots: list[Path], exclude=()) -> list[dict]:
     if not roots:
         return []
     loaded = {}
@@ -327,6 +327,8 @@ def board_threads(call, roots: list[Path]) -> list[dict]:
         seen_cursors.add(cursor)
     directories = set()
     for thread_id in loaded:
+        if thread_id in exclude:
+            continue
         result = call("thread/read", {"threadId": thread_id, "includeTurns": False})
         thread = thread_metadata(result.get("thread"))
         if thread["id"] != thread_id:
@@ -336,7 +338,7 @@ def board_threads(call, roots: list[Path]) -> list[dict]:
     if not directories:
         return []
     return [thread for thread in list_threads(call, cwd=sorted(directories))
-            if thread["status"]["type"] in {"idle", "active"} and any(
+            if thread["id"] not in exclude and thread["status"]["type"] in {"idle", "active"} and any(
                 Path(thread["cwd"]).resolve().is_relative_to(root) for root in roots)]
 
 
@@ -497,6 +499,7 @@ def ownership_note(repo: str, number: int, *, replace: bool = False, deps_open: 
 
 
 OWNER_LINE = re.compile(r"(?m)^[ \t]*(Codex|Claude|Agy) owner:[ \t]*([^\r\n]*)$")
+ORCA_EXECUTOR = re.compile(r"(?im)^[ \t]*Orca executor[ \t]*:[ \t]*([^\r\n]*)$")
 OWNER_PREFIX = {"Codex": "", "Claude": inbox.PREFIX, "Agy": inbox.AGY_PREFIX}
 
 
@@ -506,12 +509,29 @@ def owner_references(body: str | None) -> list[str]:
         return []
     if not isinstance(body, str):
         raise ValueError("Malformed gh issue body.")  # noqa: TRY004 - callers handle malformed gh data as ValueError
-    return [OWNER_PREFIX[kind] + value.strip().strip("`")
-            for kind, value in OWNER_LINE.findall(body.replace("\r\n", "\n"))]
+    body = body.replace("\r\n", "\n")
+    lines = OWNER_LINE.findall(body)
+    markers = ORCA_EXECUTOR.findall(body)
+    if markers:
+        if len(markers) == 1 and not lines and markers[0].startswith("worker "):
+            # A Worker address is local to ding. It is never a provider session ID.
+            return [orca.CHAT_PREFIX + str(UUID(markers[0].removeprefix("worker ").strip()))]
+        try:
+            thread = str(UUID(markers[0].strip().strip("`")))
+            if (len(markers) != 1 or len(lines) != 1 or lines[0][0] != "Codex"
+                    or str(UUID(lines[0][1].strip().strip("`"))) != thread
+                    or any(str(UUID(value)) != thread for value in session_references(body))):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("Invalid or conflicting Orca executor marker and Codex signature") from exc
+        return [orca.CHAT_PREFIX + thread]
+    return [OWNER_PREFIX[kind] + value.strip().strip("`") for kind, value in lines]
 
 
 def valid_owner(value: str) -> str:
     """The owner as a canonical target, or ValueError."""
+    if value.startswith(orca.CHAT_PREFIX):
+        return orca.CHAT_PREFIX + str(UUID(value.removeprefix(orca.CHAT_PREFIX)))
     if inbox.is_target(value):
         return inbox.target(value)
     return str(UUID(value))
@@ -531,7 +551,7 @@ def ticket_owners(repo: str, number: int) -> list[str]:
                 continue
             if owner not in owners:
                 owners.append(owner)
-    return owners
+    return [owner for owner in owners if orca.CHAT_PREFIX + owner not in owners]
 
 
 @dataclass(frozen=True)
@@ -542,6 +562,7 @@ class TicketOwnerStatus:
     codex_unreachable: bool
     probe_errors: tuple[str, ...] = ()
     missing_codex: tuple[str, ...] = ()
+    orca_owners: tuple[orca.ExecutorStatus, ...] = ()
 
 
 def _is_active_codex_thread(thread: dict) -> bool:
@@ -557,16 +578,58 @@ def live_owners(call, owners: list[str]) -> list[dict]:
     return [live[owner] for owner in owners if owner in live]
 
 
-def inspect_ticket_owners(repo: str, number: int, path: str | None) -> TicketOwnerStatus:
+def executor_checks(repo: str, number: int, threads: list[str], *,
+                    owners: tuple[str, ...] = ()) -> tuple[orca.ExecutorStatus, ...]:
+    if not threads:
+        return ()
+    from dkitchen import copies
+
+    deadline = time.monotonic() + 3
+    checks = [orca.executor_status(repo, number, thread, deadline=deadline) for thread in threads]
+    targets = {owner.removeprefix(orca.CHAT_PREFIX) for owner in owners} | set(threads)
+    roots = copies.ticket_roots(repo, number, checks)
+    try:
+        runs = registered_runs(strict=True)
+    except (OSError, ValueError) as exc:
+        raise ValueError("Cannot verify Orca executor jobs") from exc
+    for run in runs:
+        if (run["thread_id"].removeprefix(orca.CHAT_PREFIX) not in targets
+                and not any(Path(run["cwd"]).resolve().is_relative_to(root) for root in roots)):
+            continue
+        state = run_state(run, strict=True)
+        if not state.startswith("exited("):
+            reason = f"ticket job {state}"
+            return tuple(replace(chat, blocker=f"{chat.blocker}, {reason}" if chat.blocker else reason)
+                         for chat in checks)
+    return tuple(checks)
+
+
+def orca_owner_threads(repo: str, number: int, owners: list[str]) -> list[str]:
+    marked = [owner.removeprefix(orca.CHAT_PREFIX) for owner in owners if owner.startswith(orca.CHAT_PREFIX)]
+    codex = (o for o in owners if not o.startswith(orca.CHAT_PREFIX) and not inbox.is_target(o))
+    if any(is_orca_executor(owner) for owner in codex) or any(
+            (kitchen, ticket) == (repo, number) and thread not in marked
+            for kitchen, ticket, thread in orca.executor_keys()):
+        raise ValueError("Orca executor binding conflicts with the ticket's owner history")
+    return marked
+
+
+def inspect_ticket_owners(repo: str, number: int, path: str | None, *,
+                          owners: list[str] | None = None) -> TicketOwnerStatus:
     """Inspect a ticket's owners: who is working right now, which Codex owners are idle/unarchived,
     and whether Codex owners could not be fully verified across App Server sockets."""
-    owners = ticket_owners(repo, number)
+    if owners is None:
+        owners = ticket_owners(repo, number)
+    marked = orca_owner_threads(repo, number, owners)
+    codex = [owner for owner in owners if not inbox.is_target(owner) and not owner.startswith(orca.CHAT_PREFIX)]
     working: list[dict] = []
     idle_codex: list[dict] = []
     codex_unreachable = False
     probe_errors: list[str] = []
     missing_codex: list[str] = []
-    codex = [owner for owner in owners if not inbox.is_target(owner)]
+    chats = executor_checks(repo, number, marked, owners=tuple(owners))
+    working.extend({"id": orca.CHAT_PREFIX + chat.thread_id, "name": chat.name}
+                   for chat in chats if chat.state == "working")
     if codex:
         codex_set = set(codex)
         # Prefer the most active/loaded state seen across reachable sockets: active (2) > idle (1) > notLoaded (0).
@@ -650,12 +713,16 @@ def inspect_ticket_owners(repo: str, number: int, path: str | None) -> TicketOwn
         codex_unreachable=codex_unreachable,
         probe_errors=tuple(probe_errors),
         missing_codex=tuple(missing_codex),
+        orca_owners=chats,
     )
 
 
 def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
     """The ticket's owners still working: unarchived Codex sessions, or active Claude Code / Antigravity sessions."""
     status = inspect_ticket_owners(repo, number, path)
+    for chat in status.orca_owners:
+        if chat.blocker:
+            raise ValueError(f"Cannot replace executor on {repo}#{number}: {chat.blocker}")
     live_by_id = {owner["id"]: owner for owner in status.working}
     for owner in status.idle_codex:
         live_by_id.setdefault(owner["id"], {"id": owner["id"], "name": owner.get("name")})
@@ -669,8 +736,9 @@ def create_sub_issue(repo: str, parent: int, title: str, body: str, rerun: bool 
         raise ValueError("Malformed gh issue.")
     try:
         gh_json(["api", f"repos/{repo}/issues/{parent}/sub_issues", "-X", "POST", "-F", f"sub_issue_id={child['id']}"])
-    except (ValueError, RuntimeError) as exc:
-        raise ValueError(f"opened #{child['number']} but could not attach it to #{parent} ({exc}); attach it by hand"
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"opened #{child['number']} but could not confirm the parent link ({exc}). "
+                         f"Check the link and if needed attach it to #{parent}"
                          + (f", then rerun with --issue {child['number']}" if rerun else "")) from exc
     print(f"ding: opened #{child['number']} under #{parent}", file=sys.stderr)
     return child["number"]
@@ -687,10 +755,13 @@ def session_references(body: str | None, label: str = "session") -> list[str]:
 
 def issue_references(issue: dict, comments: list[dict]) -> tuple[str | None, dict, bool]:
     owner, candidates, malformed = None, {}, False
+    marked = set()
     for index, record in enumerate([issue, *comments]):
         owners = owner_references(record.get("body"))
         if owners:
             owner = owners[-1]
+            if owner.startswith(orca.CHAT_PREFIX):
+                marked.add(owner.removeprefix(orca.CHAT_PREFIX))
         references = set()
         for value in session_references(record.get("body")):
             try:
@@ -703,11 +774,15 @@ def issue_references(issue: dict, comments: list[dict]) -> tuple[str | None, dic
                 candidate["comments"] += 1
             candidate["timestamp"] = record.get("created_at")
             candidate["url"] = record.get("html_url")
+    if (owner and marked and not owner.startswith(orca.CHAT_PREFIX) and not inbox.is_target(owner)
+            and valid_owner(owner) in marked):
+        owner = orca.CHAT_PREFIX + valid_owner(owner)
     return owner, candidates, malformed
 
 
 def issue_session(number: int, path: str | None = None, repo: str | None = None) -> str:
     repo = repo if repo is not None else github_repository()
+    guard_dispatch(repo, number)
     issue = gh_json(["api", f"repos/{repo}/issues/{number}"])
     if not isinstance(issue, dict):
         raise ValueError("Malformed gh issue.")
@@ -933,11 +1008,12 @@ def normalize_target(target: str | None, issue: int | None) -> str | None:
     return target
 
 
-def resolve_target(target: str | None, issue: int | None, path: str | None, *, role: str | None = None) -> str:
-    if role is not None:
-        from dkitchen import config, roles
-        return roles.target(role, config.load())
+def resolve_target(target: str | None, issue: int | None, path: str | None) -> str:
     target = normalize_target(target, issue)
+    if target and target.startswith(orca.CHAT_PREFIX):
+        raise ValueError("Use the issue number to inspect an Orca executor")
+    if target and target.startswith(orca.PREFIX):
+        raise ValueError("Use an Orca Bot address with send, or select the role with --role")
     if target and SENDMESSAGE_ADDRESS.match(target):
         raise ValueError(f"{target!r} is a SendMessage address, not a ding target; "
                          "use --role NAME, claude:<id>, agy:<id>, or '#N'.")
@@ -948,6 +1024,8 @@ def resolve_target(target: str | None, issue: int | None, path: str | None, *, r
     except (ValueError, TypeError, AttributeError):
         pass
     else:
+        if is_orca_executor(thread_id):
+            return orca.CHAT_PREFIX + thread_id
         # A bare UUID is a Codex thread unless an inbox waiter has run under it or recorded it as its transcript.
         if inbox.paths(thread_id)[2].exists():
             return inbox.target(thread_id, inbox.session_kind(thread_id))
@@ -1010,7 +1088,13 @@ def registered_run(thread_id: str, record: Path, progress: Path | None = None,
         yield run_id
 
 
-def registered_runs() -> list[dict]:
+def run_target(target: str) -> str:
+    if target.startswith(orca.PREFIX):
+        return orca.PREFIX + str(UUID(target.removeprefix(orca.PREFIX)))
+    return valid_owner(target)
+
+
+def registered_runs(*, strict: bool = False) -> list[dict]:
     """Every valid run_start row of the registry, oldest first."""
     registry = run_registry()
     try:
@@ -1018,6 +1102,8 @@ def registered_runs() -> list[dict]:
     except FileNotFoundError:
         return []
     except OSError as exc:
+        if strict:
+            raise
         print(f"ding: run registry unavailable ({registry}): {exc}", file=sys.stderr)
         return []
     runs = []
@@ -1027,7 +1113,7 @@ def registered_runs() -> list[dict]:
             if (not isinstance(run, dict) or run.get("event") != "run_start"
                     or any(not isinstance(run.get(key), str) for key in ("run_id", "thread_id", "record", "cwd"))
                     or str(UUID(run["run_id"])) != run["run_id"]
-                    or valid_owner(run["thread_id"]) != run["thread_id"]
+                    or run_target(run["thread_id"]) != run["thread_id"]
                     or not Path(run["record"]).is_absolute() or not Path(run["cwd"]).is_absolute()
                     or type(run.get("pid")) is not int or run["pid"] <= 0
                     or type(run.get("started_ns")) is not int or run["started_ns"] <= 0
@@ -1038,6 +1124,8 @@ def registered_runs() -> list[dict]:
                                                   or not math.isfinite(run["expect_hours"]) or run["expect_hours"] <= 0)):
                 raise ValueError("invalid run_start")
         except (ValueError, TypeError, AttributeError, UnicodeError) as exc:
+            if strict:
+                raise ValueError("Invalid run registry") from exc
             print(f"ding: invalid run registry row {number} ({registry}): {exc}", file=sys.stderr)
             continue
         runs.append(run)
@@ -1048,7 +1136,7 @@ def latest_runs() -> dict[str, dict]:
     return {run["thread_id"]: run for run in registered_runs()}
 
 
-def run_state(run: dict) -> str:
+def run_state(run: dict, *, strict: bool = False) -> str:
     try:
         alive = False
         try:
@@ -1059,6 +1147,8 @@ def run_state(run: dict) -> str:
                     alive = True
         except FileNotFoundError:
             pass
+        if alive and strict:
+            return "running"
         try:
             raw = Path(run["record"]).read_bytes()
         except FileNotFoundError:
@@ -1098,11 +1188,14 @@ def run_state(run: dict) -> str:
             return "running" if alive else "lost"
         if notification is not None:
             # no_listener: the wake waits in the Claude Code session's inbox, but nothing was there to read it.
+            if (notification.get("orca_binding") and notification.get("wait_state") == "done"
+                    and notification.get("wait_outcome") == "success"):
+                return f"exited({task_exit['exit_code']})"
             if notification["outcome"] in {"unknown", "queued", "accepted"}:
                 return "notify_unknown"
             if notification["outcome"] in {"queue_failed", "failed", "no_listener"}:
                 return "notify_failed"
-        elif not alive:
+        elif strict or not alive:
             return "notify_unknown"
         return f"exited({task_exit['exit_code']})"
     except (OSError, ValueError, UnicodeError) as exc:
@@ -1233,11 +1326,12 @@ def executor_comment_heads(mapping: dict[str, set[int]], fields: tuple[str, ...]
     return heads
 
 
-def ready_to_close(mapping: dict[str, set[int]], settings) -> set[int]:
+def ready_to_close(mapping: dict[str, set[int]], settings, *, named=(), bindings=None) -> set[int]:
     """The open tickets among those the board shows whose latest designer comment holds `[status] close_ok`."""
     from dkitchen import watch
-    numbers = sorted({number for issues in mapping.values() for number in issues})
-    if not settings.status.close_ok or not numbers:
+    numbers = sorted({number for issues in mapping.values() for number in issues
+                      if settings.status.close_ok or number in named})
+    if not numbers:
         return set()
     try:
         repo = settings.repository()
@@ -1247,20 +1341,29 @@ def ready_to_close(mapping: dict[str, set[int]], settings) -> set[int]:
 
     def cleared(number):
         try:
-            issue = gh_json(["issue", "view", str(number), "--repo", repo, "--json", "state,comments"])
-            if issue["state"] != "OPEN":
-                return False
+            issue = gh_json(["issue", "view", str(number), "--repo", repo, "--json", "state,body,comments"])
+            marked = [owner.removeprefix(orca.CHAT_PREFIX) for record in [issue, *issue["comments"]]
+                      for owner in owner_references(record.get("body")) if owner.startswith(orca.CHAT_PREFIX)]
+            if marked or not settings.status.close_ok or issue["state"] != "OPEN":
+                return False, marked
             latest = next((comment for comment in reversed(issue["comments"])
                            if watch.signer(comment["body"], settings) == settings.roles.designer), None)
-            return latest is not None and watch.clears_ticket(latest["body"], settings)
+            return latest is not None and watch.clears_ticket(latest["body"], settings), []
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             print(f"ding: ready-to-close lookup failed for #{number}: {exc}", file=sys.stderr)
-            return False
+            return False, []
 
     from concurrent.futures import ThreadPoolExecutor
 
+    ready = set()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return {number for number, ready in zip(numbers, pool.map(cleared, numbers)) if ready}
+        for number, (ok, marked) in zip(numbers, pool.map(cleared, numbers)):
+            if ok:
+                ready.add(number)
+            if bindings is not None:
+                for thread in marked:
+                    bindings.setdefault(thread, number)
+    return ready
 
 
 def process_snapshot(proc: Path = Path("/proc")) -> dict[int, dict]:
@@ -1615,6 +1718,34 @@ def claude_rows(roots: list[Path], *, all_threads: bool, include_head: bool = Tr
     return rows
 
 
+def _board_tickets(rows, tickets, settings, all_threads, no_issue_lookup, bindings):
+    """Resolve the transport before asking a shared server for a reply."""
+    repo = settings.repository() if any(field == "repo" for _, field, _, _ in
+                                        string.Formatter().parse(settings.sessions.name)) else ""
+    mapping, unmatched, named = {}, [], set()
+    for name, cwd, _, thread_id, _ in rows:
+        in_repo = not all_threads or Path(cwd).resolve().is_relative_to(settings.root.resolve())
+        number = settings.sessions.issue_number(name, repo) if in_repo else None
+        ticket = re.fullmatch(r".+#([1-9][0-9]*)", tickets.get(thread_id) or "")
+        if number is None and ticket and in_repo:
+            number = int(ticket[1])
+        if number is None:
+            unmatched.append(thread_id)
+        else:
+            mapping[thread_id] = {number}
+            if thread_id not in tickets:
+                named.add(number)
+    if unmatched and not no_issue_lookup:
+        fallback = issue_map()
+        mapping.update({thread_id: fallback.get(thread_id, set()) for thread_id in unmatched})
+        for owner, numbers in fallback.items():
+            if owner.startswith(orca.CHAT_PREFIX):
+                thread = owner.removeprefix(orca.CHAT_PREFIX)
+                bindings.setdefault(thread, min(numbers))
+    ready = set() if no_issue_lookup else ready_to_close(mapping, settings, named=named, bindings=bindings)
+    return mapping, ready
+
+
 def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str, ...] | None = None,
                no_issue_lookup: bool = False, include_head: bool = True) -> None:
     settings = None
@@ -1626,28 +1757,41 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
     else:
         roots = repository_roots()
     runs = latest_runs()
+    reserved = {path.stem for path in orca.executor_paths()}
+    bindings = {}
+    if settings is None:
+        if config_error is not None:
+            raise config_error
+        from dkitchen import config
+        settings = config.load()
+    if reserved:
+        kitchen = settings.repo if no_issue_lookup else settings.kitchen_repo()
+        bindings = {thread: number for repo, number, thread in orca.executor_keys() if repo == kitchen}
     claude = claude_rows(roots, all_threads=all_threads, include_head=include_head)
     tickets = {row[3]: ticket for row, ticket in claude}
     try:
         server_path = socket_path(path)
     except (OSError, ValueError) as exc:
-        if not runs and not claude:
+        if not runs and not claude and not bindings:
             raise
         print(f"ding: App Server unavailable: {exc}", file=sys.stderr)
         server_path = None
     try:
         with ExitStack() as stack:
             call = stack.enter_context(app_server(server_path)) if server_path else None
-            threads = (list_threads(call) if all_threads else board_threads(call, roots)) if call else []
-            known = {thread["id"] for thread in threads} | set(tickets)
+            threads = (list_threads(call) if all_threads else board_threads(call, roots, reserved)) if call else []
+            threads = [thread for thread in threads if thread["id"] not in reserved]
+            known = {thread["id"] for thread in threads} | set(tickets) | reserved
             for thread_id, run in runs.items():
-                if thread_id in known:
+                if thread_id in known or thread_id.startswith(orca.CHAT_PREFIX):
                     continue
                 thread = {"id": thread_id, "name": thread_id, "cwd": run["cwd"],
                           "status": {"type": "unavailable"}}
                 if inbox.is_target(thread_id):
                     # A Claude Code session: App Server knows nothing about it.
                     thread["status"]["type"] = "waiting" if inbox.listener(thread_id) is not None else "no-waiter"
+                elif thread_id.startswith(orca.PREFIX):
+                    thread["status"]["type"] = "orca-bot"
                 elif call:
                     try:
                         thread = thread_metadata(call("thread/read", {"threadId": thread_id, "includeTurns": False}).get("thread"))
@@ -1657,52 +1801,45 @@ def show_board(path: str | None, *, all_threads: bool = False, status: tuple[str
                         print(f"ding: run session metadata unavailable ({thread_id}): {exc}", file=sys.stderr)
                 if all_threads or any(Path(thread["cwd"]).resolve().is_relative_to(root) for root in roots):
                     threads.append(thread)
-            rows = []
-            for thread in threads:
-                head = ""
-                if include_head and call and not inbox.is_target(thread["id"]):
-                    try:
-                        head = reply_head(read_reply(call, thread["id"]))
-                    except NoFinalReply:
-                        pass
-                    except (AppServerError, OSError) as exc:
-                        if thread["id"] not in runs:
-                            raise
-                        print(f"ding: run session reply unavailable ({thread['id']}): {exc}", file=sys.stderr)
-                rows.append([thread["name"], thread["cwd"], thread["status"]["type"],
-                             thread["id"], " ".join(head.splitlines())])
+            rows = [[thread["name"], thread["cwd"], thread["status"]["type"], thread["id"], ""]
+                    for thread in threads]
+            rows += [row for row, _ in claude]
+            mapping, ready = _board_tickets(rows, tickets, settings, all_threads, no_issue_lookup, bindings)
+            for row in rows:
+                thread_id = row[3]
+                if (not include_head or not call or thread_id in bindings or inbox.is_target(thread_id)
+                        or thread_id.startswith(orca.PREFIX)):
+                    continue
+                try:
+                    row[4] = " ".join(reply_head(read_reply(call, thread_id)).splitlines())
+                except NoFinalReply:
+                    pass
+                except (AppServerError, OSError) as exc:
+                    if thread_id not in runs:
+                        raise
+                    print(f"ding: run session reply unavailable ({thread_id}): {exc}", file=sys.stderr)
     except (AppServerUnavailable, OSError) as exc:
-        if not runs and not claude:
+        if not runs and not claude and not bindings:
             raise
         print(f"ding: App Server unavailable: {exc}", file=sys.stderr)
         rows = [[thread_id, run["cwd"], "unavailable", thread_id, ""]
                 for thread_id, run in runs.items()
-                if thread_id not in tickets
+                if thread_id not in tickets and thread_id not in reserved and not thread_id.startswith(orca.CHAT_PREFIX)
                 and (all_threads or any(Path(run["cwd"]).resolve().is_relative_to(root) for root in roots))]
-    rows += [row for row, _ in claude]
-    if settings is None:
-        if config_error is not None:
-            raise config_error
-        from dkitchen import config
-        settings = config.load()
-    repo = settings.repository() if any(field == "repo" for _, field, _, _ in
-                                        string.Formatter().parse(settings.sessions.name)) else ""
-    mapping, unmatched = {}, []
-    for name, cwd, _, thread_id, _ in rows:
-        in_repo = not all_threads or Path(cwd).resolve().is_relative_to(settings.root.resolve())
-        number = settings.sessions.issue_number(name, repo) if in_repo else None
-        ticket = re.fullmatch(r".+#([1-9][0-9]*)", tickets.get(thread_id) or "")
-        if number is None and ticket and in_repo:
-            number = int(ticket[1])
-        if number is None:
-            unmatched.append(thread_id)
-        else:
-            mapping[thread_id] = {number}
-    if unmatched and not no_issue_lookup:
-        fallback = issue_map()
-        mapping.update({thread_id: fallback.get(thread_id, set()) for thread_id in unmatched})
-    heads = executor_comment_heads({row[3]: mapping.get(row[3], set()) for row in rows}, status) if (status and include_head) else {}
-    ready = ready_to_close({row[3]: mapping.get(row[3], set()) for row in rows}, settings) if not no_issue_lookup else set()
+        rows += [row for row, _ in claude]
+        mapping, ready = _board_tickets(rows, tickets, settings, all_threads, no_issue_lookup, bindings)
+    if bindings:
+        kitchen = settings.repo if no_issue_lookup else settings.kitchen_repo()
+        rows = [row for row in rows if row[3] not in bindings]
+        deadline = time.monotonic() + 3
+        for thread, number in bindings.items():
+            chat = orca.executor_status(kitchen, number, thread, deadline=deadline)
+            head = reply_head(chat.reply) if include_head and chat.state == "done" and chat.reply else ""
+            rows.append([f"Orca: {chat.name}", chat.cwd, chat.state, thread, " ".join(head.splitlines())])
+            mapping[thread] = {number}
+    native = {thread: issues for thread, issues in mapping.items() if thread not in bindings}
+    heads = executor_comment_heads(native, status) if status and include_head else {}
+    ready.difference_update(bindings.values())
     shown = any("progress" in run for run in runs.values())
     print("NAME\tCWD\tSTATUS\tISSUE\tHEAD\tRUN" + ("\tPROGRESS" if shown else ""))
     for name, cwd, status, thread_id, head in rows:
@@ -1845,6 +1982,8 @@ def _resolve_target_across_sockets(target: str | None, sockets: list[str], prima
 
 
 def socket_for_thread(thread_id: str, explicit: str | None) -> str:
+    if is_orca_executor(thread_id):
+        raise ValueError("Orca executors are read-only. Use status, info or read with the ticket number.")
     primary, sockets = routing_sockets(explicit)
     if len(sockets) == 1:
         return sockets[0]
@@ -2111,6 +2250,183 @@ def message_text(message: str | None, message_file: str | None, sender: str | No
     return message
 
 
+def route_pin(value: dict) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def dispatch_path(repo: str, number: int) -> Path:
+    if not re.fullmatch(ISSUE_REPOSITORY, repo) or any(s in (".", "..") for s in repo.split("/")):
+        raise ValueError("Invalid dispatch repository")
+    return run_registry().parent / "orca" / "dispatch" / repo.lower() / f"{number}.json"
+
+
+def dispatch_lock(repo: str, number: int):
+    return writer(dispatch_path(repo, number).with_suffix(".lock"), blocking=True)
+
+
+def save_dispatch(path: Path, row: dict) -> None:
+    """A separate lock file survives replacement of the durable intent or binding."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid4()}.tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+        json.dump(row, handle, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    _fsync_directory(path.parent)
+
+
+def dispatch_record(repo: str, number: int) -> dict | None:
+    path = dispatch_path(repo, number)
+    try:
+        row = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=orca._unique_fields)
+    except FileNotFoundError:
+        return None
+    if (not isinstance(row, dict) or row.get("ticket") != number or row.get("repo") != repo
+            or not isinstance(row.get("phase"), str)):
+        raise ValueError("Invalid Orca dispatch record")
+    return row
+
+
+def guard_dispatch(repo: str, number: int) -> None:
+    row = dispatch_record(repo, number)
+    if row and row["phase"] != "claimed":
+        raise ValueError(f"Orca dispatch {row['phase']} for {repo}#{number}. Verify the existing intent before proceeding")
+    if row and not is_orca_executor(row.get("thread_id") or ""):
+        raise ValueError("Orca dispatch is missing its claimed executor binding")
+    if row and "dispatch_id" in row:
+        binding = orca._executor_record(orca.executor_path(row["thread_id"]))
+        if not binding or not same_executor(row, binding):
+            raise ValueError("Orca Worker does not match the claimed dispatch")
+
+
+def resolve_dispatch(args, settings) -> None:
+    """Resolve the transport independently of the agent, before any ticket writes."""
+    args.executor = args.executor or settings.executor.default
+    args.via = args.via or settings.executor.via
+    args.bot_sender = None
+    if args.via == "auto":
+        if orca.in_chat_or_terminal():
+            from dkitchen import roles
+            try:
+                args.bot_sender = roles.bot_sender(settings)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise ValueError(f"Cannot select a route automatically: {exc}. "
+                                 "Use --via native or --via orca to select one explicitly.") from exc
+            args.via = "orca"
+        else:
+            args.via = "native"
+    if args.via == "orca" and (not (args.issue or args.parent) or not args.cwd or not args.name
+                               or args.print or args.replace or args.model is not None
+                               or args.project is not None or args.socket is not None):
+        raise ValueError("Orca dispatch requires --issue N or --parent N, --cwd PATH and --name NAME, "
+                         "without --print, --replace, --model, --project or --socket")
+
+
+def orca_checkout(cwd: Path) -> dict:
+    from dkitchen import copies
+
+    if copies.linked_worktree(cwd) != cwd:
+        raise ValueError("Orca dispatch needs the root of an independent Git worktree")
+    try:
+        return orca.executor_worktree(cwd)
+    except orca.ExecutorError as exc:
+        raise ValueError(f"{exc}. Check that the code repository is registered as a Git project in local Orca") from exc
+
+
+def check_orca_dispatch(cwd: Path, sender) -> None:
+    if orca.protects_copy(cwd):
+        raise ValueError("An Orca executor already protects this worktree")
+    if sender:
+        sender.validate()
+
+
+def open_dispatch_child(args, settings, override, parser) -> int:
+    args.message, args.message_file = message_text(args.message, args.message_file, None), None
+    if not args.message.strip():
+        raise ValueError("The first message (--message or --message-file) must not be empty.")
+    title = (args.title or args.name or "").strip()
+    if not title:
+        parser.error("--parent needs --title or --name for the sub-ticket's title")
+    if args.via == "orca":
+        cwd = Path(args.cwd)
+        args.parent_tree = orca_checkout(cwd)
+        check_orca_dispatch(cwd, args.bot_sender)
+    body = settings.sessions.parent.format(parent=args.parent)
+    return create_sub_issue(args.repo, args.parent, title, body + (f"\n\n{override}" if override else ""))
+
+
+def dispatch_ticket(args, settings, where: Path | None, parser) -> int:
+    args.repo = args.bot_sender.repo if args.bot_sender else settings.repository()
+    override = dependency_note(settings, args.repo, args.parent or args.issue, args.deps_open)
+    if args.parent is not None or not override:
+        args.deps_open = None
+    if args.show_recent:
+        print_recent_open_issues(args.repo, exclude=args.parent or args.issue)
+    with ExitStack() as stack:
+        if args.via == "orca":
+            if where is None:
+                raise ValueError("--cwd must name an existing directory")
+            args.cwd = str(where)
+            # A child has no ticket number to lock until GitHub creates it. Serialize
+            # requests for its checkout before opening it, including competing --issue calls.
+            lock = run_registry().parent / "orca" / "worktrees" / f"{route_pin(args.cwd)}.lock"
+            stack.enter_context(writer(lock, blocking=True))
+        if args.parent is not None:
+            args.issue = open_dispatch_child(args, settings, override, parser)
+        if args.name is not None:
+            args.name = settings.sessions.session_name(issue=args.issue, name=args.name, repo=args.repo)
+        with dispatch_lock(args.repo, args.issue):
+            return new_task(args)
+
+
+def dispatch_orca(args, cwd: Path, message: str) -> int:
+    from dkitchen import orca_worker
+
+    repo, number = args.repo, args.issue
+    path = dispatch_path(repo, number)
+    prior = dispatch_record(repo, number)
+    if prior:
+        raise ValueError(f"Orca dispatch already recorded ({prior['phase']}). Check {path} before proceeding")
+    if ticket_state(f"{repo}#{number}") != "open":
+        raise ValueError("Orca dispatch needs an open ticket")
+    status = inspect_ticket_owners(repo, number, args.socket)
+    if (status.working or status.idle_codex or status.orca_owners or status.codex_unreachable
+            or status.missing_codex or status.probe_errors):
+        raise ValueError("Orca dispatch requires a ticket with no live or unverified executor")
+    pointer = getattr(args, "pointer", "")
+    brief = (f"{pointer}\n\n" if pointer else "") + f"Assignment: {args.name}\n\n{message}"
+    tree = orca_checkout(cwd)
+    if args.parent is not None and tree != args.parent_tree:
+        raise ValueError(f"Orca worktree changed while opening #{number}. Check the child before dispatching")
+    row = dict(tree, repo=repo, ticket=number, owners=status.owners,
+               executor=args.executor, name=args.name, cwd=str(cwd), thread_id=str(uuid4()), phase="launching",
+               brief=brief, brief_sha256=route_pin({"brief": brief}), deps_open=args.deps_open)
+    # The ticket lock is already held. Reserve the checkout across different tickets too.
+    with writer(path.parents[2] / "reserve.lock", blocking=True):
+        check_orca_dispatch(cwd, args.bot_sender)
+        save_dispatch(path, row)
+
+    # worker-start submits its spec immediately. Release the assignment only in the verified claim.
+    spec = (f"From the worktree root, first run `ding claim {repo}#{number} --orca-worker {row['thread_id']}`. "
+            "This command prints your assignment. Stop if it fails. Use the Orca worker completion "
+            "protocol to report the outcome. Do not report success until the assignment is complete.")
+    try:
+        row.update(orca_worker.start(row, spec))
+        orca._check_worktree(row)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, orca_worker.LaunchError):
+            row.update(exc.pins)
+        save_dispatch(path, dict(row, phase="unconfirmed"))
+        raise ValueError(f"Orca Worker launch unconfirmed. Do not redispatch. Check {path}. {exc}") from exc
+    save_dispatch(path, dict(row, phase="sent"))
+    print(f"ding: Orca {args.executor} Worker accepted, awaiting claim. Run {row['run_id']}, "
+          f"task {row['task_id']}. Record: {path}", file=sys.stderr)
+    print(f"dispatch:{row['dispatch_id']}")
+    return 0
+
+
 def new_task(args) -> int:
     thread_id = None
     stage = "validation"
@@ -2118,7 +2434,7 @@ def new_task(args) -> int:
         from dkitchen import agy
         executor = args.executor
         explicit_print = getattr(args, "print", False)
-        agy_desktop = executor == "agy" and not explicit_print and agy.available()
+        agy_desktop = args.via == "native" and executor == "agy" and not explicit_print and agy.available()
         agy_fallback = getattr(args, "agy_fallback", "tmux")
         agy_tmux = executor == "agy" and not explicit_print and not agy_desktop and agy_fallback == "tmux"
         printing = explicit_print or executor == "claude" or (executor == "agy" and not agy_desktop and not agy_tmux)
@@ -2130,10 +2446,14 @@ def new_task(args) -> int:
         message = message_text(args.message, args.message_file, None)
         if not message.strip():
             raise ValueError("The first message (--message or --message-file) must not be empty.")
-        if args.issue is not None and not getattr(args, "replace", False):
+        if args.via == "orca":
+            stage = "Orca dispatch"
+            return dispatch_orca(args, cwd, message)
+        if args.issue is not None:
             stage = "owner check"
+            guard_dispatch(args.repo, args.issue)
             owners = live_ticket_owners(args.repo, args.issue, args.socket)
-            if owners:
+            if owners and not getattr(args, "replace", False):
                 named = ", ".join(f"{owner['id']} ({owner.get('name') or 'unnamed'})" for owner in owners)
                 raise ValueError(f"#{args.issue} already has an executor that is still working: {named}. "
                                  f"Open a sub-ticket for the new run with --parent {args.issue}, "
@@ -2236,24 +2556,50 @@ def new_task(args) -> int:
         return 130 if isinstance(exc, KeyboardInterrupt) else 1
 
 
-def queued_sends(record: Path, thread_id: str, sender: str) -> dict[str, str]:
-    """Queued submission ID -> client message ID for this sender's sends to this session that were queued."""
-    found = {}
+def sent_events(record: Path, thread_id: str, *fields: str) -> Iterator[dict]:
     try:
-        lines = record.read_text(encoding="utf-8").splitlines()
+        with record.open(encoding="utf-8") as lines:
+            for line in lines:
+                if thread_id not in line or not all(field in line for field in fields):
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("thread_id") == thread_id:
+                    yield event
     except FileNotFoundError:
-        return found
-    for line in lines:
-        if '"send_result"' not in line or thread_id not in line or '"queued_submission_id"' not in line:
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if (isinstance(event, dict) and event.get("event") == "send_result" and event.get("thread_id") == thread_id
-                and event.get("sender") == sender and isinstance(event.get("queued_submission_id"), str)):
+        return
+
+
+def queued_sends(record: Path, thread_id: str, sender: str, route: dict | None = None,
+                 *, before: int | None = None) -> dict[str, str]:
+    destination = route or {"role": None}
+    found = {}
+    for event in sent_events(record, thread_id, '"send_result"', '"queued_submission_id"'):
+        if (event.get("event") == "send_result" and event.get("sender") == sender
+                and (before is None or event.get("timestamp_ns", 0) < before)
+                and isinstance(event.get("queued_submission_id"), str)
+                and all(event.get(k) == v for k, v in destination.items())):
             found[event["queued_submission_id"]] = event.get("client_message_id")
     return found
+
+
+def unconfirmed_sends(assignment) -> set[str]:
+    pending = set()
+    record = run_registry().with_name("sent.jsonl")
+    for event in sent_events(record, assignment.thread_id, '"generation"'):
+        if not assignment.route.items() <= event.items():
+            continue
+        if event.get("event") == "superseded":
+            for item in event["removed"]:
+                if item["deleted"]:
+                    pending.discard(item.get("client_message_id"))
+        elif event.get("outcome") in {"pending", "unknown", "queued", "queued_behind_active", "accepted"}:
+            pending.add(event["client_message_id"])
+        else:
+            pending.discard(event["client_message_id"])
+    return pending
 
 
 def queue_items(call, thread_id: str) -> list[dict]:
@@ -2284,10 +2630,97 @@ def message_queued(call, thread_id: str, client_id: str, message: str) -> bool:
     return False
 
 
+def executor_route(thread_id: str, target: str | None = None) -> dict:
+    row = orca.executor_address(thread_id.removeprefix(orca.CHAT_PREFIX))
+    issue = re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target or "")
+    if issue and (issue[1].lower(), int(issue[2])) != (row["repo"].lower(), row["ticket"]):
+        raise ValueError("Orca executor binding belongs to a different ticket")
+    intent = dispatch_record(row["repo"], row["ticket"])
+    if "dispatch_id" in row and not intent:
+        raise ValueError("Missing Orca Worker dispatch record")
+    if intent and (intent["phase"] != "claimed" or not same_executor(intent, row)):
+        raise ValueError("Orca executor no longer matches the claimed dispatch")
+    if "dispatch_id" in row:
+        from dkitchen import orca_worker
+        orca_worker.verify(row)
+    return row
+
+
+def executor_delivery(binding: dict, message: str, persist, client_id: str) -> dict:
+    """Persist the request before waiting. A failed wait never authorizes a second send."""
+    from dkitchen import orca_mail
+    worker = "dispatch_id" in binding
+    try:
+        accepted = orca_mail.send(binding, message, client_id) if worker else orca.send_executor(binding, message)
+    except orca.HandoffRefused as exc:
+        return {"outcome": "failed", "wait_state": "refused", "error": str(exc)}
+    except orca.ExecutorError as exc:
+        return {"outcome": "unknown", "request_id": exc.request_id, "message_id": exc.message_id,
+                "wait_state": "unknown", "error": str(exc)}
+    delivery = {**accepted, "outcome": "accepted", "wait_state": "unknown"}
+    persist(delivery)
+    try:
+        result = (orca_mail.wait(binding, client_id, message=message, message_id=accepted["message_id"])
+                  if worker else orca.wait_executor(binding, accepted["request_id"]))
+    except (OSError, ValueError) as exc:
+        return {**delivery, "error": str(exc)}
+    delivery.update(wait_state=result["state"], wait_outcome=result.get("outcome"))
+    if result["state"] not in {"timed_out", "done"} or (
+            result["state"] == "done" and result.get("outcome") != "success"):
+        delivery.update(outcome="unknown", error="Orca did not confirm a successful turn")
+    return delivery
+
+
+def confirm_dispatch(binding: dict, receipt: dict) -> None:
+    repo, number = binding["repo"], binding["ticket"]
+    with dispatch_lock(repo, number):
+        row = dispatch_record(repo, number)
+        if not row or row["phase"] not in {"sending", "unconfirmed"}:
+            return
+        if (any(row.get(key) != value for key, value in binding.items() if key != "phase")
+                or row.get("request_id") != receipt["request_id"]
+                or row.get("client_message_id") != receipt["client_message_id"]):
+            raise ValueError("Orca dispatch changed while checking the first message")
+        save_dispatch(dispatch_path(repo, number), dict(row, phase="sent", outcome="accepted",
+                                                        wait_state="done", wait_outcome="success", error=None))
+
+
+def executor_result(receipt: dict, record: Path) -> dict:
+    request = receipt.get("request_id")
+    binding = receipt.get("orca_binding")
+    worker = binding and "dispatch_id" in binding
+    if worker:
+        if receipt.get("wait_state") == "refused":
+            return {"state": "refused"}
+        request = receipt["client_message_id"]
+    if not request or not binding:
+        return {"state": "unknown"}
+    if receipt.get("wait_state") == "done" and receipt.get("wait_outcome") == "success":
+        return {"request_id": request, "message_id": receipt.get("message_id"), "state": "done", "outcome": "success"}
+    if worker:
+        from dkitchen import orca_mail
+        result = orca_mail.wait(binding, request, message=receipt.get("message"), message_id=receipt.get("message_id"))
+        if result.get("message_id"):
+            receipt["message_id"] = result["message_id"]
+        receipt["request_id"] = request
+    else:
+        result = orca.wait_executor(binding, request)
+    if result["state"] == "done" and result.get("outcome") == "success":
+        if binding.get("operation_id") and not binding.get("thread_id"):
+            confirm_dispatch(binding, receipt)
+        kind = "notification" if receipt.get("run_id") else "send_result"
+        with writer(record):
+            append_jsonl(record, {**receipt, "event": kind, "outcome": "accepted",
+                                  "wait_state": "done", "wait_outcome": "success", "error": None,
+                                  "timestamp_ns": time.time_ns()})
+    return {**result, "message_id": receipt.get("message_id")}
+
+
 def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
-    """Read one Codex delivery without loading the thread or modifying the receipt."""
+    """Look up a delivery without resending or loading the thread."""
     receipt = {}
-    with record.open(encoding="utf-8") as lines:
+    with ExitStack() as stack:
+        lines = stack.enter_context(record.open(encoding="utf-8")) if record.exists() else ()
         for line in lines:
             if client_id not in line:
                 continue
@@ -2300,15 +2733,37 @@ def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
                             and item.get("client_message_id") == client_id for item in event.get("removed", []))):
                 return {"state": "superseded"}
             if (event.get("client_message_id") == client_id
-                    and event.get("event") in {"send_intent", "send_result", "task_exit", "notification"}):
+                    and event.get("event") in {"send_intent", "send_result", "task_exit", "notification", "orca_request"}):
                 receipt.update(event)
     if not receipt:
+        if record == run_registry().with_name("sent.jsonl"):
+            # Watch events have inbox IDs but no sender-side entry in sent.jsonl.
+            from dkitchen import config
+            repo = config.load().repo
+            if repo and (mail := orca.delivery(repo, client_id))["state"] != "unknown":
+                return mail
         raise ValueError(f"No message {client_id} in {record}")
-    thread_id = receipt.get("thread_id")
+    if (receipt.get("role") and "delivery_thread_id" not in receipt
+            and receipt["event"] in {"task_exit", "notification"} and receipt.get("outcome", "unknown") == "unknown"):
+        # The role may have moved since launch. Only the send log knows which holder was contacted.
+        log = run_registry().with_name("sent.jsonl")
+        if log.exists() and not record.samefile(log):
+            try:
+                return check_delivery(client_id, log, explicit)
+            except ValueError:
+                pass
+        return {"state": "unknown"}
+    thread_id = receipt.get("delivery_thread_id", receipt.get("thread_id"))
+    if "orca_binding" in receipt or (thread_id and thread_id.startswith(orca.CHAT_PREFIX)):
+        return executor_result(receipt, record)
     if thread_id and inbox.is_target(thread_id):
-        raise ValueError("delivery supports Codex threads only")
+        raise ValueError("delivery supports Codex threads and Orca Bot inboxes")
     if receipt.get("outcome") in ("failed", "role_moved"):
         return {"state": receipt["outcome"]}
+    if isinstance(thread_id, str) and thread_id.startswith(orca.PREFIX):
+        if not receipt.get("repo"):
+            return {"state": "unknown"}
+        return orca.delivery(receipt["repo"], client_id)
     message = receipt.get("message")
     if not isinstance(thread_id, str) or not thread_id or not isinstance(message, str):
         raise ValueError("Incomplete message receipt")
@@ -2338,28 +2793,47 @@ def supersede_queued(thread_id: str, path: str, sent: dict[str, str]) -> list[di
     return removed
 
 
-def send_task(args) -> int:
+def sent_log() -> Path:
     record = run_registry().with_name("sent.jsonl")
     record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with writer(record, blocking=True):
         record.chmod(0o600)
+    return record
+
+
+def send(args, record: Path, client_id: str, sender: str | None, modes: dict, bound_role=None) -> tuple[dict, dict]:
     role_name = getattr(args, "role", None)
     event = {
-        "event": "send_intent", "client_message_id": str(uuid4()), "sender": args.sender,
+        "event": "send_intent", "client_message_id": client_id, "sender": sender,
         "target": f"role:{role_name}" if role_name is not None else (
             args.thread_id if args.issue is None else f"#{args.issue}"),
         "thread_id": None, "message": args.message, "outcome": "failed", "error": None,
     }
-    modes = {name: True for name in ("steer", "supersede", "interrupt") if getattr(args, name, False)}
     event.update(modes)
-    path = None
+    path = assignment = None
     try:
         if role_name is not None:
-            event["thread_id"] = resolve_target(None, None, args.socket, role=role_name)
+            from dkitchen import config, roles
+            assignment = (roles.current_assignment(bound_role.repo, bound_role.role) if bound_role
+                          else roles.assignment(role_name, config.load()))
+        elif args.issue is None and args.thread_id and args.thread_id.startswith(orca.PREFIX):
+            from dkitchen import config, roles
+            assignment = roles.by_address(args.thread_id, config.load())
         else:
             event["target"] = normalize_target(args.thread_id, args.issue)
             event["thread_id"] = resolve_target(event["target"], None, args.socket)
-        if inbox.is_target(event["thread_id"]):
+        if assignment:
+            event.update(thread_id=assignment.thread_id, **assignment.route)
+        if is_orca_executor(event["thread_id"]):
+            if modes:
+                raise ValueError("Orca executors only accept queued messages. Use ding relay --queue "
+                                 "without --interrupt, --steer or --supersede")
+            event["orca_binding"] = executor_route(event["thread_id"], event["target"])
+        elif assignment and assignment.binding:
+            for mode in ("interrupt", "steer", "supersede"):
+                if modes.get(mode):
+                    raise ValueError(f"--{mode} is unavailable for Orca Bot inboxes")
+        elif inbox.is_target(event["thread_id"]):
             if modes.get("interrupt"):
                 name = inbox.label(inbox.kind_of(event["thread_id"]))
                 raise ValueError(f"--interrupt cannot stop a {name} session's turn; send without it")
@@ -2374,56 +2848,9 @@ def send_task(args) -> int:
         append_jsonl(record, event)
     if event["error"]:
         print(f"ding: {event['error']}", file=sys.stderr)
-        return 1
-    if inbox.is_target(event["thread_id"]):
-        return send_to_inbox(args, event, record, modes)
-    if modes.pop("supersede", False):
-        superseded = {"event": "superseded", "client_message_id": event["client_message_id"],
-                      "sender": args.sender, "thread_id": event["thread_id"], "removed": [], "error": None}
-        try:
-            superseded["removed"] = supersede_queued(event["thread_id"], path,
-                                                     queued_sends(record, event["thread_id"], args.sender))
-        except (OSError, ValueError, RuntimeError) as exc:
-            superseded["error"] = str(exc) or type(exc).__name__
-            print(f"ding: could not remove earlier queued messages ({superseded['error']}); sending anyway",
-                  file=sys.stderr)
-        superseded["timestamp_ns"] = time.time_ns()
-        with writer(record, blocking=True):
-            append_jsonl(record, superseded)
-        deleted = [item["queued_submission_id"] for item in superseded["removed"] if item["deleted"]]
-        if deleted:
-            print(f"ding: removed {len(deleted)} earlier queued message(s) from {args.sender}: "
-                  f"{', '.join(deleted)}", file=sys.stderr)
-    delivery = deliver_message(event["thread_id"], args.message, path, event["client_message_id"], **modes)
-    event.update(delivery, event="send_result", timestamp_ns=time.time_ns())
+        return event, {"outcome": "failed", "error": event["error"]}
     try:
-        with writer(record, blocking=True):
-            append_jsonl(record, event)
-    except OSError as exc:
-        print(f"ding: sent log failed ({record}); delivery outcome: {event['outcome']}; "
-              f"do not blindly resend: {exc}", file=sys.stderr)
-        return 1
-    warning = "; do not blindly resend" if event["outcome"] in {"queued", "unknown"} else ""
-    detail = f"; {event['error']}" if event["error"] else ""
-    print(f"ding: {event['outcome']}{warning}{detail}; id: {event['client_message_id']}; record: {record}", file=sys.stderr)
-    if event["outcome"] == "queued_behind_active" and not modes.get("steer") and not modes.get("interrupt"):
-        print("ding: hint: session is active; pass --steer to insert into the current turn", file=sys.stderr)
-    return 0 if event["outcome"] in {"started", "steered", "accepted", "queued_behind_active"} else (
-        130 if event["error"] == "KeyboardInterrupt" else 1)
-
-
-def send_to_inbox(args, event: dict, record: Path, modes: dict) -> int:
-    """Deliver to an inbox-backed session (Claude Code or Antigravity).
-
-    Exits NO_LISTENER_EXIT (3) when no waiter is listening unless --allow-no-listener is passed.
-    """
-    if modes.get("steer"):
-        name = inbox.label(inbox.kind_of(event["thread_id"]))
-        print(f"ding: a {name} session reads its inbox between turns; --steer queues the message there",
-              file=sys.stderr)
-    try:
-        delivery = inbox.deliver(event["thread_id"], args.message, args.sender,
-                                 message_id=event["client_message_id"], supersede=bool(modes.get("supersede")))
+        delivery = dispatch_send(record, event, path, assignment, modes, getattr(args, "bot_sender", None))
     except (OSError, ValueError) as exc:
         delivery = {"outcome": "failed", "error": str(exc) or type(exc).__name__}
     event.update(delivery, event="send_result", timestamp_ns=time.time_ns())
@@ -2433,7 +2860,90 @@ def send_to_inbox(args, event: dict, record: Path, modes: dict) -> int:
     except OSError as exc:
         print(f"ding: sent log failed ({record}); delivery outcome: {event['outcome']}; "
               f"do not blindly resend: {exc}", file=sys.stderr)
+        event["log_error"] = str(exc)
+        delivery["log_error"] = str(exc)
+    return event, delivery
+
+
+def send_task(args, *, bound_role=None) -> int:
+    record = sent_log()
+    modes = {name: True for name in ("steer", "supersede", "interrupt") if getattr(args, name, False)}
+    event, _ = send(args, record, str(uuid4()), args.sender, modes, bound_role)
+    if event["event"] != "send_result" or "log_error" in event:
         return 1
+    if inbox.is_target(event["thread_id"]):
+        return report_inbox(args, event, record)
+    warning = "; do not blindly resend" if event["outcome"] in {"queued", "unknown"} else ""
+    detail = f"; {event['error']}" if event["error"] else ""
+    print(f"ding: {event['outcome']}{warning}{detail}; id: {event['client_message_id']}; record: {record}", file=sys.stderr)
+    if event["outcome"] == "queued_behind_active" and not modes.get("steer") and not modes.get("interrupt"):
+        print("ding: hint: session is active; pass --steer to insert into the current turn", file=sys.stderr)
+    return 0 if event["outcome"] in {"started", "steered", "accepted", "queued_behind_active", "inbox_queued"} else (
+        130 if event["error"] == "KeyboardInterrupt" else 1)
+
+
+def dispatch_send(record: Path, event: dict, path: str | None, assignment, modes: dict, bot_sender=None) -> dict:
+    target = event["thread_id"]
+    route = assignment.route if assignment else None
+    local = inbox.is_target(target)
+    if local and modes.get("steer"):
+        name = inbox.label(inbox.kind_of(target))
+        print(f"ding: a {name} session reads its inbox between turns; --steer queues the message there",
+              file=sys.stderr)
+    with ExitStack() as locks:
+        if local and modes.get("supersede"):
+            locks.enter_context(inbox.reader_lock(target))
+        if assignment:
+            locks.enter_context(assignment.locked())
+        if bot_sender:
+            bot_sender.validate()
+        if "orca_binding" in event:
+            binding = event["orca_binding"]
+            locks.enter_context(dispatch_lock(binding["repo"], binding["ticket"]))
+            if executor_route(binding["thread_id"], event["target"]) != binding:
+                raise ValueError("Orca executor changed while preparing delivery")
+
+            def persist(delivery):
+                with writer(record, blocking=True):
+                    append_jsonl(record, {**event, **delivery, "event": "orca_request", "timestamp_ns": time.time_ns()})
+            return executor_delivery(binding, event["message"], persist, event["client_message_id"])
+        if assignment and assignment.binding:
+            return orca.enqueue(event)
+        if local:
+            return inbox.deliver(target, event["message"], event["sender"], route=route,
+                                 message_id=event["client_message_id"], supersede=bool(modes.get("supersede")))
+    replace = modes.pop("supersede", False)
+    if replace and not assignment:
+        remove_queued(record, event, path, route)
+    delivery = deliver_message(target, event["message"], path, event["client_message_id"], **modes)
+    if replace and assignment and delivery["outcome"] in {"started", "steered", "accepted", "queued_behind_active"}:
+        remove_queued(record, event, path, route)
+    return delivery
+
+
+def remove_queued(record: Path, event: dict, path: str, route: dict | None) -> None:
+    superseded = {"event": "superseded", "client_message_id": event["client_message_id"],
+                  "sender": event["sender"], "thread_id": event["thread_id"], "removed": [], "error": None, **(route or {})}
+    try:
+        earlier = queued_sends(record, event["thread_id"], event["sender"], route, before=event["timestamp_ns"])
+        superseded["removed"] = supersede_queued(event["thread_id"], path, earlier)
+    except (OSError, ValueError, RuntimeError) as exc:
+        superseded["error"] = str(exc) or type(exc).__name__
+        print(f"ding: could not remove earlier queued messages ({superseded['error']})",
+              file=sys.stderr)
+    superseded["timestamp_ns"] = time.time_ns()
+    try:
+        with writer(record, blocking=True):
+            append_jsonl(record, superseded)
+    except OSError as exc:
+        print(f"ding: could not log superseded messages: {exc}", file=sys.stderr)
+    deleted = [item["queued_submission_id"] for item in superseded["removed"] if item["deleted"]]
+    if deleted:
+        print(f"ding: removed {len(deleted)} earlier queued message(s) from {event['sender']}: "
+              f"{', '.join(deleted)}", file=sys.stderr)
+
+
+def report_inbox(args, event: dict, record: Path) -> int:
     if event.get("withdrawn"):
         print(f"ding: withdrew {len(event['withdrawn'])} earlier unread message(s) from {args.sender}",
               file=sys.stderr)
@@ -2471,6 +2981,8 @@ def task_exit_code(command: list[str], *, env: dict | None = None) -> tuple[int,
 
 
 def wake_socket(thread_id: str, explicit: str | None, hint: str | None) -> str:
+    if is_orca_executor(thread_id):
+        raise ValueError("Orca executors are read-only")
     # Only retry discovery before submitting anything. A lost acknowledgement is ambiguous.
     if hint and not explicit:
         try:
@@ -2485,10 +2997,22 @@ def wake_socket(thread_id: str, explicit: str | None, hint: str | None) -> str:
 
 
 def run_task(args, command: list[str]) -> int:
+    binding = getattr(args, "orca_binding", None)
+    if is_orca_executor(args.thread_id) and not binding:
+        raise ValueError("Missing verified Orca executor for this job")
+    if getattr(args, "orca_pin", None) and (not binding or args.orca_pin != route_pin(binding)):
+        raise ValueError("Orca executor changed before job start")
     record = Path(args.record)
     progress = Path(args.progress) if getattr(args, "progress", None) else None
     expect = getattr(args, "expect_hours", None)
-    with writer(record), registered_run(args.thread_id, record, progress, expect) as run_id:
+    with writer(record), ExitStack() as running:
+        # Handback must see the registered job or complete before this final check.
+        with ExitStack() as starting:
+            if binding:
+                starting.enter_context(dispatch_lock(binding["repo"], binding["ticket"]))
+                if executor_route(args.thread_id) != binding:
+                    raise ValueError("Orca executor changed before job registration")
+            run_id = running.enter_context(registered_run(args.thread_id, record, progress, expect))
         child_env = os.environ.copy()
         child_env["DING_RUN_ID"] = run_id
         watch_log = getattr(args, "watch_log", None)
@@ -2503,6 +3027,8 @@ def run_task(args, command: list[str]) -> int:
         client_id = str(uuid4())
         append_jsonl(record, {
             "event": "task_exit", "run_id": run_id, "thread_id": args.thread_id,
+            **({"orca_binding": binding} if binding else {}),
+            **(args.bound_role.route if getattr(args, "bound_role", None) else {}),
             "client_message_id": client_id, "message": args.message,
             "exit_code": code, "error": error, "timestamp_ns": time.time_ns(),
         })
@@ -2513,6 +3039,25 @@ def run_task(args, command: list[str]) -> int:
         try:
             if watch_log and code == watch.ROLE_MOVED:
                 notification["outcome"] = "role_moved"
+            elif getattr(args, "bound_role", None):
+                log = run_registry().with_name("sent.jsonl")
+                if log.exists() and record.samefile(log):
+                    raise ValueError("choose a run record separate from the sent log")
+                log = sent_log()
+                notification["outcome"] = "unknown"
+                event, delivery = send(args, log, client_id, "ding run", {}, args.bound_role)
+                notification.update(delivery, delivery_thread_id=event["thread_id"])
+                if "repo" in event:
+                    notification.update(repo=event["repo"], role=event["role"], generation=event["generation"])
+            elif binding:
+                if executor_route(args.thread_id) != binding:
+                    raise ValueError("Orca executor changed during job")
+                notification["orca_binding"] = binding
+
+                def persist(delivery):
+                    append_jsonl(record, {**notification, **delivery, "event": "orca_request",
+                                          "timestamp_ns": time.time_ns()})
+                notification.update(executor_delivery(binding, args.message, persist, client_id))
             elif inbox.is_target(args.thread_id):
                 notification.update(inbox.deliver(args.thread_id, args.message, "ding run", message_id=client_id))
             else:
@@ -2699,16 +3244,29 @@ def background_watch(args, settings, options: list[str]) -> int:
         return launch_task(args, options, watch_key=key)
 
 
+def calling_executor() -> dict | None:
+    if worker := orca.current_worker():
+        thread = worker["thread_id"]
+    elif not (orca.in_orca() and (thread := os.environ.get("CODEX_THREAD_ID")) and is_orca_executor(thread)):
+        return None
+    binding = executor_route(thread)
+    orca.verify_executor(binding, caller=True)
+    return binding
+
+
 def launch_task(args, command: list[str], *, watch_key: list[str | None] | None = None) -> int:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.name):
         raise ValueError("launch name must be 1-64 letters, digits, underscores or hyphens, starting with a letter or digit")
-    caller = inbox.current_session()
+    binding = calling_executor()
+    caller = ("orca", binding["thread_id"]) if binding else inbox.current_session()
     if caller is None:
         raise ValueError("launch must run inside a Codex session (CODEX_THREAD_ID), a Claude Code session "
                          "(CLAUDE_CODE_SESSION_ID), or an Antigravity session (ANTIGRAVITY_CONVERSATION_ID), "
                          "which it wakes when the task exits")
     kind, caller_id = caller
-    thread_id = caller_id if kind == "codex" else inbox.target(caller_id, kind)
+    if kind == "codex" and not binding and is_orca_executor(caller_id):
+        raise ValueError("Orca executors cannot launch jobs")
+    thread_id = caller_id if kind in ("codex", "orca") else inbox.target(caller_id, kind)
     tmux = shutil.which("tmux")
     if tmux is None:
         raise ValueError("tmux executable not found in the caller's PATH")
@@ -2716,7 +3274,7 @@ def launch_task(args, command: list[str], *, watch_key: list[str | None] | None 
     settings = config.load().launch
     if not watch_key:
         launch_requirements(args, settings)
-    origin = codex_launch_socket(thread_id, args.socket) if kind == "codex" else None
+    origin = codex_launch_socket(thread_id, args.socket) if kind == "codex" and not binding else None
     launch_id = str(uuid4())
     launch_records = (run_registry().parent / "launch-records").resolve()
     record = (Path(args.record) if args.record else launch_records / f"{launch_id}.jsonl").resolve()
@@ -2725,6 +3283,8 @@ def launch_task(args, command: list[str], *, watch_key: list[str | None] | None 
                            f"Task {args.name} exited; log: {log}; record: {record}", args.message_file, args.sender)
     inner = [os.path.abspath(sys.executable), str(Path(__file__).resolve()), "run", thread_id,
              "--record", str(record)]
+    if binding:
+        inner.extend(["--orca-pin", route_pin(binding)])
     if getattr(args, "progress", None):
         inner += ["--progress", str(Path(args.progress).resolve())]
     if getattr(args, "expect_hours", None) is not None:
@@ -2769,11 +3329,15 @@ def launch_task(args, command: list[str], *, watch_key: list[str | None] | None 
         arguments.extend(["-e", f"{key}={value}"])
     if watch_key:
         # Finish writing the batch before sending its log path to the session.
-        prelude = f"exec {shlex.join(inner)} >> {shlex.quote(str(log))} 2>&1"
+        prelude = ("unset ORCA_AGENT_SESSION_ID ORCA_STRUCTURED_SESSION; "
+                   f"exec {shlex.join(inner)} >> {shlex.quote(str(log))} 2>&1")
     else:
         pipe = shlex.quote(f"cat >> {shlex.quote(str(log))}")
         prelude = (f'{shlex.quote(str(Path(tmux).absolute()))} pipe-pane -o -t "$TMUX_PANE" {pipe} '
                    f'&& exec {shlex.join(inner)}')
+    if binding:
+        # A shared tmux server can retain a different Orca caller's environment.
+        prelude = "unset ORCA_AGENT_SESSION_ID ORCA_TERMINAL_HANDLE ORCA_STRUCTURED_SESSION; " + prelude
     arguments.extend(["-P", "-F", "#{session_name}\t#{window_name}", "/bin/sh", "-c", prelude])
     # tmux treats a trailing semicolon as a command separator even in argv values.
     arguments = [value[:-1] + r"\;" if value.endswith(";") else value for value in arguments]
@@ -2908,16 +3472,181 @@ def print_recent_open_issues(repo: str, *, hours: float = 24, exclude: int | Non
         print(f"  ... and {len(issues) - 20} more", file=sys.stderr)
 
 
+def is_orca_executor(target: str) -> bool:
+    if target.startswith(orca.CHAT_PREFIX):
+        return True
+    try:
+        path = orca.executor_path(target)
+    except ValueError:
+        return False
+    return path.is_symlink() or path.exists()
+
+
+def show_executor(args, target: str) -> int:
+    if args.action not in {"status", "info", "read"}:
+        raise ValueError("Orca executors are read-only")
+    thread = args.thread_id.removeprefix(orca.CHAT_PREFIX)
+    issue = re.fullmatch(rf"({ISSUE_REPOSITORY})#([1-9][0-9]*)", target)
+    if issue:
+        repo, number = issue[1], int(issue[2])
+    else:
+        key = next((key for key in orca.executor_keys() if key[2] == thread), None)
+        if not key:
+            raise ValueError("Orca executor unknown: invalid local binding")
+        repo, number, _ = key
+    chat, = executor_checks(repo, number, [thread])
+    if args.action == "read":
+        if chat.state != "done" or not chat.reply:
+            raise ValueError("Orca executor has no verified completed reply")
+        print(reply_head(chat.reply) if args.head else chat.reply)
+        return 0
+    result = {"type": chat.state, "transport": "orca", "blocker": chat.blocker}
+    if args.action == "info":
+        result = {"id": thread, "name": chat.name, "cwd": chat.cwd, "status": result}
+        if (chat.state != "unknown" and (binding := orca._executor_record(orca.executor_path(thread)))
+                and "dispatch_id" in binding):
+            result["worker"] = {key: binding[key] for key in ("executor", "mode", "run_id", "task_id", "dispatch_id")}
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def outstanding_messages(row: dict) -> set[str]:
+    # Worker completion covers the initial spec. Only separate handoffs have delivery IDs.
+    outstanding = set() if "dispatch_id" in row else {row["client_message_id"]}
+    with sent_log().open(encoding="utf-8") as events:
+        for line in events:
+            if row["session_id"] not in line:
+                continue
+            event = json.loads(line)
+            if event.get("orca_binding", {}).get("session_id") != row["session_id"]:
+                continue
+            if (event.get("wait_state") == "done" and event.get("wait_outcome") == "success"
+                    or event.get("wait_state") == "refused" and event.get("outcome") == "failed"):
+                outstanding.discard(event["client_message_id"])
+            else:
+                outstanding.add(event["client_message_id"])
+    return outstanding
+
+
+def same_executor(row: dict, binding: dict) -> bool:
+    if not isinstance(binding, dict):
+        return False
+    pins = orca.EXECUTOR_FIELDS
+    if "dispatch_id" in row or "dispatch_id" in binding:
+        pins += orca.WORKER_FIELDS
+    return all(key in row and key in binding and binding[key] == row[key] for key in pins)
+
+
+def release_executor(repo: str, number: int) -> int:
+    """Record explicit operator handback. Keep the dispatch, session and worktree."""
+    from dkitchen import copies
+
+    with dispatch_lock(repo, number):
+        row = dispatch_record(repo, number)
+        if not row or row["phase"] != "claimed" or not row.get("thread_id"):
+            raise ValueError("No claimed Orca executor for this ticket")
+        thread = row["thread_id"]
+        path = orca.executor_path(thread)
+        binding = json.loads(path.read_text(encoding="utf-8"))
+        if not same_executor(row, binding):
+            raise ValueError("Orca executor no longer matches this dispatch")
+        if binding.get("released") is True:
+            print(f"Orca executor already released for {repo}#{number}")
+            return 0
+        status = inspect_ticket_owners(repo, number, None)
+        if len(status.orca_owners) != 1 or status.orca_owners[0].thread_id != thread:
+            raise ValueError("Orca executor no longer matches the ticket")
+        chat = status.orca_owners[0]
+        if chat.blocker != orca.HANDBACK_REQUIRED:
+            raise ValueError(chat.blocker or "Orca executor changed during handback")
+        ready = replace(status, orca_owners=(replace(chat, blocker=None),))
+        if reason := copies._orca_close_blocker(repo, number, ready):
+            raise ValueError(f"Cannot release Orca executor: {reason}")
+        if outstanding := outstanding_messages(row):
+            raise ValueError("Check pending Orca messages with ding delivery ID: " + ", ".join(sorted(outstanding)))
+        if orca.executor_address(thread) != binding:
+            raise ValueError("Orca executor changed during handback")
+        save_dispatch(path, dict(binding, released=True))
+        print(f"Released Orca executor for {repo}#{number}. The session and worktree stay in place.")
+        return 0
+
+
+def worker_signature(executor: str) -> str:
+    session = inbox.provider_sessions(os.environ).get(executor)
+    return f"{executor.capitalize()} session: {session}" if session else ""
+
+
+def claim_orca(args, settings, repo: str, number: int, thread: str) -> int:
+    from dkitchen import copies
+
+    row = dispatch_record(repo, number)
+    if (not row or row["phase"] not in {"sent", "claiming", "claimed"} or args.replace
+            or settings.kitchen_repo() != repo or row.get("thread_id", thread) != thread):
+        raise ValueError("No matching Orca executor dispatch to claim")
+    path = dispatch_path(repo, number)
+    worker = "dispatch_id" in row
+    if worker and (not isinstance(row.get("brief"), str)
+                   or row.get("brief_sha256") != route_pin({"brief": row["brief"]})
+                   or args.deps_open is not None and args.deps_open != row.get("deps_open")):
+        raise ValueError("Orca Worker assignment or dependency override changed")
+    binding = orca.executor_binding(repo, number, thread, row)
+    signature = worker_signature(row["executor"]) if worker else f"Codex session: {thread}"
+    address = orca.executor_path(thread)
+    cwd = Path.cwd().resolve()
+    if copies.linked_worktree(cwd) != cwd:
+        raise ValueError("Orca executor must claim in its linked worktree")
+    owners = ticket_owners(repo, number)
+    if row["phase"] == "sent":
+        if address.exists() or address.is_symlink() or owners != row["owners"]:
+            raise ValueError("Orca executor identity or ticket ownership has changed")
+        if ticket_state(f"{repo}#{number}") != "open":
+            raise ValueError("Cannot claim a closed ticket")
+        override = dependency_note(settings, repo, number, row.get("deps_open") if worker else args.deps_open)
+        marker = (f"Orca executor: worker {thread}\n" if worker else
+                  f"Codex owner: {thread}\n\nCodex session: {thread}\nOrca executor: {thread}\n")
+        if worker and signature:
+            marker += signature + "\n"
+        body = f"{status_block(settings)}\n\n" + (f"{override}\n\n" if override else "") + marker
+        row.update(phase="claiming", thread_id=thread)
+        save_dispatch(path, row)
+        save_dispatch(address, dict(binding, pending=True))
+        copies.record(f"{repo}#{number}", cwd, "worktree", thread)
+        post_owner(repo, number, body)
+    else:
+        # A lost gh response can only be resolved by reading the matching marker, never by posting again.
+        if owners != [*row["owners"], orca.CHAT_PREFIX + thread]:
+            raise ValueError("Cannot confirm the original Orca claim. Check the ticket before proceeding")
+        current = json.loads(address.read_text(encoding="utf-8"))
+        if current != binding and (row["phase"] == "claimed" or current != dict(binding, pending=True)):
+            raise ValueError("Orca executor binding changed during claim")
+    if row["phase"] != "claimed":
+        save_dispatch(address, binding)
+        save_dispatch(path, dict(row, phase="claimed"))
+    if worker:
+        print(f"ding: claimed {repo}#{number} as an Orca {row['executor']} Worker", file=sys.stderr)
+        if signature:
+            print(f"Sign every issue body or comment with the line `{signature}`.\n")
+        print(row["brief"])
+    else:
+        print(f"ding: claimed {repo}#{number} as Orca Codex owner {thread}", file=sys.stderr)
+        print(f"Sign every issue body or comment with the line `Codex session: {thread}`.")
+    return 0
+
+
+def post_owner(repo: str, number: int, body: str) -> str:
+    result = subprocess.run(["gh", "issue", "comment", str(number), "--repo", repo, "--body-file", "-"],
+                            input=body, capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode:
+        raise ValueError(f"could not post the owner line: {result.stderr.strip() or result.returncode}")
+    return result.stdout.strip()
+
+
 def claim_task(args) -> int:
     """Post this session's owner line on a ticket, then say what to do next."""
-    from dkitchen import config, copies
+    from dkitchen import config
     settings = config.load()
-    caller = inbox.current_session()
-    if caller is None or caller[0] not in {"codex", "claude", "agy"}:
-        raise ValueError("claim must run inside the executor's own session: a Codex session (CODEX_THREAD_ID), "
-                         "a Claude Code session (CLAUDE_CODE_SESSION_ID), or an Antigravity session "
-                         "(ANTIGRAVITY_CONVERSATION_ID)")
-    kind, session_id = caller
+    chat = orca.in_orca() and os.environ.get("CODEX_THREAD_ID")
+    caller = ("codex", chat) if chat else inbox.current_session()
     raw_ticket = args.ticket.strip() if isinstance(args.ticket, str) else args.ticket
     if isinstance(raw_ticket, str) and re.fullmatch(r"[1-9][0-9]*", raw_ticket):
         raw_ticket = f"#{raw_ticket}"
@@ -2926,25 +3655,48 @@ def claim_task(args) -> int:
     if not match:
         raise ValueError("claim takes a ticket: 'NUMBER', '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     repo, number = match[1], int(match[2])
+    with dispatch_lock(repo, number):
+        row = dispatch_record(repo, number)
+        # A terminal Worker can also have a native provider identity. A missing local
+        # state directory must never turn its bootstrap command into a native claim.
+        if args.orca_worker and (not row or "executor" not in row or row.get("thread_id") != str(args.orca_worker)):
+            raise ValueError("Missing or mismatched Orca Worker intent. Check the dispatch host and state directory")
+        if row and "executor" in row:
+            if not row.get("dispatch_id") or not row.get("thread_id"):
+                raise ValueError("Unconfirmed Orca Worker dispatch. Check the existing intent")
+            return claim_orca(args, settings, repo, number, row["thread_id"])
+        if orca.current_worker():
+            raise ValueError("An Orca Worker can claim only its dispatched ticket")
+        if caller is None or caller[0] not in {"codex", "claude", "agy"}:
+            raise ValueError("claim must run inside the executor's own session: a Codex session (CODEX_THREAD_ID), "
+                             "a Claude Code session (CLAUDE_CODE_SESSION_ID), or an Antigravity session "
+                             "(ANTIGRAVITY_CONVERSATION_ID)")
+        kind, session_id = caller
+        if chat:
+            return claim_orca(args, settings, repo, number, session_id)
+        guard_dispatch(repo, number)
+        if kind == "codex" and is_orca_executor(session_id):
+            raise ValueError("Orca executors must claim inside their dispatched Chat")
+        return claim_native(args, settings, repo, number, kind, session_id)
+
+
+def claim_native(args, settings, repo: str, number: int, kind: str, session_id: str) -> int:
+    from dkitchen import copies
     me = session_id if kind == "codex" else inbox.target(session_id, kind)
-    if not args.replace:
-        others = [owner for owner in live_ticket_owners(repo, number, args.socket) if owner["id"] != me]
-        if others:
-            named = ", ".join(f"{owner['id']} ({owner.get('name') or 'unnamed'})" for owner in others)
-            raise ValueError(f"{repo}#{number} already has an executor that is still working: {named}; "
-                             "pass --replace only when this session is taking the ticket over")
+    others = [owner for owner in live_ticket_owners(repo, number, args.socket) if owner["id"] != me]
+    if others and not args.replace:
+        named = ", ".join(f"{owner['id']} ({owner.get('name') or 'unnamed'})" for owner in others)
+        raise ValueError(f"{repo}#{number} already has an executor that is still working: {named}; "
+                         "pass --replace only when this session is taking the ticket over")
     override = dependency_note(settings, repo, number, args.deps_open)
     label = {"codex": "Codex", "claude": "Claude", "agy": "Agy"}[kind]
     body = (f"{status_block(settings)}\n\n" + (f"{override}\n\n" if override else "")
             + f"{label} owner: {session_id}\n\n{label} session: {session_id}\n")
-    result = subprocess.run(["gh", "issue", "comment", str(number), "--repo", repo, "--body-file", "-"],
-                            input=body, capture_output=True, text=True, timeout=60, check=False)
-    if result.returncode:
-        raise ValueError(f"could not post the owner line: {result.stderr.strip() or result.returncode}")
+    url = post_owner(repo, number, body)
     if kind in inbox.PREFIXES:
         inbox.note_claim(session_id, kind=kind, ticket=f"{repo}#{number}", cwd=os.getcwd())
     copies.register_worktree(f"{repo}#{number}", Path.cwd(), session_id)
-    print(f"ding: claimed {repo}#{number} as {label} owner {session_id}: {result.stdout.strip()}", file=sys.stderr)
+    print(f"ding: claimed {repo}#{number} as {label} owner {session_id}: {url}", file=sys.stderr)
     print(f"Sign every issue body or comment you post with the line `{label} session: {session_id}`.")
     if kind in inbox.PREFIXES:
         print("Next: run `ding inbox --wait` as a background task, on its own (no &, no redirection, nothing "
@@ -2981,18 +3733,21 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="ding", description=__doc__)
     parser.add_argument("--version", action=_VersionAction)
     commands = parser.add_subparsers(dest="action", required=True)
-    sub = commands.add_parser("delivery", help="Check one Codex message by client ID without resending")
+    sub = commands.add_parser("delivery", help="Check one Codex or Orca Bot message by client ID without resending")
     sub.add_argument("message_id", type=UUID)
     sub.add_argument("--record", type=Path, help="Job exit record (default: the send log)")
     sub.add_argument("--socket", help="Existing local App Server Unix socket path")
-    sub = commands.add_parser("new", help="Dispatch an executor: create a Codex or Antigravity (agy) session with "
-                                          "its first message, or print the first message for a Claude Code session")
-    sub.add_argument("--cwd", help="Existing working directory for the session (required for Codex and agy tmux)")
-    sub.add_argument("--name", help="Session title; with --issue, filled into the [sessions] name template "
-                                    "(required to create a Codex session)")
+    sub = commands.add_parser("new", help="Dispatch a native executor or an Orca Worker")
+    sub.add_argument("--via", choices=("auto", "native", "orca"),
+                     help="Override [executor] via (default: auto). A verified standing Orca Bot dispatches "
+                          "a Worker. Callers outside Orca dispatch natively. Other Orca callers must choose.")
+    sub.add_argument("--cwd", help="Existing directory for Codex or agy tmux. Orca needs the root of a linked "
+                                   "Git worktree registered in the local Orca runtime.")
+    sub.add_argument("--name", help="Session title (required for Codex and Orca). With --issue or --parent, "
+                                    "filled into the [sessions] name template.")
     sub.add_argument("--executor", choices=("codex", "claude", "agy"),
                      help="Executor kind for this dispatch (default: [executor] default in .dkitchen.toml, else codex); "
-                          "claude implies --print")
+                          "native claude implies --print")
     sub.add_argument("--model", help="With --executor agy: model ID (default: [executor] agy_model in .dkitchen.toml)")
     sub.add_argument("--project", help="With --executor agy: Antigravity Desktop projectId "
                                        "(default: [executor] agy_project, else $ANTIGRAVITY_PROJECT_ID)")
@@ -3083,6 +3838,7 @@ def main(argv=None) -> int:
         if action == "run":
             sub.add_argument("--watch-log", help=argparse.SUPPRESS)
             sub.add_argument("--launch-socket", help=argparse.SUPPRESS)
+            sub.add_argument("--orca-pin", help=argparse.SUPPRESS)
         if action in {"run", "launch"}:
             sub.add_argument("--record", required=action == "run", help="Append-only local exit/notification JSONL")
             sub.add_argument("--progress", help="The task's progress.json (progress-v1), shown by `ding board`")
@@ -3091,11 +3847,13 @@ def main(argv=None) -> int:
                                   "past [watch] overrun_factor x H")
             sub.epilog = ("Task command follows --, for example: launch NAME -- python task.py" if action == "launch" else
                           "Task command follows --, for example: run UUID --message TEXT --record exit.jsonl -- python task.py")
+    sub = commands.add_parser("release", help="Record handback of an idle Orca executor after checking its jobs and messages")
+    sub.add_argument("ticket", type=int, metavar="N", help="Ticket number in this kitchen")
     sub = commands.add_parser("claim", help="Post this session's owner line on a ticket and print the next step",
-                              description="Run by the executor itself. Posts `Codex owner:`, `Claude owner:`, or "
-                                          "`Agy owner:` with a status block, refusing while another working executor "
-                                          "owns the ticket.")
+                              description="The executor posts its owner marker with a status block. "
+                                          "An Orca Worker must claim from the dispatched worktree.")
     sub.add_argument("ticket", help="'NUMBER', '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
+    sub.add_argument("--orca-worker", type=UUID, help="Expected local executor ID supplied by the Worker assignment")
     sub.add_argument("--replace", action="store_true", help="Take over a ticket another working session owns")
     sub.add_argument("--deps-open", metavar="REASON",
                      help="Claim although a ticket on the ticket's dependency line is still open, and put REASON "
@@ -3107,7 +3865,8 @@ def main(argv=None) -> int:
     sub.add_argument("path", help="Existing directory, not a symbolic link or a main checkout")
     sub.add_argument("--ticket", type=int, required=True, metavar="N", help="Ticket that owns the copy")
     sub = commands.add_parser("close", help="Close a ticket, archive idle owners, and remove registered copies",
-                              description="Closes the ticket with gh regardless of owner state, archives its idle "
+                              description="Checks ticket history first. Orca executors require a verified handback "
+                                          "and keep all sessions and copies. For native tickets, archives idle "
                                           "Codex and Antigravity owners, then removes what `ding claim` and `ding own` "
                                           "registered for it unless an owner is actively working or Codex owners cannot "
                                           "be verified across App Server sockets: a worktree with `git worktree remove` "
@@ -3117,12 +3876,23 @@ def main(argv=None) -> int:
     sub.add_argument("--comment", help="Comment to leave when closing")
     sub.add_argument("--dry-run", action="store_true", help="Print what would be closed and removed; change nothing")
     sub.add_argument("--socket", help="Existing local App Server Unix socket path")
-    sub = commands.add_parser("inbox", help="Print a Claude Code or Antigravity (agy) session's unread messages; --wait blocks until one arrives",
+    sub = commands.add_parser("ready", help="Check for claimable Orca mail without reading GitHub or claiming it",
+                              description="Exit 0 for ready, 1 for healthy idle, 2 for errors or a stopped idle watch.")
+    sub.add_argument("--role", required=True, metavar="NAME")
+    sub.add_argument("--generation", type=int, help="Require this role generation")
+    sub = commands.add_parser("inbox", help="Read Claude Code, agy or Orca Bot messages",
                               description="Messages ding sends to a Claude Code or Antigravity (agy) session wait in "
                                           "its inbox. Keep `ding inbox --wait` running as a background task: it exits "
                                           "when messages arrive, which wakes the session; start it again after handling them.")
     sub.add_argument("session", nargs="?", help="Session id (claude:<id>, agy:<id>, or bare id; default: the calling session)")
+    sub.add_argument("--role", help="Orca Bot role to claim for or acknowledge")
+    sub.add_argument("--generation", type=int, help="Require this role generation when claiming")
+    sub.add_argument("--receipt", help="Verified external result reference for --ack")
     reading = sub.add_mutually_exclusive_group()
+    reading.add_argument("--review", metavar="BATCH", help="Mark a claim before attempting an external action once")
+    reading.add_argument("--claim", action="store_true", help="Claim queued messages for --role as one JSON batch")
+    reading.add_argument("--resume", metavar="BATCH", help="Show an open batch again, without claiming new messages")
+    reading.add_argument("--ack", metavar="BATCH", help="Acknowledge a batch after handling its messages")
     reading.add_argument("--wait", action="store_true", help="Wait for a message; hold the session's listener lock")
     reading.add_argument("--all", action="store_true", help="Print every message, read or not, and mark nothing")
     sub = commands.add_parser("relay", help="Send a message to a ticket's executor, then leave it on the ticket")
@@ -3237,7 +4007,14 @@ def main(argv=None) -> int:
                                             "Read-only; calls no model.")
     sub.add_argument("--for", dest="role", type=str.strip, metavar="NAME",
                      help="Wake on requests, explicit mentions or review:<NAME> labels, even for an unconfigured NAME; skip issue labels, newly opened PR events and stale/idle checks")
-    sub.add_argument("--background", action="store_true", help="Codex only: start or reuse a tmux watch and wake this thread")
+    sub.add_argument("--via", choices=["orca-bot"], help="Queue GitHub activity in this Bot role's inbox")
+    sub.add_argument("--until-ready", action="store_true",
+                     help="In the Bot's owner Home Chat, print ORCA_INBOX_READY and exit when mail is queued. "
+                          "Use with --via orca-bot and --generation, without --background")
+    sub.add_argument("--generation", type=int, help="Require this role generation with --until-ready")
+    sub.add_argument("--background", action="store_true", help="Start a detached Bot watch or a native Codex tmux watch")
+    sub.add_argument("--stop", action="store_true", help="Request a graceful stop for this Bot watch")
+    sub.add_argument("--bot-worker", help=argparse.SUPPRESS)
     sub.add_argument("--socket", help="Codex App Server Unix socket for --background")
     sub.add_argument("--watch-worker", action="store_true", help=argparse.SUPPRESS)
     sub.set_defaults(record=None, message=None, message_file=None, sender=None)
@@ -3298,14 +4075,16 @@ def main(argv=None) -> int:
                               description="ding role: list every role with a holder (role, kind, id, status, since). "
                                           "ding role NAME: print only NAME's holder id; exit 1 when nobody holds it. "
                                           "ding role NAME --to: print the `ding send` target that reaches the holder "
-                                          "(claude:<id>, agy:<id>, or Codex thread id). "
+                                          "(claude:<id>, agy:<id>, orca-bot:<id>, or Codex thread id). "
                                           "ding role take NAME: record this session as NAME's holder; run it inside "
                                           "that session. NAME is the orchestrator, a designer line, or the verifier, aliases included. "
                                           "Records are per repository, on this host, under "
                                           "~/.local/state/ding/roles/OWNER-REPO.jsonl.")
     sub.add_argument("words", nargs="*", metavar="[take] NAME")
+    sub.add_argument("--via", choices=["orca-bot"], help="Take this role from an Orca Bot owner Home Chat")
+    sub.add_argument("--bot", help="Bot id or unique display name, with --via orca-bot")
     sub.add_argument("--to", action="store_true", help="Print the `ding send` target that reaches NAME's holder "
-                                                       "(claude:<id>, agy:<id>, or Codex thread id)")
+                                                       "(claude:<id>, agy:<id>, orca-bot:<id>, or Codex thread id)")
     sub = commands.add_parser(
         "rule", help="Post the designer's ruling on a ticket after checking it, and tell a session",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -3338,7 +4117,7 @@ def main(argv=None) -> int:
     tell.add_argument("--notify", help="Session to tell, as for `ding send` (UUID, claude:<id>, agy:<id>, name, '#N', ticket URL); "
                                        "default for a type in [rule] notify_types: '#N'")
     tell.add_argument("--notify-role", metavar="NAME",
-                      help="Standing role to tell, resolved via `ding role` before posting")
+                      help="Standing role to check before posting and look up again on delivery")
     tell.add_argument("--no-notify", action="store_true",
                       help="Tell nobody, although the type notifies the ticket's executor by default")
     sub.add_argument("--edit-body", action="store_true", help="Replace the ticket body, not add a comment; needs --base")
@@ -3429,7 +4208,7 @@ def main(argv=None) -> int:
         parser.error("--parent must be a positive issue number")
     if getattr(args, "deps_open", None) is not None and not args.deps_open.strip():
         parser.error("--deps-open requires a nonempty reason")
-    if args.action in {"own", "close"} and args.ticket <= 0:
+    if args.action in {"own", "close", "release"} and args.ticket <= 0:
         parser.error("ticket must be a positive issue number")
     if args.action == "rule":
         if args.ticket <= 0:
@@ -3461,7 +4240,7 @@ def main(argv=None) -> int:
             from dkitchen import config
             where = Path(args.cwd).expanduser().resolve() if args.cwd and Path(args.cwd).expanduser().is_dir() else None
             settings = config.load(where)
-            args.executor = args.executor or settings.executor.default
+            resolve_dispatch(args, settings)
             args.agy_model = (args.model if args.model is not None else settings.executor.agy_model).strip()
             args.agy_project = (args.project if args.project is not None else settings.executor.agy_project).strip()
             args.agy_fallback = settings.executor.agy_fallback
@@ -3476,7 +4255,7 @@ def main(argv=None) -> int:
                 for flag, value in (("--cwd", args.cwd), ("--name", args.name)):
                     if value is None:
                         parser.error(f"{flag} is required to create a Codex session (or pass --print)")
-            if args.executor == "agy" and not args.print:
+            if args.via == "native" and args.executor == "agy" and not args.print:
                 from dkitchen import agy
                 if not agy.available() and args.agy_fallback == "tmux":
                     if args.cwd is None:
@@ -3486,27 +4265,8 @@ def main(argv=None) -> int:
                         parser.error("--issue or --parent is required to launch an agy CLI session in tmux: it gets "
                                      "its address only from the owner line `ding claim` posts (or pass --print)")
             if args.issue is not None or args.parent is not None:
-                args.repo = settings.repository()
-                override = dependency_note(settings, args.repo, args.parent or args.issue, args.deps_open)
-                if args.parent is not None or not override:
-                    args.deps_open = None
-                if args.parent is not None:
-                    args.message, args.message_file = message_text(args.message, args.message_file, None), None
-                    if not args.message.strip():
-                        raise ValueError("The first message (--message or --message-file) must not be empty.")
-                    title = (args.title or args.name or "").strip()
-                    if not title:
-                        parser.error("--parent needs --title or --name for the sub-ticket's title")
-                    if args.show_recent:
-                        print_recent_open_issues(args.repo, exclude=args.parent)
-                    args.issue = create_sub_issue(args.repo, args.parent, title,
-                                                  settings.sessions.parent.format(parent=args.parent)
-                                                  + (f"\n\n{override}" if override else ""))
-                elif args.show_recent:
-                    print_recent_open_issues(args.repo, exclude=args.issue)
-                if args.name is not None:
-                    args.name = settings.sessions.session_name(issue=args.issue, name=args.name, repo=args.repo)
-            elif args.show_recent:
+                return dispatch_ticket(args, settings, where, parser)
+            if args.show_recent:
                 try:
                     print_recent_open_issues(settings.repository())
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -3555,9 +4315,19 @@ def main(argv=None) -> int:
             if args.pr is None:
                 from dkitchen import config, verdict
                 return verdict.review_ticket(args, config.load())
+        if args.action == "ready":
+            from dkitchen import config, roles
+            return roles.ready(config.load(), args.role, args.generation)
         if args.action in {"relay", "merge", "review", "log", "watch", "waits"}:
             from dkitchen import config, orchestrate, watch
             settings = config.load()
+            if args.action == "watch" and args.via == "orca-bot":
+                return watch.bot_watch(args, settings, argv[1:])
+            if args.action == "watch" and (args.stop or args.bot_worker is not None
+                                           or args.until_ready or args.generation is not None):
+                raise ValueError("Use --via orca-bot for Bot watches")
+            if args.action == "watch" and orca.in_orca():
+                raise ValueError("Use ding inbox --role NAME --claim in an Orca Bot Home Chat")
             if args.action == "watch" and not args.watch_worker:
                 if args.background:
                     return background_watch(args, settings, argv[1:])
@@ -3592,12 +4362,33 @@ def main(argv=None) -> int:
             return 0
         if args.action == "launch":
             return launch_task(args, command)
+        if args.action == "release":
+            return release_executor(github_repository(), args.ticket)
         if args.action == "claim":
             return claim_task(args)
         if args.action in {"own", "close"}:
             from dkitchen import config, copies
-            return getattr(copies, args.action)(args, config.load())
+            settings = config.load()
+            if args.action == "close":
+                repo = settings.kitchen_repo()
+                with dispatch_lock(repo, args.ticket):
+                    guard_dispatch(repo, args.ticket)
+                    return copies.close(args, settings)
+            return copies.own(args, settings)
         if args.action == "inbox":
+            if args.generation is not None and not args.claim:
+                raise ValueError("--generation requires --claim")
+            if args.receipt is not None and args.ack is None:
+                raise ValueError("--receipt requires --ack")
+            has_batch = any(value is not None for value in (args.ack, args.resume, args.review))
+            if args.claim or has_batch or args.role is not None:
+                from dkitchen import config, roles
+                if args.session is not None or not (has_batch or args.claim and args.role):
+                    raise ValueError("use ding inbox --role NAME --claim, --resume BATCH, --review BATCH or --ack BATCH")
+                result = roles.bot_inbox(config.load(), args.role, args.ack, args.resume, generation=args.generation,
+                                         review=args.review, receipt=args.receipt)
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
             session = args.session
             kind = None
             if session is None:
@@ -3607,11 +4398,17 @@ def main(argv=None) -> int:
                 kind, session = caller
             return inbox.wait(session, block=args.wait, show_all=args.all, kind=kind)
         if args.action == "send" and args.sender is None:
-            try:
-                from dkitchen import config, roles
-                args.sender = roles.current_role(config.load())
-            except (OSError, ValueError, RuntimeError):
-                pass
+            from dkitchen import config, roles
+            if calling_executor():
+                args.sender = None
+            elif orca.in_orca():
+                args.bot_sender = roles.bot_sender(config.load())
+                args.sender = args.bot_sender.role
+            else:
+                try:
+                    args.sender = roles.current_role(config.load())
+                except (OSError, ValueError, RuntimeError):
+                    pass
         if args.action in {"send", "run"}:
             args.message = message_text(args.message, args.message_file, args.sender)
         if args.action == "send":
@@ -3619,8 +4416,24 @@ def main(argv=None) -> int:
                 parser.error("--supersede needs --from, to tell whose queued messages to delete")
             return send_task(args)
         role_name = getattr(args, "role", None)
-        args.thread_id = (resolve_target(args.thread_id, args.issue, args.socket, role=role_name)
-                          if role_name is not None else resolve_target(args.thread_id, args.issue, args.socket))
+        if role_name is not None:
+            from dkitchen import config, roles
+            args.bound_role = roles.assignment(role_name, config.load())
+            args.thread_id = args.bound_role.thread_id
+            if args.bound_role.binding and args.action != "run":
+                if args.action not in {"status", "info"}:
+                    raise ValueError(f"{args.action} is unavailable for an Orca Bot role")
+                print(json.dumps(roles.bot_status(args.bound_role.binding, **args.bound_role.route)))
+                return 0
+        else:
+            target = args.thread_id
+            args.thread_id = resolve_target(target, args.issue, args.socket)
+            if is_orca_executor(args.thread_id):
+                normalized = normalize_target(target, args.issue)
+                if args.action != "run":
+                    return show_executor(args, normalized)
+                args.orca_binding = executor_route(args.thread_id, normalized)
+                args.thread_id = args.orca_binding["thread_id"]
         if args.action == "run":
             return run_task(args, command)
         if inbox.is_target(args.thread_id):
@@ -3642,7 +4455,7 @@ def main(argv=None) -> int:
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"ding: {exc}", file=sys.stderr)
-        return 1
+        return 2 if args.action == "ready" else 1
 
 
 if __name__ == "__main__":
