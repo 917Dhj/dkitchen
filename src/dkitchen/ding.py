@@ -2327,19 +2327,28 @@ def resolve_dispatch(args, settings) -> None:
 def orca_checkout(cwd: Path) -> dict:
     from dkitchen import copies
 
-    if copies.linked_worktree(cwd) != cwd:
-        raise ValueError("Orca dispatch needs the root of an independent Git worktree")
+    shared_main = copies.shared_main_checkout(cwd)
     try:
-        return orca.executor_worktree(cwd)
+        return orca.executor_worktree(cwd, shared_main=shared_main)
     except orca.ExecutorError as exc:
         raise ValueError(f"{exc}. Check that the code repository is registered as a Git project in local Orca") from exc
 
 
-def check_orca_dispatch(cwd: Path, sender) -> None:
-    if orca.protects_copy(cwd):
+def check_orca_dispatch(cwd: Path, tree: dict, sender) -> None:
+    if orca.protects_copy(cwd, dispatch=tree):
         raise ValueError("An Orca executor already protects this worktree")
     if sender:
         sender.validate()
+
+
+def main_child_request(repo: str, parent: int, cwd: Path, title: str, message: str) -> str:
+    """A shared checkout cannot by itself prevent a retry opening a duplicate child."""
+    request = route_pin({"parent": parent, "cwd": str(cwd), "title": title, "message": message})
+    for path in dispatch_path(repo, parent).parent.glob("*.json"):
+        row = json.loads(path.read_bytes(), object_pairs_hook=orca._unique_fields)
+        if isinstance(row, dict) and row.get("child_request") == request and row.get("phase") != "claimed":
+            raise ValueError(f"Check the existing child {repo}#{path.stem} before repeating --parent")
+    return request
 
 
 def open_dispatch_child(args, settings, override, parser) -> int:
@@ -2352,7 +2361,9 @@ def open_dispatch_child(args, settings, override, parser) -> int:
     if args.via == "orca":
         cwd = Path(args.cwd)
         args.parent_tree = orca_checkout(cwd)
-        check_orca_dispatch(cwd, args.bot_sender)
+        check_orca_dispatch(cwd, args.parent_tree, args.bot_sender)
+        if args.parent_tree.get("shared_main"):
+            args.child_request = main_child_request(args.repo, args.parent, cwd, title, args.message)
     body = settings.sessions.parent.format(parent=args.parent)
     return create_sub_issue(args.repo, args.parent, title, body + (f"\n\n{override}" if override else ""))
 
@@ -2366,13 +2377,16 @@ def dispatch_ticket(args, settings, where: Path | None, parser) -> int:
         print_recent_open_issues(args.repo, exclude=args.parent or args.issue)
     with ExitStack() as stack:
         if args.via == "orca":
+            from dkitchen import copies
+
             if where is None:
                 raise ValueError("--cwd must name an existing directory")
             args.cwd = str(where)
-            # A child has no ticket number to lock until GitHub creates it. Serialize
-            # requests for its checkout before opening it, including competing --issue calls.
-            lock = run_registry().parent / "orca" / "worktrees" / f"{route_pin(args.cwd)}.lock"
-            stack.enter_context(writer(lock, blocking=True))
+            # A new child has no ticket to lock yet. Existing tickets on
+            # main can start independently while their Workers become ready.
+            if args.parent is not None or not copies.shared_main_checkout(where):
+                lock = run_registry().parent / "orca" / "worktrees" / f"{route_pin(args.cwd)}.lock"
+                stack.enter_context(writer(lock, blocking=True))
         if args.parent is not None:
             args.issue = open_dispatch_child(args, settings, override, parser)
         if args.name is not None:
@@ -2398,14 +2412,20 @@ def dispatch_orca(args, cwd: Path, message: str) -> int:
     pointer = getattr(args, "pointer", "")
     brief = (f"{pointer}\n\n" if pointer else "") + f"Assignment: {args.name}\n\n{message}"
     tree = orca_checkout(cwd)
+    if tree.get("shared_main"):
+        brief = ("This main checkout is shared. Leave source files and the branch unchanged. "
+                 "Use ticket-specific output and scratch paths. If code changes are needed, "
+                 "ask for a dedicated linked worktree.\n\n" + brief)
     if args.parent is not None and tree != args.parent_tree:
         raise ValueError(f"Orca worktree changed while opening #{number}. Check the child before dispatching")
     row = dict(tree, repo=repo, ticket=number, owners=status.owners,
                executor=args.executor, name=args.name, cwd=str(cwd), thread_id=str(uuid4()), phase="launching",
                brief=brief, brief_sha256=route_pin({"brief": brief}), deps_open=args.deps_open)
+    if args.parent is not None and tree.get("shared_main"):
+        row["child_request"] = args.child_request
     # The ticket lock is already held. Reserve the checkout across different tickets too.
     with writer(path.parents[2] / "reserve.lock", blocking=True):
-        check_orca_dispatch(cwd, args.bot_sender)
+        check_orca_dispatch(cwd, tree, args.bot_sender)
         save_dispatch(path, row)
 
     # worker-start submits its spec immediately. Release the assignment only in the verified claim.
@@ -3529,7 +3549,7 @@ def outstanding_messages(row: dict) -> set[str]:
 
 
 def same_executor(row: dict, binding: dict) -> bool:
-    if not isinstance(binding, dict):
+    if not isinstance(binding, dict) or row.get("shared_main") is not binding.get("shared_main"):
         return False
     pins = orca.EXECUTOR_FIELDS
     if "dispatch_id" in row or "dispatch_id" in binding:
@@ -3593,8 +3613,8 @@ def claim_orca(args, settings, repo: str, number: int, thread: str) -> int:
     signature = worker_signature(row["executor"]) if worker else f"Codex session: {thread}"
     address = orca.executor_path(thread)
     cwd = Path.cwd().resolve()
-    if copies.linked_worktree(cwd) != cwd:
-        raise ValueError("Orca executor must claim in its linked worktree")
+    if copies.shared_main_checkout(cwd) is not binding.get("shared_main", False):
+        raise ValueError("Orca executor must claim in its original Git checkout")
     owners = ticket_owners(repo, number)
     if row["phase"] == "sent":
         if address.exists() or address.is_symlink() or owners != row["owners"]:
@@ -3610,7 +3630,8 @@ def claim_orca(args, settings, repo: str, number: int, thread: str) -> int:
         row.update(phase="claiming", thread_id=thread)
         save_dispatch(path, row)
         save_dispatch(address, dict(binding, pending=True))
-        copies.record(f"{repo}#{number}", cwd, "worktree", thread)
+        if not binding.get("shared_main"):
+            copies.record(f"{repo}#{number}", cwd, "worktree", thread)
         post_owner(repo, number, body)
     else:
         # A lost gh response can only be resolved by reading the matching marker, never by posting again.
@@ -3741,8 +3762,8 @@ def main(argv=None) -> int:
     sub.add_argument("--via", choices=("auto", "native", "orca"),
                      help="Override [executor] via (default: auto). A verified standing Orca Bot dispatches "
                           "a Worker. Callers outside Orca dispatch natively. Other Orca callers must choose.")
-    sub.add_argument("--cwd", help="Existing directory for Codex or agy tmux. Orca needs the root of a linked "
-                                   "Git worktree registered in the local Orca runtime.")
+    sub.add_argument("--cwd", help="Existing directory for Codex or agy tmux. Orca needs the exact root of a local "
+                                   "Git checkout. Use shared main for runs and a dedicated linked worktree for edits.")
     sub.add_argument("--name", help="Session title (required for Codex and Orca). With --issue or --parent, "
                                     "filled into the [sessions] name template.")
     sub.add_argument("--executor", choices=("codex", "claude", "agy"),

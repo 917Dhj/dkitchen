@@ -49,7 +49,7 @@ dkitchen sets up your agents the same way. You are the head chef.
 | 🤖 **Orchestrator** | Sous chef at the pass | Schedules tickets, compute, and concurrency. Merges PRs, closes tickets, reports facts to you. | Codex, Claude Code, or Antigravity (`agy`) |
 | 🤔 **Designer** | Recipe developer | Writes tickets, designs methods and every piece of text a model will see, interprets results. | Codex, Claude Code, or Antigravity (`agy`) |
 | 🔍 **Verifier** | Taster | Spot-checks finished runs and outputs against code and data, and reviews PRs. Reports what it found and never makes the call. | Codex, Claude Code, or Antigravity (`agy`) |
-| 🔪 **Executors** | Line cooks | One fresh session per ticket, in its own worktree. Implements, runs, and reports on the ticket. | Codex, Claude Code, or Antigravity (`agy`) |
+| 🔪 **Executors** | Line cooks | Implements, runs, and reports in a fresh session per ticket. Uses a dedicated worktree for code changes. | Codex, Claude Code, or Antigravity (`agy`) |
 
 Each role has written rules for what it owns, what it hands off, and when it must stop. When something fits no role, the agents ask you.
 
@@ -95,7 +95,7 @@ Upgrading from 0.5? Read *Upgrading* in the [changelog](https://github.com/917Dh
 ## 🎫 How a ticket moves through the kitchen
 
 1. **You and the designer agree on what to do.** The designer writes it up as a GitHub issue: the goal, the exact steps, a gate table that says when the work is done, and an estimate of what it will spend.
-2. **The orchestrator dispatches it** to a new executor session in its own worktree and picks free compute.
+2. **The orchestrator dispatches it** to a new executor session and picks free compute.
 3. **The executor checks the ticket's premises** against the code and data before starting, and hands the ticket back to the designer when one does not hold.
 4. **The executor works and reports on the ticket.** Long jobs start with `ding launch`; when a job exits, `ding` wakes the executor so it can read the output and continue. Every status comment opens with the same four lines:
 
@@ -153,7 +153,7 @@ ding send '#42' --from orchestrator --message-file note.md              # messag
 ding launch train -- python train.py                                    # run in tmux, wake me when it exits
 ```
 
-By default, `ding new` from a registered Orca Bot's owner Home Chat starts an [Orca Worker](docs/ding.md#dispatch-an-orca-executor) in an existing linked Git worktree. Native sessions keep native dispatch. Choose the route with `--via auto|native|orca` and the agent with `--executor codex|claude|agy`.
+By default, `ding new` from a registered Orca Bot's owner Home Chat starts an [Orca Worker](docs/ding.md#dispatch-an-orca-executor) at the Git checkout root you pass to `--cwd`. Workers on different tickets can share the main checkout for runs that leave the code unchanged. Use a separate linked worktree for each ticket that changes code. Native sessions keep native dispatch. Choose the route with `--via auto|native|orca` and the agent with `--executor codex|claude|agy`.
 
 You can address a session by its ID, its name, a standing role (`--role Designer`), or a GitHub issue such as `'#42'`. On Linux, `ding board` also lists long-running processes started without `ding`, so you can spot jobs nobody will be woken for. The full CLI guide is in [docs/ding.md](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md).
 
@@ -169,7 +169,7 @@ The roles' everyday steps are `ding` commands too, so they run the same careful 
 - `ding watch` waits in each role's background and wakes it when a ticket, peer message, stalled job, or configured check needs it.
 - `ding role take NAME` records which session holds a role, by session id; `ding role NAME` prints it, so peers stop finding each other by name.
 - `ding waits` lists overdue unanswered waits, including ones still pending after a prior watch batch, and stalled lines that name no wait.
-- `ding close` closes a ticket and cleans up the worktrees and scratch folders registered to it (`ding own`).
+- `ding close` checks registered copies for cleanup on native tickets. It keeps sessions and copies on tickets with an Orca executor.
 - `ding log` keeps the orchestrator's log of what it did while you were away, and `ding night` manages time-limited night orders on that log (driven by `/goodnight` and `/goodmorning`).
 - `ding ticket` and `ding check-refs` verify every file, line, and digest cited in a ticket or verifier report before posting.
 - `ding check` runs the repo's layout and quality checks on every PR, and `ding map` lists the library's modules, so changes go to the module that already exists.

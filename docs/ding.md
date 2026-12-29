@@ -216,21 +216,27 @@ With [automatic routing](#create-a-session-new), an agy Bot holding a standing r
 
 Use one host, one local Orca runtime and the same `ding` state directory (`${XDG_STATE_HOME:-~/.local/state}/ding`) for dispatch, claim and handback. Upgrade every client that handles these tickets first. Enable and sign in to the chosen agent in Orca. The local account, its tools and the checkout must be trusted. A Worker runs with the permissions you give it in Orca.
 
-Use `--issue N` for an open ticket with no active or unverified owner, or `--parent N` to create and dispatch a sub-ticket. Set `WT` to the root of an existing linked Git worktree. Keep creating worktrees with your usual tools. Register the **code repository** as a Git project in Orca, even if you already registered a separate kitchen repository. Check that the path resolves to the same local checkout. Main checkouts, subdirectories and Folder workspaces are ineligible.
+Use `--issue N` for an open ticket with no active or unverified owner, or `--parent N` to create and dispatch a sub-ticket. Register the **code repository** as a Git project in Orca, even if you already registered a separate kitchen repository.
+
+Set `WT` to the exact root of an existing Git checkout recognized by local Orca. Ordinary subdirectories and Folder workspaces are ineligible. `ding` determines how to use the checkout from `--cwd`.
+
+- **Main checkout.** Workers on different tickets can run concurrently in separate sessions with distinct Dispatch IDs. `ding` provides no filesystem isolation. Leave the source and branch unchanged and use separate output and scratch paths for each run.
+- **Linked worktree.** Use a dedicated worktree for a ticket that changes code. It stays exclusive to that ticket. You can create it with your usual tools, including under the main checkout.
 
 ```bash
+WT=/work/my-project    # main checkout for a run that leaves the code unchanged
 orca worktree show --worktree "path:$WT" --environment local --json
 ding new --via orca --executor codex --issue 42 --cwd "$WT" \
   --name 'Ablation' --message-file brief.md
 ```
 
-For a new sub-ticket, substitute `--parent 42` for `--issue 42`. `ding` checks the worktree before creating the sub-ticket. If the child exists but dispatch fails, inspect the child and any dispatch record before proceeding. Repeating `--parent` can create another ticket.
+For a new sub-ticket, substitute `--parent 42` for `--issue 42`. `ding` checks the worktree before creating the sub-ticket. On shared main, a recorded dispatch awaiting claim blocks a repeat with the same parent, title and message. If the child exists but dispatch fails, inspect the child and any dispatch record before proceeding. Repeating `--parent` can create another ticket, especially if GitHub created the child before `ding` could record the dispatch.
 
 Use the kitchen's default agent or override it with `--executor codex|claude|agy`. `--executor agy` selects Orca's `antigravity` agent. Orca controls the Chat or terminal surface and model. Omit `--replace`, `--print`, `--socket`, `--model` and `--project`. To reduce sidebar clutter, enable the relevant external worktree source in Orca and hide sleeping workspaces. Dispatch does not change visibility settings.
 
-1. `ding` reserves the ticket and checkout, then calls `orca orchestration worker-start` with the exact path and `--keep-open`. A Bot or Orca terminal owns its Run directly. From outside Orca, a fresh background terminal coordinates the Run without starting another model. It returns the launch receipt promptly and waits up to 24 hours for `worker_done`. Its exit never stops or restarts the Worker.
+1. `ding` reserves the ticket and, for a linked worktree, the checkout. It then calls `orca orchestration worker-start` with the exact path and `--keep-open`. A Bot or Orca terminal owns its Run directly. From outside Orca, a fresh background terminal coordinates the Run without starting another model. It returns the launch receipt promptly and waits up to 24 hours for `worker_done`. Its exit never stops or restarts the Worker.
 2. Keep the Run, Task and record path from stderr. Stdout prints `dispatch:<id>` on acceptance. Orca sees the title and claim instructions at startup. The full assignment stays in the private dispatch record until the Worker claims it.
-3. The Worker runs the supplied `ding claim OWNER/REPO#42 --orca-worker UUID` command at the worktree root. This checks the live Dispatch, provider, caller and checkout, registers the worktree, posts an `Orca executor: worker <uuid>` marker and prints the assignment. The UUID names the local binding. Host paths and Orca IDs stay off the ticket. Stop on a failed claim.
+3. The Worker runs the supplied `ding claim OWNER/REPO#42 --orca-worker UUID` command at the worktree root. This checks the live Dispatch, provider, caller and checkout, posts an `Orca executor: worker <uuid>` marker and prints the assignment. The UUID names the local binding. Host paths and Orca IDs stay off the ticket. Stop on a failed claim.
 4. The Worker uses Orca's native completion protocol. A Bot receives the result in Orca. For an outside coordinator, inspect the result with `ding read` on the dispatch host. No standing role needs to move.
 
 ### Inspect an Orca executor
@@ -258,7 +264,7 @@ ding relay 42 --queue --message 'Check the latest decision on the ticket.'
 
 ## Closing a ticket: `own` and `close`
 
-Worktrees and run copies belong to one ticket, so ding keeps a local registry of them (`copies.jsonl`, [below](#files-ding-keeps)) and removes them when the ticket closes. `ding claim` registers the executor's worktree. A tool that makes another copy for a ticket, such as a run snapshot or a scratch folder, registers it:
+`ding claim` registers the executor's linked worktree in the ticket's local copy registry ([`copies.jsonl`](#files-ding-keeps)). The shared main checkout stays out of this registry and `ding close` never removes it. A tool that makes another copy for a ticket, such as a run snapshot or a scratch folder, registers it:
 
 ```bash
 ding own /work/scratch/57 --ticket 57      # an existing directory or worktree, not a symbolic link or a main checkout
@@ -268,7 +274,11 @@ ding close 57 --dry-run                    # print the plan; change nothing
 
 `close` reads the full owner history before it writes to GitHub. If the lookup fails, the ticket stays open. Use `--dry-run` to see the decision without changing anything.
 
-**With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, all bound executors must be verified, done and explicitly released. A pending dispatch, an unresolved run, a live tmux job or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place. Closing another ticket also preserves copies that overlap a locally bound Orca worktree.
+**With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, all bound executors must be verified, done and explicitly released. A pending dispatch, an unresolved run, a live tmux job for the ticket or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place.
+
+For a shared main checkout, `release` and `close` check the executor's own runs and look for tmux jobs whose session names contain `issue<N>` (such as `issue42`) or whose working directories fall under a path registered to that ticket. An unrelated job in the same main checkout can keep running.
+
+Closing another ticket preserves copies that overlap a locally bound linked worktree. A shared main checkout protects its own root and parent directories. A linked worktree or scratch folder beneath it follows its own ticket's cleanup rules.
 
 **For native tickets**, `close` closes the issue with `gh` (with `--comment` when given), even if a native owner is working. After a successful close it archives the ticket's idle/unloaded Codex owners (`thread/archive`) and idle Antigravity owners (leaving active sessions alone; with `--dry-run`, it prints what would be closed and archived without changing anything). It then handles each copy registered to that ticket:
 
@@ -603,7 +613,7 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | `ding pr 42 --title T --body-file pr.md --draft`<br>`ding pr 42 --ready 57` | Executor, or a role with `--from` | Opens a PR in the code repo from the current, pushed branch and records `PR: owner/code#N` on ticket #42; `--ready` marks the ticket's PR ready for review. See [A kitchen in its own repo](#a-kitchen-in-its-own-repo). |
 | `ding ticket draft.md --title T [--parent 42] [--show-recent]` | Any role | Opens a ticket in the kitchen repo from the draft, after `check-refs` finds nothing wrong in it (it takes `--ref`, `--root`, `--tolerance`, `--repo`, `--offline`, and opt-in `--show-recent` to print open issues from the last 24h on stderr); a wrong reference is printed and nothing is created. With `--parent 42` the body starts with the `[sessions] parent` line and the ticket is attached to #42 as a sub-issue. Prints the ticket's URL on stdout. |
 | `ding code-issue 42 --title T --body-file issue.md` | Any role | Opens an issue in the code repo and records `Code issue: owner/code#N` on ticket #42. |
-| `ding close 42 [--comment TEXT] [--dry-run]`<br>`ding own PATH --ticket 42` | Orchestrator closes; a tool or executor registers | `close` closes ticket #42 and removes the worktrees and directories registered to it; `own` registers a copy made for the ticket. See [Closing a ticket](#closing-a-ticket-own-and-close). |
+| `ding close 42 [--comment TEXT] [--dry-run]`<br>`ding own PATH --ticket 42` | Orchestrator closes; a tool or executor registers | `own` registers a copy made for the ticket. `close` checks copies for cleanup on native tickets and preserves them on Orca tickets. See [Closing a ticket](#closing-a-ticket-own-and-close). |
 | `ding kitchen`<br>`ding kitchen link CODE_CHECKOUT` | Anyone; once per machine | Prints the kitchen this directory belongs to, its kitchen and code repos, and how it was found; `link`, run in a kitchen repo's checkout, records where the code repo is checked out on this machine. |
 | `ding merge 57 a1b2c3d` | Orchestrator | Merges PR #57 only if its HEAD is still the reviewed `a1b2c3d`, it is open and not a draft, its base is the default branch, and the required checks and the review status pass on that HEAD. Then it confirms the merge and prints the merge commit. |
 | `ding log --item TEXT [--pending TEXT]` | Orchestrator | Posts a signed, UTC-stamped entry to the orchestrator log ticket: one line per `--item`, then the matters waiting for the user. With `[log] issue` set, `--issue N` for any other ticket is refused (use `gh issue comment` for a note on a work ticket, or `ding relay --comment` when its executor should hear it too) unless `--force`. An entry with no items and nothing pending (no `--pending`, or only the configured "none" word) is not posted; `ding` says so on stderr and exits 0. |

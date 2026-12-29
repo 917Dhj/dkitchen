@@ -24,9 +24,13 @@ def bridge(tmp_path, monkeypatch):
     return binding, root, terminal
 
 
-def test_outside_launch_returns_before_worker_finishes_and_never_replays(bridge, monkeypatch, tmp_path):
+@pytest.mark.parametrize("main", [False, True])
+def test_outside_launch_returns_before_worker_finishes_and_never_replays(bridge, monkeypatch, tmp_path, main):
     binding, root, terminal = bridge
     cwd = Path(binding["cwd"])
+    if main:
+        binding["shared_main"] = True
+        (cwd / "main").touch()
     spec = "claim 'ticket' \n $(untrusted)"
     binding["assignment"] = "do not copy"
     (cwd / "dkitchen.py").write_text("raise AssertionError('checkout shadowed dkitchen')")
@@ -42,7 +46,7 @@ assert args[args.index("--environment")+1] == "local" and "--json" in args
 verb = args[1]
 if args[:2] == ["worktree", "show"]:
     result = {"worktree": dict(id=f"repo::{Path.cwd()}", path=str(Path.cwd()), instanceId="one",
-              hostId="local", isMainWorktree=False, isBare=False, isArchived=False, repoId="repo")}
+              hostId="local", isMainWorktree=Path("main").exists(), isBare=False, isArchived=False, repoId="repo")}
 elif verb == "run-current":
     result = dict(run=None)
 elif verb == "worker-start":

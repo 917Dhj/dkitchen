@@ -208,4 +208,5 @@ def status(binding: dict, *, deadline: float) -> orca.ExecutorStatus:
             state, blocker = "done", None if binding["released"] else orca.HANDBACK_REQUIRED
     if binding["pending"]:
         blocker = "Orca dispatch pending reconciliation"
-    return orca.ExecutorStatus(binding["thread_id"], state, binding["name"], binding["cwd"], reply, blocker)
+    return orca.ExecutorStatus(binding["thread_id"], state, binding["name"], binding["cwd"], reply, blocker,
+                               shared_main=binding.get("shared_main") is True)

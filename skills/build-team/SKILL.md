@@ -105,7 +105,7 @@ Done when every check passes, or the user has been told exactly which one fails 
 
 Tell the user, briefly:
 
-1. Which sessions to open for the orchestrator, each designer line and the verifier in the kitchen checkout. Dispatch each executor in its own worktree, in the code repo when the kitchen is separate. For Workers, check that local Orca recognizes the linked Git worktree.
+1. Which sessions to open for the orchestrator, each designer line and the verifier in the kitchen checkout. Dispatch executors in the code repo. Give code changes a dedicated linked worktree. Orca Workers on different tickets can share the main checkout for runs that leave code unchanged. Check that local Orca recognizes the exact checkout root passed to `--cwd`.
 2. How native holders run `ding role take <role>` and start the watch in `docs/agents/watch.md`. Codex uses `ding watch --background` with the appropriate role options at the end of every round. Claude Code and agy run plain `ding watch` as a background task.
 3. How to reach every holder with `ding send --role <role>`. For an approved Bot, register from its owner's Home Chat. For a daemon task, verify the chat is idle while the watch runs and that the Bot rearms after acknowledging mail. If scheduling was approved, check the persistent watch and disabled Automation before enabling. Verify a scheduled wake from the run history and acknowledged batch. A manual run skips the precheck.
 4. How to start by describing the first piece of work to the designer, who writes it as a ticket with `write-ticket`.

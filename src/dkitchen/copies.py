@@ -69,6 +69,19 @@ def linked_worktree(path: Path) -> Path | None:
     return top if top in ding.worktrees(top)[1:] else None
 
 
+def shared_main_checkout(cwd: Path) -> bool:
+    """Classify an exact Git root without enumerating every worktree on the main path."""
+    result = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"],
+                            capture_output=True, text=True, timeout=10, check=False)
+    paths = result.stdout.splitlines()
+    if not result.returncode and len(paths) == 3 and Path(paths[0]).resolve() == cwd:
+        if (cwd / paths[1]).resolve() == (cwd / paths[2]).resolve():
+            return True
+        if cwd in ding.worktrees(cwd)[1:]:
+            return False
+    raise ValueError("Orca dispatch needs the root of a Git main checkout or linked worktree")
+
+
 def register_worktree(ticket: str, cwd: Path, recorded_by: str) -> None:
     """Register the worktree the executor works in, if it is one; a failure only warns."""
     try:
@@ -616,7 +629,9 @@ def archive_codex_owners(idle_codex: list[dict], *, dry_run: bool = False) -> No
 
 
 def ticket_roots(repo: str, number: int, chats) -> set[Path]:
-    roots = {Path(chat.cwd).resolve() for chat in chats if chat.cwd}
+    # A shared cwd cannot identify a ticket's jobs. Use the owner, tmux
+    # issue number and explicitly registered paths for those tickets.
+    roots = {Path(chat.cwd).resolve() for chat in chats if chat.cwd and not chat.shared_main}
     roots.update(Path(entry["path"]).resolve() for entry in entries() if entry["ticket"] == f"{repo}#{number}")
     return roots
 
