@@ -179,7 +179,7 @@ The roles' everyday steps are `ding` commands too, so they run the same careful 
 
 ### 👀 dkitchen Watch for Orca
 
-Click **Kitchen** in Orca’s status bar on your Mac to see which tickets need your reply, what changed recently, and which Bots are working. [dkitchen Watch](https://github.com/917Dhj/dkitchen/tree/main/extensions/orca) finds Bot roles on your Mac automatically. You can also connect a Linux host over SSH and see both in the same popover. The interface is in Chinese.
+Click **Kitchen** in [Orca](https://github.com/stablyai/orca)’s status bar on your Mac to see which tickets need your reply, what changed recently, and which Bots are working. [dkitchen Watch](https://github.com/917Dhj/dkitchen/tree/main/extensions/orca) finds Bot roles on your Mac automatically. You can also connect a Linux host over SSH and see both in the same popover. The interface is in Chinese.
 
 ### 📜 House rules & skills
 
