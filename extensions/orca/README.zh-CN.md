@@ -13,7 +13,7 @@
 ## 准备条件
 
 - **看浮窗的 Mac** 需要 Orca 桌面端 1.4.248+ 和 Swift 6。用 `xcrun swiftc --version` 检查，缺少开发工具时运行 `xcode-select --install`。只看远程厨房时，Mac 无需安装 dkitchen。
-- **运行厨房的机器** 需要用同一账户运行 Orca 并登记 [Orca Bot 岗位](https://github.com/917Dhj/dkitchen/blob/develop/docs/ding.md#taking-a-standing-role-in-an-orca-bot)。用 `ding role take --help` 确认支持 `--via {orca-bot}`。`v0.7.1` 标签缺少此功能。新环境建议在对应分支的仓库根目录用 Python 3.10+ 运行 `pipx install .`。
+- **运行厨房的机器** 需要用同一账户运行 Orca 并登记 [Orca Bot 岗位](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md#taking-a-standing-role-in-an-orca-bot)。用 `ding role take --help` 确认支持 `--via {orca-bot}`（需要 dkitchen 0.8.0+；用 Python 3.10+ 运行 `pipx install dkitchen` 或 `pipx upgrade dkitchen`）。
 
 插件会在 Mac 的常用安装位置和 Orca 的 `PATH` 中查找 `ding`。若自定义了 `XDG_STATE_HOME`，请确保 Orca 和厨房使用同一目录。远程主机需要有 `~/.local/bin/ding`，以及它指向的虚拟环境中的 Python。
 

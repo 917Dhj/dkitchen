@@ -13,7 +13,7 @@ More previews: [Tickets awaiting a reply](assets/tickets.jpg) · [Bot roles](ass
 ## Before installing
 
 - **On your Mac**, use Orca desktop 1.4.248+ and Swift 6. Check with `xcrun swiftc --version` and run `xcode-select --install` if the tools are missing. For a remote-only setup, the Mac does not need dkitchen.
-- **On each kitchen host**, use the account that runs Orca and holds the [Bot roles](https://github.com/917Dhj/dkitchen/blob/develop/docs/ding.md#taking-a-standing-role-in-an-orca-bot). Check that `ding role take --help` lists `--via {orca-bot}`. The `v0.7.1` tag lacks Bot support. For a fresh install, run `pipx install .` with Python 3.10+ from the matching dkitchen branch.
+- **On each kitchen host**, use the account that runs Orca and holds the [Bot roles](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md#taking-a-standing-role-in-an-orca-bot). Check that `ding role take --help` lists `--via {orca-bot}` (requires dkitchen 0.8.0+; install with `pipx install dkitchen` or upgrade with `pipx upgrade dkitchen` using Python 3.10+).
 
 Watch looks for `ding` in common Mac install locations and on Orca’s `PATH`. If you set `XDG_STATE_HOME`, use the same directory for Orca and your kitchen. The remote host needs `~/.local/bin/ding` and a Python interpreter beside the resolved executable.
 

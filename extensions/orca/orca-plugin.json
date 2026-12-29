@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "dkitchen-watch",
   "name": "dkitchen Watch",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "author": { "name": "917Dhj", "url": "https://github.com/917Dhj" },
   "repository": "https://github.com/917Dhj/dkitchen",
   "license": "MIT",

@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
-- [dkitchen Watch](extensions/orca/) adds an optional status bar popover to Orca on macOS. It discovers Bot roles on the Mac, on a Linux host over SSH, or on both. The popover combines tickets awaiting your reply, recent activity, and role status using the existing GitHub cache.
+- **Local Orca Bots can now hold standing roles.** Take Orchestrator, Designer, or Verifier from a Bot owner's Home Chat with `ding role take NAME --via orca-bot --bot BOT`, collect mail with `ding inbox`, and wake idle Bots only when work arrives—via `ding watch --via orca-bot --until-ready` (kept as a daemon task by the `agy` plugin hook) or via an Orca Automation gated by `ding ready`. Native Claude Code, Codex, and Antigravity sessions keep working alongside Orca without migration (#157, #158, #159, #160).
 
-- **`ding new` now defaults to `--via auto`.** Verified standing Orca Bots dispatch [Orca Workers](docs/ding.md#dispatch-an-orca-executor) from their owner's Home Chat. Native sessions keep native dispatch. In other Orca chats or terminals, choose a route explicitly. Set `via = "native"` under `[executor]` to keep native dispatch after upgrading, or `via = "orca"` to always request Workers. Both routes honor the configured agent and support `--parent`.
+- **`ding new` now defaults to `--via auto` with Orca Worker dispatch.** Verified standing Orca Bots automatically dispatch [Orca Workers](docs/ding.md#dispatch-an-orca-executor) (`--executor codex|claude|agy`) into existing linked Git worktrees for both `--issue` and `--parent` sub-tickets, while native sessions keep native dispatch. Override with `--via auto|native|orca`, or set `via = "native"` / `via = "orca"` under `[executor]` in `.dkitchen.toml`. `ding close` protects active or unreleased Orca Workers and worktrees before closing tickets (#161, #162, #163).
+
+- **[dkitchen Watch](extensions/orca/) adds an optional status bar popover to Orca on macOS.** It discovers Bot roles on the Mac automatically, connects to a Linux host over SSH, or combines both in one popover—showing tickets awaiting your reply, recent activity, and role status from each host's existing GitHub cache (#164).
+
+- **Safer role handoffs.** Role inbox deliveries and handoffs are serialized by role generation so stale deliveries cannot cross a handoff and in-flight mail is preserved (#156).
 
 ## 0.7.1
 
