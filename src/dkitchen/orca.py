@@ -386,10 +386,10 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
                 _, runtime = local_status(timeout=remaining)
             else:
                 runtime = _worktree_runtime(row, timeout=remaining)
-            if runtime != row["runtime_id"] and conflicting_worker(row):
-                return unknown("conflicting Worker bindings")
             if missing or runtime != row["runtime_id"] or "previous_dispatches" in row:
                 from dkitchen.ding import dispatch_record, same_executor
+                if conflicting_worker(row):
+                    return unknown("conflicting Worker bindings")
                 intent = dispatch_record(repo, number)
                 if not intent or intent["phase"] != "claimed" or not same_executor(intent, row):
                     return unknown("Worker no longer matches the ticket")

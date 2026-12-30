@@ -3,6 +3,7 @@ import subprocess
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -622,6 +623,20 @@ def test_completed_worker_without_checkout_can_only_hand_back(recovered_worker, 
     assert f.sends == ["dispatch:ctx_old"] and f.calls.count("worker-start") == 1 and len(f.comments) == 1
     f.messages.clear()
     assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+def test_missing_checkout_refuses_another_ticket_on_the_same_chat(recovered_worker):
+    f = recovered_worker
+    missing_checkout(f)
+    before = f.address.read_bytes()
+    other = str(uuid4())
+    ding.save_dispatch(orca.executor_path(other), dict(json.loads(before), thread_id=other,
+                                                     ticket=43, session_id="another_handle"))
+    assert ding.main(["read", f.thread]) == 1
+    assert ding.main(["release", "42"]) == 1
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    assert f.address.read_bytes() == before
 
 
 @pytest.mark.parametrize("recovered_worker", [{"read": 0}], indirect=True)
