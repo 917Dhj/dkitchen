@@ -2449,9 +2449,15 @@ def dispatch_orca(args, cwd: Path, message: str) -> int:
         save_dispatch(path, row)
 
     # worker-start submits its spec immediately. Release the assignment only in the verified claim.
+    # Orca defaults to worker_done for pending CI or review unless the task explicitly asks to wait.
     spec = (f"From the worktree root, first run `ding claim {repo}#{number} --orca-worker {row['thread_id']}`. "
-            "This command prints your assignment. Stop if it fails. Use the Orca worker completion "
-            "protocol to report the outcome. Do not report success until the assignment is complete.")
+            "This command prints your assignment. Stop if it fails.\n\n"
+            "This task requires you to keep waiting for any review, approval, decision, CI check or "
+            "long-running job needed to finish the assignment. Follow the ticket's status rules, "
+            "end only this turn and keep the Dispatch open. Do not send `worker_done` while waiting. "
+            "Resume when notified instead of polling.\n\n"
+            "Send `worker_done` exactly once. Use `--outcome succeeded` only when the whole assignment is complete "
+            "and `--outcome failed` only when the assignment has ended in a definitive failure.")
     try:
         row.update(orca_worker.start(row, spec))
         orca._check_worktree(row)

@@ -238,7 +238,8 @@ Use the kitchen's default agent or override it with `--executor codex|claude|agy
 1. `ding` reserves the ticket and, for a linked worktree, the checkout. It then calls `orca orchestration worker-start` with the exact path and `--keep-open`. A Bot or Orca terminal owns its Run directly. From outside Orca, a fresh background terminal coordinates the Run without starting another model. It returns the launch receipt promptly and waits up to 24 hours for `worker_done`. Its exit never stops or restarts the Worker.
 2. Keep the Run, Task and record path from stderr. Stdout prints `dispatch:<id>` on acceptance. Orca sees the title and claim instructions at startup. The full assignment stays in the private dispatch record until the Worker claims it.
 3. The Worker runs the supplied `ding claim OWNER/REPO#42 --orca-worker UUID` command at the worktree root. This checks the live Dispatch, provider, caller and checkout, posts an `Orca executor: worker <uuid>` marker and prints the assignment. The UUID names the local binding. Host paths and Orca IDs stay off the ticket. Stop on a failed claim.
-4. The Worker uses Orca's native completion protocol. A Bot receives the result in Orca. For an outside coordinator, inspect the result with `ding read` on the dispatch host. No standing role needs to move.
+4. When a review, approval, decision, CI check or long-running job is pending, the Worker follows the ticket's status rules and ends its turn. The Dispatch stays open for the next notification. `ding status` reports `working` even between turns.
+5. The Worker sends `worker_done` only when the whole assignment succeeds or definitively fails. Either outcome ends the Dispatch. A Bot receives the result in Orca. For an outside coordinator, inspect a verified success with `ding read` on the dispatch host.
 
 ### Inspect an Orca executor
 
