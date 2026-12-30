@@ -236,6 +236,30 @@ def test_caller_identity_and_lookup_deadline(monkeypatch, tmp_path):
         orca_worker.verify(binding, caller=True)
 
 
+def test_manual_handback_checks_the_original_terminal_in_the_same_runtime(monkeypatch, tmp_path):
+    binding, _, _ = scenario(monkeypatch, tmp_path, mode="terminal")
+    binding.update(orca_worker.start(binding, "only on stdin"))
+    runtime = "rt"
+
+    def missing(argv, **kwargs):
+        if argv[1] == "orchestration":
+            assert argv[2:5] == ["worker-show", "--dispatch", "ctx_1"]
+            code = "dispatch_not_found"
+        else:
+            assert argv[1:5] == ["terminal", "show", "--terminal", "term_1"]
+            code = "terminal_handle_stale"
+        reply = {"ok": False, "error": {"code": code}, "_meta": {"runtimeId": runtime}}
+        raise subprocess.CalledProcessError(1, argv, output=json.dumps(reply).encode())
+
+    monkeypatch.setattr(subprocess, "run", missing)
+    orca_worker.check_inactive(binding, runtime, deadline=time.monotonic() + 3)
+    runtime = "another_runtime"
+    with pytest.raises(ValueError):
+        orca_worker.check_inactive(binding, "rt", deadline=time.monotonic() + 3)
+    with pytest.raises(orca.ExecutorError, match="restart"):
+        orca_worker.check_inactive(binding, runtime, deadline=time.monotonic() + 3)
+
+
 def test_nonzero_start_saves_only_local_lookup_ids(monkeypatch, tmp_path):
     binding, _commands, _calls = scenario(monkeypatch, tmp_path)
 
