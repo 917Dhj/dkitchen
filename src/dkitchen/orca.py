@@ -112,6 +112,7 @@ class ExecutorStatus:
     reply: str | None
     blocker: str | None
     shared_main: bool = False
+    worktree_missing: bool = False
     receipt_runtime: str | None = None
 
 
@@ -173,7 +174,8 @@ def _executor_records() -> Iterator[dict]:
             yield record
 
 
-def protects_copy(path: Path, *, dispatch: dict | None = None) -> bool:
+def protects_copy(path: Path, *, dispatch: dict | None = None,
+                  released: tuple[str, int, str] | None = None) -> bool:
     """Protect reserved paths from copy cleanup and incompatible dispatches."""
     target = path.resolve()
     sharing = dispatch is not None and dispatch.get("shared_main") is True
@@ -193,6 +195,14 @@ def protects_copy(path: Path, *, dispatch: dict | None = None) -> bool:
         root = Path(cwd).resolve()
         shared = row.get("shared_main") is True and row.get("cwd") == cwd
         if root == target:
+            # Only a post-close hint can exclude the released owner's own two records.
+            if (released and not shared and cwd == str(target)
+                    and (row.get("repo"), row.get("ticket"), row.get("thread_id")) == released):
+                from dkitchen.ding import dispatch_path
+                repo, number, thread = released
+                if (binding == executor_path(thread) and row.get("released") is True and row.get("pending") is False
+                        or binding == dispatch_path(repo, number) and row.get("phase") == "claimed"):
+                    continue
             # A new ticket can use the same main checkout after an Orca
             # restart. Each Worker still verifies its own runtime on use.
             if sharing and shared and all(row.get(k) == dispatch[k] for k in ("host", "worktree_id", "instance_id")):
@@ -249,6 +259,8 @@ def executor_worktree(cwd: Path, *, shared_main: bool = False, timeout: float = 
 
 
 def _worktree_runtime(binding: dict, *, timeout: float = _CLI_TIMEOUT) -> str:
+    if binding.get("worktree_missing"):
+        raise ExecutorError("A Worker recovered without its worktree is read-only")
     tree = binding.get("worktree_id")
     if (binding.get("host") != local_host() or not isinstance(tree, str)
             or not tree.partition("::")[2].startswith("/") or not _identifier(binding.get("instance_id"))):
@@ -265,6 +277,28 @@ def _check_worktree(binding: dict, *, timeout: float = _CLI_TIMEOUT) -> Path:
     if _worktree_runtime(binding, timeout=timeout) != binding["runtime_id"]:
         raise ExecutorError("Orca executor runtime changed")
     return Path(binding["worktree_id"].partition("::")[2])
+
+
+def worker_worktree_missing(binding: dict) -> bool:
+    from dkitchen import copies
+
+    path = Path(binding["cwd"])
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        if (binding.get("shared_main") or binding["pending"] or not _identifier(binding["instance_id"])
+                or not path.is_absolute() or path.parent.resolve(strict=True) != path.parent
+                or str(path) != binding["worktree_id"].partition("::")[2]):
+            raise ExecutorError("Cannot verify the missing linked worktree") from None
+        records = [entry for entry in copies.entries() if entry["path"] == str(path)]
+        if (len(records) != 1 or records[0]["kind"] != "worktree"
+                or records[0]["ticket"] != f"{binding['repo']}#{binding['ticket']}"
+                or records[0].get("recorded_by") != binding["thread_id"]):
+            raise ExecutorError("Missing or conflicting ticket worktree registration") from None
+        return True
+    if binding.get("worktree_missing") or path.is_symlink():
+        raise ExecutorError("The original Orca Worker path has been replaced")
+    return False
 
 
 def _chat_place(binding: dict, deadline: float) -> dict:
@@ -305,6 +339,8 @@ def valid_executor_fields(row: dict) -> bool:
             fields.update(RECOVERY_FIELDS)
         if row.get("shared_main") is True:
             fields.add("shared_main")
+        elif row.get("worktree_missing") is True:
+            fields.add("worktree_missing")
     elif "instance_id" not in row:
         fields.remove("instance_id")
     return (set(row) == fields
@@ -345,17 +381,24 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
             return unknown("status deadline exceeded")
         if worker:
             from dkitchen import orca_worker
-            runtime = _worktree_runtime(row, timeout=remaining)
-            if runtime != row["runtime_id"] and conflicting_worker(row):
-                return unknown("conflicting Worker bindings")
-            if runtime != row["runtime_id"] or "previous_dispatches" in row:
+            missing = worker_worktree_missing(row)
+            if missing:
+                _, runtime = local_status(timeout=remaining)
+            else:
+                runtime = _worktree_runtime(row, timeout=remaining)
+            if missing or runtime != row["runtime_id"] or "previous_dispatches" in row:
                 from dkitchen.ding import dispatch_record, same_executor
+                if conflicting_worker(row):
+                    return unknown("conflicting Worker bindings")
                 intent = dispatch_record(repo, number)
                 if not intent or intent["phase"] != "claimed" or not same_executor(intent, row):
-                    return unknown("recovered Worker no longer matches the ticket")
+                    return unknown("Worker no longer matches the ticket")
             if row["cwd"] != cwd:
                 return unknown("worker worktree changed")
-            status = orca_worker.status(row, deadline=end, runtime_id=runtime)
+            proof = dict(row, worktree_missing=True) if missing else row
+            status = orca_worker.status(proof, deadline=end, runtime_id=runtime)
+            if missing:
+                worker_worktree_missing(proof)
             return status if _executor_record(path) == row else unknown("binding changed during status check")
         if "instance_id" in row:
             _check_worktree(row, timeout=remaining)
@@ -458,6 +501,8 @@ def verified_claim(thread_id: str) -> tuple[dict, ExecutorStatus]:
 
 def executor_address(thread_id: str) -> dict:
     row, status = verified_claim(thread_id)
+    if status.worktree_missing:
+        raise ExecutorError("An Orca Worker without its worktree is read-only")
     if status.receipt_runtime:
         raise ExecutorError("A completed Worker from an earlier Orca runtime is read-only")
     return row
@@ -537,15 +582,20 @@ def wait_executor(binding: dict, request_id: str) -> dict:
     return {"request_id": request_id, "state": state, "outcome": outcome}
 
 
-def _binding(bot: str | None, *, caller: bool) -> Binding:
-    if caller and not os.environ.get(_SESSION_ID, "").strip():
-        raise ValueError("Run this from the Orca Bot's owner Home Chat")
-    status, runtime_id = _metadata("status")
+def local_status(*, timeout: float = _CLI_TIMEOUT) -> tuple[dict, str]:
+    status, runtime_id = _metadata("status", timeout=timeout)
     target, runtime = status.get("target"), status.get("runtime")
     if (not isinstance(target, dict) or target.get("kind") != "local"
             or not isinstance(runtime, dict) or runtime.get("reachable") is not True
             or runtime.get("runtimeId") != runtime_id):
         raise ValueError("Local Orca runtime is unavailable")
+    return status, runtime_id
+
+
+def _binding(bot: str | None, *, caller: bool) -> Binding:
+    if caller and not os.environ.get(_SESSION_ID, "").strip():
+        raise ValueError("Run this from the Orca Bot's owner Home Chat")
+    status, runtime_id = local_status()
     # Orca can report a live continuation in status while bot chats uses the chat root.
     running = status.get("caller")
     if caller and (not isinstance(running, dict) or running.get("live") is not True):

@@ -2747,6 +2747,7 @@ def worker_receipt_address(binding: dict) -> dict:
         if route["dispatch_id"] != binding.get("dispatch_id"):
             continue
         previous = dict(current, **route)
+        previous.pop("worktree_missing", None)
         if index:
             previous["previous_dispatches"] = history[:index]
         else:
@@ -3574,6 +3575,8 @@ def show_executor(args, target: str) -> int:
         print(reply_head(chat.reply) if args.head else chat.reply)
         return 0
     result = {"type": chat.state, "transport": "orca", "blocker": chat.blocker}
+    if chat.worktree_missing:
+        result["worktree_missing"] = True
     if args.action == "info":
         result = {"id": thread, "name": chat.name, "cwd": chat.cwd, "status": result}
         if (chat.state != "unknown" and (binding := orca._executor_record(orca.executor_path(thread)))
@@ -3632,17 +3635,26 @@ def recover_executor(repo: str, number: int, dispatch: str | None) -> int:
             raise ValueError("Recovery requires the original owner on the open ticket")
         if orca.conflicting_worker(binding):
             raise ValueError("Conflicting Orca Worker bindings")
-        tree = orca_checkout(Path(binding["cwd"]))
-        if (tree.get("shared_main") is not binding.get("shared_main")
-                or any(tree[key] != binding[key] for key in ("host", "worktree_id", "instance_id"))):
-            raise ValueError("Cannot recover a different Orca worktree instance")
+        missing = orca.worker_worktree_missing(binding)
+        if missing:
+            _, runtime = orca.local_status()
+        else:
+            tree = orca_checkout(Path(binding["cwd"]))
+            if (tree.get("shared_main") is not binding.get("shared_main")
+                    or any(tree[key] != binding[key] for key in ("host", "worktree_id", "instance_id"))):
+                raise ValueError("Cannot recover a different Orca worktree instance")
+            runtime = tree["runtime_id"]
         if dispatch == binding["dispatch_id"] and "previous_dispatches" in binding:
             if orca.executor_status(repo, number, thread).state == "unknown":
                 raise ValueError("Cannot verify the recovered Orca Worker")
             print(f"Already recovered {repo}#{number} on {dispatch}")
             return 0
-        candidate = orca_worker.recover(binding, tree["runtime_id"], deadline=time.monotonic() + 10)
+        if binding.get("worktree_missing"):
+            raise ValueError("This Worker was recovered for handback only")
+        candidate = orca_worker.recover(binding, runtime, deadline=time.monotonic() + 10, worktree_missing=missing)
         successor = candidate["dispatch_id"]
+        if missing:
+            print("The registered worktree is missing. Recovery is for handback only.")
         if dispatch is None:
             routes = candidate["previous_dispatches"][len(binding.get("previous_dispatches", [])):]
             chain = " -> ".join(f"{r['dispatch_id']} ({r['task_id']})" for r in [*routes, candidate])
@@ -3651,7 +3663,10 @@ def recover_executor(repo: str, number: int, dispatch: str | None) -> int:
             return 0
         if dispatch != successor:
             raise ValueError("Requested dispatch does not match the verified Orca follow-up")
-        orca._check_worktree(dict(candidate, runtime_id=tree["runtime_id"]))
+        if missing:
+            orca.worker_worktree_missing(candidate)
+        else:
+            orca._check_worktree(dict(candidate, runtime_id=runtime))
         if dispatch_record(repo, number) != row or orca._executor_record(path) != binding:
             raise ValueError("Orca Worker binding changed during recovery")
         save_dispatch(path, candidate)
@@ -3689,8 +3704,11 @@ def release_executor(repo: str, number: int) -> int:
         current, checked = orca.verified_claim(thread)
         if current != binding or checked != chat:
             raise ValueError("Orca executor changed during handback")
-        save_dispatch(path, dict(binding, released=True))
-        print(f"Released Orca executor for {repo}#{number}. The session and worktree stay in place.")
+        released = dict(binding, released=True)
+        if checked.worktree_missing:
+            released["worktree_missing"] = True
+        save_dispatch(path, released)
+        print(f"Released Orca executor for {repo}#{number}. Session and worktree records preserved.")
         return 0
 
 

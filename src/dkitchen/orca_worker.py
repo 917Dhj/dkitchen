@@ -176,7 +176,7 @@ def _check_worker(binding: dict, shown: dict, *, launching: bool = False, succes
     owner = successor or binding
     _expect(resource, ownershipState="owned", ownerDispatchId=owner["dispatch_id"], worktreeId=tree,
             terminalHandle=handle, endpointIncarnation=process, endpointId=owner["runtime_id"])
-    if historical or "previous_dispatches" in owner:
+    if historical or "previous_dispatches" in owner or owner.get("worktree_missing"):
         _check_ownership(binding, shown, owner)
 
 
@@ -274,8 +274,12 @@ def _status(binding: dict, shown: dict, runtime: str, deadline: float) -> orca.E
         raise orca.ExecutorError("An earlier runtime requires verified Worker completion")
     if binding["pending"]:
         blocker = "Orca dispatch pending reconciliation"
+    missing = binding.get("worktree_missing") is True
+    if missing and state != "done":
+        raise orca.ExecutorError("Missing worktree requires verified Worker completion")
     return orca.ExecutorStatus(binding["thread_id"], state, binding["name"], binding["cwd"], reply, blocker,
-                               shared_main=binding.get("shared_main") is True, receipt_runtime=runtime if historical else None)
+                               shared_main=binding.get("shared_main") is True, worktree_missing=missing,
+                               receipt_runtime=runtime if historical else None)
 
 
 def _check_predecessor(binding: dict, shown: dict, owner: dict) -> None:
@@ -288,7 +292,7 @@ def _check_predecessor(binding: dict, shown: dict, owner: dict) -> None:
             runId=binding["run_id"], outcome=outcome)
 
 
-def recover(binding: dict, runtime_id: str, *, deadline: float) -> dict:
+def recover(binding: dict, runtime_id: str, *, deadline: float, worktree_missing: bool = False) -> dict:
     _check_pins(binding)
     if binding["mode"] != "structured" or not orca._identifier(runtime_id):
         raise orca.ExecutorError("Expected a structured Orca Worker")
@@ -328,6 +332,8 @@ def recover(binding: dict, runtime_id: str, *, deadline: float) -> dict:
         if key != latest:
             predecessors.append((candidate, shown))
             history = [*history, route]
+    if worktree_missing:
+        candidate["worktree_missing"] = True
     for previous, receipt in predecessors:
         _check_predecessor(previous, receipt, candidate)
     _check_worker(candidate, shown)

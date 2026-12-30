@@ -266,7 +266,7 @@ ding recover 42 --dispatch ctx_example
 ding status --issue 42
 ```
 
-Recovery requires an open ticket with the original claim and a structured Worker. Every handoff must identify the preceding Dispatch, the same Run, Chat and retained terminal resource, and the original checkout instance. Several handoffs can share one runtime. A gap, a released resource or a different Worker blocks recovery. Keep the checkout until the ticket closes.
+Recovery requires an open ticket with the original claim and a structured Worker. Every handoff must identify the preceding Dispatch, the same Run, Chat and retained terminal resource. A live Worker also needs the original checkout instance. Several handoffs can share one runtime. A gap, a released resource or a different Worker blocks recovery. Keep the checkout until the ticket closes.
 
 Confirmation updates the local address and keeps the original launch receipt and message history. Repeating the same confirmation is safe. Recovery never launches a Worker, resends a message or releases the ticket. For a pending handoff from before the restart, `ding delivery ID` checks the original recipient in the same Run.
 
@@ -275,6 +275,14 @@ Confirmation updates the local address and keeps the original launch receipt and
 - If a handoff lacks confirmation, check [`ding delivery`](#check-a-message-with-ding-delivery) with the client message ID. Never repeat a job to recover a notification.
 - After completion, the operator runs `ding release 42` on the dispatch host. Handback requires verified idle completion, no outstanding jobs and confirmed notifications. Check pending IDs with `ding delivery`. Release makes the binding read-only. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
 - To keep future dispatches native, set `via = "native"` under `[executor]` or pass `--via native` for one ticket. Keep using the original host and state for existing Workers and older Codex Chat bindings through handback.
+
+### If the linked worktree was removed too early
+
+On the dispatch host, run `ding status --issue 42` from the kitchen. If Orca restarted and assigned a new Dispatch, [preview and confirm the follow-up](#recover-a-dispatch-or-hand-it-back) first. With the worktree gone, this can only recover a completed Worker for handback.
+
+When the status shows `"type": "done"` and `"worktree_missing": true`, check the result with `ding read '#42'`. Run `ding release 42` and then `ding close 42 --dry-run`. You can check earlier messages with `ding delivery ID`. You cannot send new work to the missing checkout.
+
+The claim and local copy registry must identify the same linked worktree and executor. The parent directory must still be accessible at its original path. A missing main checkout, a symlink, a replacement checkout or an ambiguous completion blocks handback. Release and close still check jobs and preserve the local records.
 
 ## Closing a ticket: `own` and `close`
 
@@ -289,6 +297,8 @@ ding close 57 --dry-run                    # print the plan; change nothing
 `close` reads the full owner history before it writes to GitHub. If the lookup fails, the ticket stays open. Use `--dry-run` to see the decision without changing anything.
 
 **With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, all bound executors must be verified, done and explicitly released. A pending dispatch, an unresolved run, a live tmux job for the ticket or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place.
+
+Keep the worktree until `ding close` succeeds. The Orca close report lists every registered path. For a clean, exclusive linked worktree it can suggest a quoted `git worktree remove` command. Check that the commits are saved elsewhere, retention rules allow removal and no processes need the path before running it. The preview omits removal commands. Both paths use the same scratch approval manifest as native tickets.
 
 For a shared main checkout, `release` and `close` check the executor's own runs and look for tmux jobs whose session names contain `issue<N>` (such as `issue42`) or whose working directories fall under a path registered to that ticket. An unrelated job in the same main checkout can keep running.
 
