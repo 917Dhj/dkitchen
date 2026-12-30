@@ -49,7 +49,7 @@ dkitchen 就这样组织你的 agent。你是主厨。
 | 🤖 **总编排** | 出菜口的副主厨 | 排票、排算力和并发；合并 PR、关票，向你汇报事实。 | Codex、Claude Code 或 Antigravity（`agy`） |
 | 🤔 **总设计** | 研发菜谱的厨师 | 写票，设计方法和所有模型会看到的文字，解读结果。 | Codex、Claude Code 或 Antigravity（`agy`） |
 | 🔍 **总核查** | 试菜的人 | 对照代码和数据抽查跑完的运行和产物，并审 PR。只报告查到了什么，不做决定。 | Codex、Claude Code 或 Antigravity（`agy`） |
-| 🔪 **执行者** | 各灶台的厨师 | 一张票一个新会话，各自一个工作树。实现、运行，并在票里汇报。 | Codex、Claude Code 或 Antigravity（`agy`） |
+| 🔪 **执行者** | 各灶台的厨师 | 一张票一个新会话，改代码时用独立工作树。实现、运行，并在票里汇报。 | Codex、Claude Code 或 Antigravity（`agy`） |
 
 每个岗位都有成文的规则：自己负责什么、交给谁、什么时候必须停下。哪个岗位都不归的事，agent 会来问你。
 
@@ -95,7 +95,7 @@ agy 插件会在 `run_command` 执行前运行一个本地 Python 钩子，只�
 ## 🎫 一张票怎么走完整个厨房
 
 1. **你和总设计商量好要做什么。** 总设计把它写成一个 GitHub issue：目标、具体步骤、一张说明什么时候算做完的门槛表，以及预计的花费。
-2. **总编排派发这张票**，在独立工作树里开一个新的执行者会话，挑空闲的算力。
+2. **总编排派发这张票**，开一个新的执行者会话，挑空闲的算力。
 3. **执行者开工前核对票面的前提**，对照代码和数据；有一条不成立，就把票交回总设计。
 4. **执行者干活，并在票里汇报。** 长任务用 `ding launch` 启动，任务退出时 `ding` 唤醒执行者看输出、接着干。每条状态留言开头都是同样的四行：
 
@@ -153,7 +153,7 @@ ding send '#42' --from orchestrator --message-file note.md              # 给认
 ding launch train -- python train.py                                    # 在 tmux 里跑，退出时唤醒我
 ```
 
-默认情况下，在已接岗的 Orca Bot 主聊天里运行 `ding new`，会在已有的独立 Git 工作树里启动 [Orca Worker](docs/ding.md#dispatch-an-orca-executor)。原生会话继续走原生派发。用 `--via auto|native|orca` 选择派发方式，用 `--executor codex|claude|agy` 选择执行者。
+默认情况下，在已接岗的 Orca Bot 主聊天里运行 `ding new`，会在 `--cwd` 指定的 Git 工作树根目录启动 [Orca Worker](docs/ding.md#dispatch-an-orca-executor)。多张不改代码的运行票可以共用主工作树，改代码的票各用一棵独立工作树。原生会话继续走原生派发。用 `--via auto|native|orca` 选择派发方式，用 `--executor codex|claude|agy` 选择执行者。
 
 指定会话可以用 ID、会话名、常驻岗位（`--role 总设计`），或者 GitHub issue（如 `'#42'`）。在 Linux 上，`ding board` 还会列出没用 `ding` 启动的长时间进程，方便你发现那些跑完了也没人会被唤醒的任务。完整用法见 [docs/ding.md](https://github.com/917Dhj/dkitchen/blob/main/docs/ding.md)（英文）。
 
@@ -169,7 +169,7 @@ ding launch train -- python train.py                                    # 在 tm
 - `ding watch` 在每个岗位后台等着，有票、同伴消息、卡住的任务或自定义检查触发时唤醒它。
 - `ding role take NAME` 按会话 id 记录谁持有某个角色；`ding role NAME` 打印该 id，同伴不再靠会话名互相寻找。
 - `ding waits` 列出超时未回应的等待，包括上一批 watch 之后还没处理的，以及没写等待却停滞的工作线。
-- `ding close` 关票并自动清理登记在该票下的工作树和临时目录（`ding own`）。
+- `ding close` 关闭原生票时会检查并清理符合条件的工作树和临时目录。用过 Orca 执行者的票关票后保留会话和已登记的副本。
 - `ding log` 记下你不在时总编排做了什么，`ding night` 在这份日志上管理有时限的夜间指令（由 `/goodnight` 和 `/goodmorning` 驱动）。
 - `ding ticket` 和 `ding check-refs` 在发票或发核查报告前核对其中引用的每个文件、行号和摘要。
 - `ding check` 在每个 PR 上跑仓库布局与质量检查，`ding map` 列出库里的模块，让改动落到已有的模块上。

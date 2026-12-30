@@ -29,6 +29,8 @@ def _receive(path: Path, seconds: int) -> dict:
 def start(binding: dict, spec: str) -> dict:
     """Return on worker acceptance. Only the fresh terminal waits for worker_done."""
     keys = ("host", "runtime_id", "worktree_id", "instance_id", "cwd", "name", "executor", "thread_id")
+    if binding.get("shared_main") is True:
+        keys += ("shared_main",)
     return _handoff({k: binding[k] for k in keys}, spec, None)
 
 

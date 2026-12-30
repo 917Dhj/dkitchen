@@ -71,7 +71,7 @@ Done when every chosen build skill has written its approved draft.
 
 Run the checks in [Installing](../../kitchen/README.md#installing), then each chosen build skill's own verify step. Fix what fails.
 
-For Orca executors, verify that all dispatch and close clients are upgraded and use one host, local Orca runtime and `${XDG_STATE_HOME:-~/.local/state}/ding` directory. Check the proposed checkout with `orca worktree show --environment local --worktree "path:$WT" --json`. It must be an existing linked Git worktree. A folder workspace or main checkout cannot receive a dispatch. Orca can reuse externally created worktrees. A Bot coordinates directly. A caller outside Orca uses a model-free terminal. Setup alone needs no live Worker.
+For Orca executors, verify that all dispatch and close clients are upgraded and use one host, local Orca runtime and `${XDG_STATE_HOME:-~/.local/state}/ding` directory. Check the proposed checkout with `orca worktree show --environment local --worktree "path:$WT" --json`. Use the exact root of an existing Git checkout for `--cwd`. Exclude Folder workspaces and subdirectories. Workers on different tickets can share the main checkout for runs that leave code unchanged. For code changes, use an exclusive linked worktree, including one created outside Orca. A Bot coordinates directly. A caller outside Orca uses a model-free terminal. Setup alone needs no live Worker.
 
 Done when every check passes, or the user has been told exactly which one fails and why.
 

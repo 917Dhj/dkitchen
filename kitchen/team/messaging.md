@@ -25,7 +25,9 @@ ding send --role Designer --message '#42 has a discrepancy, see the ticket'
 
 ## Orca Workers
 
-Pass `--issue N` for an existing ticket or `--parent N` to create and dispatch a sub-ticket. If a sub-ticket was created, check it and any dispatch record before retrying. Use one host and one shared `ding` state directory. Pass the root of an existing linked Git worktree recognized by local Orca. A folder workspace or main checkout cannot receive the assignment.
+Pass `--issue N` for an existing ticket or `--parent N` to create and dispatch a sub-ticket. If a sub-ticket was created, check it and any dispatch record before retrying. Use one host and one shared `ding` state directory. Pass the exact root of a Git checkout recognized by local Orca as `--cwd` (`$WT` below). Ordinary subdirectories and Folder workspaces are ineligible.
+
+For runs that leave code unchanged, Workers on different tickets can share the main checkout. Files are shared, so keep the branch unchanged and give each run separate output and scratch paths. For code changes, use a dedicated linked worktree per ticket. `ding claim` registers only linked worktrees.
 
 ```bash
 ding new --via orca --executor codex --issue 42 --cwd "$WT" --name 'Ablation' --message-file brief.md

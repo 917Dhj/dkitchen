@@ -5275,7 +5275,7 @@ def orca_dispatch(tmp_path, monkeypatch):
         return ding.main(["claim", "example/project#42", "--orca-worker", f.thread])
 
     f.claim = claim
-    monkeypatch.setattr(copies, "linked_worktree", lambda path: cwd)
+    monkeypatch.setattr(copies, "shared_main_checkout", lambda path: False)
     monkeypatch.setattr(ding, "ticket_owners", lambda *a: f.owners.copy())
     monkeypatch.setattr(ding, "ticket_body", lambda *a: "")
     monkeypatch.setattr(ding, "ticket_state", lambda *a: "open")
@@ -5408,8 +5408,14 @@ def test_auto_does_not_fall_back_when_orca_is_unavailable(dispatch_bot, monkeypa
 
 @pytest.mark.parametrize("executor", ["codex", "claude", "agy"])
 @pytest.mark.parametrize("mode", ["structured", "terminal"])
-def test_orca_dispatch_shares_brief_only_with_verified_worker(orca_dispatch, capsys, executor, mode):
+@pytest.mark.parametrize("main", [False, True])
+def test_orca_dispatch_shares_brief_only_with_verified_worker(orca_dispatch, monkeypatch, capsys, executor, mode, main):
+    from dkitchen import copies
+
     f = orca_dispatch
+    if main:
+        monkeypatch.setattr(copies, "shared_main_checkout", lambda path: True)
+        f.worktree["shared_main"] = True
     f.mode = mode
     f.argv[4] = executor
     assert ding.main(f.argv) == 0
@@ -5420,6 +5426,7 @@ def test_orca_dispatch_shares_brief_only_with_verified_worker(orca_dispatch, cap
     assert f.claim() == 0
     assert "Write tests" in capsys.readouterr().out
     assert ding.calling_executor()["dispatch_id"] == "ctx_1"
+    assert [e["path"] for e in copies.entries()] == ([] if main else [str(f.cwd)])
     assert "brief" not in json.loads(f.binding.read_text())
     assert len(f.comments) == 1 and not f.sends
     assert ding.main(["claim", "43"]) == 1
@@ -5500,16 +5507,18 @@ def test_auto_parent_opens_and_dispatches_only_the_child(dispatch_bot, monkeypat
     assert "Write tests" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("failure", ["main", "unrecognized", "options", "handoff"])
+@pytest.mark.parametrize("failure", ["not_root", "unrecognized", "options", "handoff"])
 def test_auto_parent_preflights_before_creating_child(dispatch_bot, monkeypatch, failure):
     from dkitchen import copies, orca, roles
 
     f = dispatch_bot
     args = ["new", "--parent", "41", *f.brief]
-    if failure == "main":
-        monkeypatch.setattr(copies, "linked_worktree", lambda path: None)
+    if failure == "not_root":
+        def not_root(cwd):
+            raise ValueError("Not a checkout root")
+        monkeypatch.setattr(copies, "shared_main_checkout", not_root)
     elif failure == "unrecognized":
-        def missing(cwd):
+        def missing(cwd, **kwargs):
             raise orca.ExecutorError("unrecognized worktree")
         monkeypatch.setattr(orca, "executor_worktree", missing)
     elif failure == "options":
@@ -5544,8 +5553,14 @@ def test_orca_parent_rechecks_worktree_and_role_before_launch(dispatch_bot, monk
     assert ("#42" if changed == "worktree" else "changed hands") in capsys.readouterr().err
 
 
-def test_orca_parent_lost_launch_does_not_dispatch_or_open_another_child(dispatch_bot, monkeypatch, capsys):
+@pytest.mark.parametrize("main", [False, True])
+def test_orca_parent_lost_launch_does_not_dispatch_or_open_another_child(dispatch_bot, monkeypatch, capsys, main):
+    from dkitchen import copies
+
     f = dispatch_bot
+    if main:
+        monkeypatch.setattr(copies, "shared_main_checkout", lambda path: True)
+        f.worktree["shared_main"] = True
     created = []
     monkeypatch.setattr(ding, "create_sub_issue", lambda *args: created.append(args) or 42)
     f.failure = "lost"

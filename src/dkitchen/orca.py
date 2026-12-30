@@ -109,6 +109,7 @@ class ExecutorStatus:
     cwd: str
     reply: str | None
     blocker: str | None
+    shared_main: bool = False
 
 
 class ExecutorError(ValueError):
@@ -169,9 +170,10 @@ def _executor_records() -> Iterator[dict]:
             yield record
 
 
-def protects_copy(path: Path) -> bool:
-    """An older ticket may still have the same worktree or its parent in the copy registry."""
+def protects_copy(path: Path, *, dispatch: dict | None = None) -> bool:
+    """Protect reserved paths from copy cleanup and incompatible dispatches."""
     target = path.resolve()
+    sharing = dispatch is not None and dispatch.get("shared_main") is True
     # The intent owns a worktree before a worker can claim it.
     intents = (_executor_directory().parent / "dispatch").glob("*/*/*.json")
     for binding in [*executor_paths(), *intents]:
@@ -186,7 +188,16 @@ def protects_copy(path: Path) -> bool:
         if not cwd.startswith("/") or "\0" in cwd:
             return True
         root = Path(cwd).resolve()
-        if root.is_relative_to(target) or target.is_relative_to(root):
+        shared = row.get("shared_main") is True and row.get("cwd") == cwd
+        if root == target:
+            # A new ticket can use the same main checkout after an Orca
+            # restart. Each Worker still verifies its own runtime on use.
+            if sharing and shared and all(row.get(k) == dispatch[k] for k in ("host", "worktree_id", "instance_id")):
+                continue
+            return True
+        # A shared main doesn't reserve nested worktrees. Cleanup still
+        # protects main and every directory that contains it.
+        if (not sharing and root.is_relative_to(target)) or (not shared and target.is_relative_to(root)):
             return True
     return False
 
@@ -206,7 +217,7 @@ def _conflicting_chat(binding: dict, thread_id: str) -> bool:
     ) for other in _executor_records())
 
 
-def executor_worktree(cwd: Path, *, timeout: float = _CLI_TIMEOUT) -> dict:
+def executor_worktree(cwd: Path, *, shared_main: bool = False, timeout: float = _CLI_TIMEOUT) -> dict:
     """Require the exact local Git worktree, regardless of which tool created it."""
     try:
         path = str(cwd.resolve(strict=True))
@@ -215,12 +226,16 @@ def executor_worktree(cwd: Path, *, timeout: float = _CLI_TIMEOUT) -> dict:
         raise ExecutorError("Cannot verify a unique local Orca worktree") from None
     tree = result.get("worktree")
     if (not isinstance(tree, dict) or "server" in tree or tree.get("hostId") != "local"
-            or tree.get("isMainWorktree") is not False or tree.get("isBare") is not False
+            or type(shared_main) is not bool or tree.get("isMainWorktree") is not shared_main
+            or tree.get("isBare") is not False
             or tree.get("isArchived") is not False or not _identifier(tree.get("repoId"))
             or tree.get("path") != path or tree.get("id") != f"{tree['repoId']}::{path}"
             or not _identifier(tree.get("instanceId"))):
-        raise ExecutorError("Expected an independent local Orca worktree")
-    return {"host": local_host(), "runtime_id": runtime, "worktree_id": tree["id"], "instance_id": tree["instanceId"]}
+        raise ExecutorError("Expected the matching local Orca Git checkout")
+    pins = {"host": local_host(), "runtime_id": runtime, "worktree_id": tree["id"], "instance_id": tree["instanceId"]}
+    if shared_main:
+        pins["shared_main"] = True
+    return pins
 
 
 def _check_worktree(binding: dict, *, timeout: float = _CLI_TIMEOUT) -> Path:
@@ -229,7 +244,7 @@ def _check_worktree(binding: dict, *, timeout: float = _CLI_TIMEOUT) -> Path:
             or not tree.partition("::")[2].startswith("/") or not _identifier(binding.get("instance_id"))):
         raise ExecutorError("Invalid local Orca executor worktree binding")
     path = Path(tree.partition("::")[2])
-    current = executor_worktree(path, timeout=timeout)
+    current = executor_worktree(path, shared_main=binding.get("shared_main", False), timeout=timeout)
     if any(binding.get(key) != value for key, value in current.items()):
         raise ExecutorError("Orca executor worktree or runtime changed")
     return path
@@ -283,6 +298,8 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
     fields = {*EXECUTOR_FIELDS, "released", "pending"}
     if worker:
         fields.update(WORKER_FIELDS)
+        if row.get("shared_main") is True:
+            fields.add("shared_main")
     elif "instance_id" not in row:
         fields.remove("instance_id")
     if (set(row) != fields
@@ -375,6 +392,8 @@ def executor_binding(repo: str, number: int, thread_id: str, binding: dict) -> d
     pins = {k: binding[k] for k in ("host", "runtime_id", "worktree_id", "instance_id", "session_id")}
     if worker:
         pins.update({k: binding[k] for k in WORKER_FIELDS})
+        if binding.get("shared_main") is True:
+            pins["shared_main"] = True
     return dict(pins, repo=repo, ticket=number, thread_id=thread_id, released=False, pending=False)
 
 

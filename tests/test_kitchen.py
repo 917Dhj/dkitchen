@@ -6312,14 +6312,14 @@ def test_close_closes_issue_and_keeps_copies_while_a_session_is_working(copies_k
 
 @pytest.fixture
 def orca_close(copies_kitchen, monkeypatch):
-    from dkitchen import copies
+    from dkitchen import copies, orca
 
     scratch = copies_kitchen.tmp / "scratch"
     scratch.mkdir()
     (scratch / "sentinel").write_text("keep")
     assert ding.main(["own", str(scratch), "--ticket", "42"]) == 0
-    chat = SimpleNamespace(thread_id="00000000-0000-4000-8000-000000000001", state="done",
-                           cwd=str(copies_kitchen.tmp / "chat"), blocker=None)
+    chat = orca.ExecutorStatus("00000000-0000-4000-8000-000000000001", "done", "worker",
+                               str(copies_kitchen.tmp / "chat"), None, None)
     status = SimpleNamespace(orca_owners=(chat,), working=[], idle_codex=[{"status": "idle"}],
                              codex_unreachable=False, probe_errors=(), missing_codex=())
     monkeypatch.setattr(ding, "ticket_owners", lambda *args: ["orca-chat:" + chat.thread_id])
