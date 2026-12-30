@@ -686,6 +686,9 @@ def close(args, settings: Config) -> int:
             owner_status = ding.inspect_ticket_owners(repo, args.ticket, args.socket, owners=owners)
             if owner_status.orca_owners and (reason := _orca_close_blocker(repo, args.ticket, owner_status)):
                 return fail(f"cannot close {ticket}: {reason}")
+            for chat in owner_status.orca_owners:
+                if chat.receipt_runtime and orca.executor_status(repo, args.ticket, chat.thread_id) != chat:
+                    return fail(f"cannot close {ticket}: Orca Worker changed during verification")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         return fail(f"could not verify owners for {ticket}: {exc}")
     if args.dry_run:
