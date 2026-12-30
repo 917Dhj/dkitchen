@@ -114,6 +114,7 @@ class ExecutorStatus:
     shared_main: bool = False
     worktree_missing: bool = False
     receipt_runtime: str | None = None
+    failed_receipt: str | None = None
 
 
 class ExecutorError(ValueError):
@@ -335,6 +336,10 @@ def valid_executor_fields(row: dict) -> bool:
     fields = {*EXECUTOR_FIELDS, "released", "pending"}
     if worker:
         fields.update(WORKER_FIELDS)
+        if "failed_receipt" in row:
+            if not _identifier(row["failed_receipt"]) or row.get("released") is not True or row.get("pending") is not False:
+                return False
+            fields.add("failed_receipt")
         if "previous_dispatches" in row:
             fields.update(RECOVERY_FIELDS)
         if row.get("shared_main") is True:
@@ -501,6 +506,8 @@ def verified_claim(thread_id: str) -> tuple[dict, ExecutorStatus]:
 
 def executor_address(thread_id: str) -> dict:
     row, status = verified_claim(thread_id)
+    if status.state == "failed":
+        raise ExecutorError("Failed Orca Worker is read-only. Check ding status before handback")
     if status.worktree_missing:
         raise ExecutorError("An Orca Worker without its worktree is read-only")
     if status.receipt_runtime:

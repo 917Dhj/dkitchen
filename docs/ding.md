@@ -251,7 +251,7 @@ ding read --head '#42'
 ding relay 42 --queue --message 'Check the latest decision on the ticket.'
 ```
 
-`status` reports `transport`, `type` and any `blocker`. An open Dispatch or a Worker still finishing its last turn is `working`. A verified successful Dispatch and one matching `worker_done` in the latest 1,000 Run messages are required for `done`. Missing, conflicting or stale evidence gives `unknown`. `read` prints the verified completion report. Set `repo` for `board --no-issue-lookup`.
+`status` reports `transport`, `type` and any `blocker`. An open Dispatch or a Worker still finishing its last turn is `working`. A verified successful Dispatch and one matching `worker_done` in the latest 1,000 Run messages are required for `done`. A settled failure with the same checks and a matching failed report is `failed`. Missing, conflicting or stale evidence gives `unknown`. `read` prints the verified completion report. Set `repo` for `board --no-issue-lookup`.
 
 `send`, `relay --queue`, rulings, review verdicts and job notifications target the claimed Dispatch. Only [explicit recovery](#recover-a-dispatch-or-hand-it-back) can change the target. Here `--queue` disables relay's supersede and steer behavior. The Orca handoff requests immediate delivery so a settled Worker cannot spawn a follow-up. A busy or unavailable Worker may refuse it. A caller outside Orca or a Worker notifying itself uses a separate one-shot terminal. Omit `--steer`, `--supersede`, `--interrupt` and relay's `--to`. `rename` is unavailable.
 
@@ -273,7 +273,8 @@ Confirmation updates the local address and keeps the original launch receipt and
 - If launch is unconfirmed, inspect the local record and the existing Orca Run. Use `orca orchestration worker-show --dispatch ID --environment local --full --json` when the Dispatch ID is known. Preserve the record. The dispatch record blocks a second launch for that ticket.
 - If a claim was interrupted, check the owner marker. The same Worker can repeat `ding claim` to verify a posted claim without posting twice. A missing marker needs manual reconciliation.
 - If a handoff lacks confirmation, check [`ding delivery`](#check-a-message-with-ding-delivery) with the client message ID. Never repeat a job to recover a notification.
-- After completion, the operator runs `ding release 42` on the dispatch host. Handback requires verified idle completion, no outstanding jobs and confirmed notifications. Check pending IDs with `ding delivery`. Release makes the binding read-only. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
+- If status shows `failed`, decide whether to continue in the same Worker Chat before handing back. For a follow-up, preview and confirm the chain first. To acknowledge the final failure, run `ding release 42 --failed`. This requires a matching failed Dispatch, settled Worker, projection and unique failed `worker_done`, plus the usual job and delivery checks. It records the receipt ID locally and leaves the ticket open. The status stays `failed`. No successful reply is available through `ding read`, and the original dispatch record still prevents a second launch on that ticket.
+- After success, the operator runs `ding release 42` on the dispatch host. Handback requires verified idle completion, no outstanding jobs and confirmed notifications. Check pending IDs with `ding delivery`. Release makes the binding read-only. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
 - To keep future dispatches native, set `via = "native"` under `[executor]` or pass `--via native` for one ticket. Keep using the original host and state for existing Workers and older Codex Chat bindings through handback.
 
 ### If the linked worktree was removed too early
@@ -296,7 +297,7 @@ ding close 57 --dry-run                    # print the plan; change nothing
 
 `close` reads the full owner history before it writes to GitHub. If the lookup fails, the ticket stays open. Use `--dry-run` to see the decision without changing anything.
 
-**With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, all bound executors must be verified, done and explicitly released. A pending dispatch, an unresolved run, a live tmux job for the ticket or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place.
+**With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, each bound executor needs a verified terminal outcome and explicit release. A failed Worker requires `ding release 42 --failed`. A pending dispatch, an unresolved run, a live tmux job for the ticket or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place.
 
 Keep the worktree until `ding close` succeeds. The Orca close report lists every registered path. For a clean, exclusive linked worktree it can suggest a quoted `git worktree remove` command. Check that the commits are saved elsewhere, retention rules allow removal and no processes need the path before running it. The preview omits removal commands. Both paths use the same scratch approval manifest as native tickets.
 
@@ -631,6 +632,7 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | --- | --- | --- |
 | `ding relay 42 --message TEXT [--comment TEXT]` | Orchestrator | Sends to the executor, then posts a signed ticket comment on acceptance. `--no-comment` skips the comment. For an Orca executor use `--queue` and omit `--to`. For native executors the default relay opens with the `[relay] superseding` line and uses `--steer --supersede`. Use `--queue` for plain delivery, `--interrupt` to stop the current turn first or `--to SESSION` to pick an executor when there is no owner line. |
 | `ding recover 42 [--dispatch ID]` | Operator on the dispatch host | Previews a verified [Orca follow-up chain](#recover-a-dispatch-or-hand-it-back). Pass the final Dispatch ID to confirm. |
+| `ding release 42 --failed` | Operator on the dispatch host | Acknowledges a verified terminal failure. Review unfinished work before closing the ticket. |
 | `ding release 42` | Operator on the dispatch host | Records [Orca handback](#recover-a-dispatch-or-hand-it-back) after checking the executor, jobs and pending messages. Keeps the ticket open and preserves the session and worktree. |
 | `ding review 57 a1b2c3d pass --body-file review.md` | Reviewer | Posts the review comment and a commit status on the full PR HEAD, using `[merge] review_check`. Use `changes` for a failed review. |
 | `ding review --ticket 42 pass\|changes --body-file verdict.md` | Verifier | Posts a verdict on a run stage of ticket #42 and tells its executor. See [Stage verdicts](#stage-verdicts). |
