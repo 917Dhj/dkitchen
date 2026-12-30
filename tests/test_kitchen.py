@@ -4684,6 +4684,89 @@ def test_single_repo_kitchen_uses_one_repo_for_both(tmp_path):
     assert not settings(tmp_path, 'repo = "o/r"\ncode = "o/r"\n').split
 
 
+MULTI = 'repo = "me/kitchen"\ncode_repositories = ["me/kitchen", "org/code", "org/lib"]\n'
+
+
+@pytest.mark.parametrize("text", [
+    'code_repositories = ["org/code"]',
+    'repo = "me/kitchen"\ncode_repositories = "org/code"',
+    'repo = "me/kitchen"\ncode_repositories = []',
+    'repo = "me/kitchen"\ncode_repositories = ["org/code", "ORG/Code"]',
+    'repo = "me/kitchen"\ncode_repositories = ["../code"]',
+    'repo = "me/kitchen"\ncode = "org/code"\ncode_repositories = ["me/kitchen"]',
+])
+def test_multi_repo_invalid_declarations(tmp_path, text):
+    with pytest.raises(ValueError, match="code_repositories|omit code"):
+        settings(tmp_path, text)
+
+
+def test_multi_repo_board_and_ticket_identity_from_each_checkout(tmp_path, monkeypatch, capsys):
+    kitchen, code = split_pair(tmp_path, MULTI)
+    lib = checkout(tmp_path / "lib", "git@github.com:ORG/Lib.git")
+    worktree = tmp_path / "feature"
+    run_git(code, "worktree", "add", "-q", str(worktree), "-b", "feature")
+    monkeypatch.chdir(kitchen)
+    for path in (worktree, lib):
+        assert ding.main(["kitchen", "link", str(path)]) == 0
+    for path, name, root in ((worktree, "org/code", code), (lib, "org/lib", lib), (kitchen, "me/kitchen", None)):
+        monkeypatch.chdir(path)
+        active = config.load()
+        assert active.root == kitchen and ding.github_repository() == "me/kitchen"
+        assert (active.code_repo(), active.code_root) == (name, root)
+        assert [view.code_repo() for view in active.code_configs()] == ["me/kitchen", "org/code", "org/lib"]
+        assert set(ding.repository_roots()) == {kitchen, code, worktree, lib}
+        assert ding.main(["kitchen"]) == 0
+        out = capsys.readouterr().out
+        assert f"code repo: {name}\n" in out and str(code) in out and str(lib) in out
+
+
+@pytest.mark.parametrize("path, error", [("code", "not linked"), ("missing", "--cwd")])
+def test_multi_repo_rejects_unlinked_target_before_opening_child(tmp_path, monkeypatch, capsys, path, error):
+    kitchen, _ = split_pair(tmp_path, MULTI)
+    monkeypatch.chdir(kitchen)
+    monkeypatch.setattr(ding, "create_sub_issue", lambda *a, **kw: pytest.fail("must not open a child"))
+    assert ding.main(["new", "--parent", "41", "--cwd", str(tmp_path / path), "--name", "Run",
+                      "--message", "Brief"]) == 1
+    assert error in capsys.readouterr().err
+
+
+def test_multi_repo_changed_origin_excludes_stale_checkout_and_blocks_claim(tmp_path, monkeypatch, capsys):
+    kitchen, code, worktree = linked_pair(tmp_path, MULTI)
+    run_git(code, "remote", "set-url", "origin", "https://github.com/fork/code.git")
+    monkeypatch.chdir(kitchen)
+    assert config.load().for_code("org/code").code_root is None
+    assert ding.repository_roots() == [kitchen]
+    monkeypatch.chdir(worktree)
+    assert ding.main(["claim", "42"]) == 1
+    assert "origin has changed" in capsys.readouterr().err
+
+
+def test_multi_repo_rejects_wrong_clone_and_reassigned_link(tmp_path, monkeypatch, capsys):
+    kitchen, code = split_pair(tmp_path, MULTI)
+    monkeypatch.chdir(kitchen)
+    assert ding.main(["kitchen", "link", str(code)]) == 0
+    other = checkout(tmp_path / "other", "git@github.com:org/code.git")
+    with pytest.raises(ValueError, match="not this checkout"):
+        config.load(other)
+    separate = checkout(tmp_path / "separate", "git@github.com:other/kitchen.git")
+    (separate / config.FILE).write_text(MULTI.replace("me/kitchen", "other/kitchen"))
+    monkeypatch.chdir(separate)
+    assert ding.main(["kitchen", "link", str(code)]) == 1
+    assert "already has a kitchen" in capsys.readouterr().err
+    assert config.load(code).root == kitchen
+    (kitchen / config.FILE).write_text(MULTI.replace(', "org/code"', ''))
+    with pytest.raises(ValueError, match="no longer declares"):
+        config.load(code)
+
+
+def test_relink_after_moving_the_kitchen_checkout(tmp_path, monkeypatch):
+    kitchen, code, worktree = linked_pair(tmp_path)
+    moved = kitchen.rename(tmp_path / "moved")
+    monkeypatch.chdir(moved)
+    assert ding.main(["kitchen", "link", str(code)]) == 0
+    assert config.load(worktree).root == moved
+
+
 @pytest.mark.parametrize("url", ["git@github.com:org/code.git", "https://github.com/org/code", "https://github.com/org/code.git/",
                                  "ssh://git@github.com/org/code.git", "work-alias:org/code.git"])
 def test_remote_urls_name_their_repo(url):
@@ -4791,6 +4874,35 @@ def test_merge_reads_the_pr_from_the_code_repo(tmp_path, monkeypatch):
     gh_router(monkeypatch, [(("pr", "view"), (1, ""))], calls)
     assert orchestrate.merge(SimpleNamespace(pr=7, sha="abc"), loaded) == 1
     assert calls[0][:6] == ("gh", "pr", "view", "7", "--repo", "org/code")
+
+
+def test_multi_repo_explicit_member_retains_shared_review_and_merge_policy(tmp_path, capsys):
+    loaded = settings(tmp_path, SHARED + 'code_repositories = ["org/lib"]\n')
+    assert loaded.code_repo() == "org/code"
+    args = SimpleNamespace(repo="ORG/Lib", pr=7, sha="abc")
+    assert orchestrate.review(args, loaded) == 1
+    assert "org/lib is shared" in capsys.readouterr().err
+    assert orchestrate.merge(args, loaded) == 1
+    assert "the team merges PRs in org/lib" in capsys.readouterr().err
+
+
+def test_multi_repo_pr_from_external_worktree_records_link_on_kitchen_ticket(tmp_path, monkeypatch):
+    from dkitchen import inbox, outbound
+    _, _, worktree = linked_pair(tmp_path, MULTI)
+    monkeypatch.chdir(worktree)
+    draft = tmp_path / "body.md"
+    draft.write_text("Fix the loader.\n")
+    calls = []
+    gh_router(monkeypatch, [
+        (("--paginate", "me/kitchen/issues/42/comments"), "[]"),
+        (("repos/me/kitchen/issues/42",), json.dumps({"body": "Goal"})),
+        (("pr", "create", "--repo org/code"), "https://github.com/org/code/pull/45\n"),
+        (("issue", "comment", "42", "--repo me/kitchen"), "ok"),
+    ], calls)
+    monkeypatch.setattr(outbound, "pushed_branch", lambda: "fix-loader")
+    monkeypatch.setattr(inbox, "current_session", lambda environ=None: ("codex", "019a-thread"))
+    assert ding.main(["pr", "42", "--title", "Fix loader", "--body-file", str(draft)]) == 0
+    assert "PR: org/code#45" in calls[-1][-1]
 
 
 def shared_review(tmp_path, monkeypatch, comments=TICKET_WITH_PR):
@@ -5211,6 +5323,27 @@ def test_new_gives_a_codex_executor_its_kitchen_in_developer_instructions(tmp_pa
     assert f"read {kitchen / 'AGENTS.md'} before anything else" in start["developerInstructions"]
     assert "Tickets are issues in me/kitchen" in start["developerInstructions"]
     assert requests[2][1]["input"][0]["text"] == "Brief"
+
+
+def test_multi_repo_native_dispatch_and_unqualified_claim(tmp_path, monkeypatch):
+    from dkitchen import inbox
+    kitchen, _, worktree = linked_pair(tmp_path, MULTI)
+    monkeypatch.chdir(kitchen)
+    requests, posts = [], []
+    recorded_server(monkeypatch, requests)
+    monkeypatch.setattr(ding, "live_ticket_owners", lambda *a: [])
+    assert ding.main(["new", "--via", "native", "--issue", "42", "--cwd", str(worktree),
+                      "--name", "Run", "--message", "Brief", "--socket", "/s"]) == 0
+    start = requests[0][1]
+    assert start["cwd"] == str(worktree) and "org/code" in start["developerInstructions"]
+    assert "ding claim me/kitchen#42" in requests[2][1]["input"][0]["text"]
+    monkeypatch.chdir(worktree)
+    monkeypatch.setattr(inbox, "current_session", lambda: ("codex", "019a-thread"))
+    monkeypatch.setattr(ding, "dependency_note", lambda *a: None)
+    monkeypatch.setattr(ding, "post_owner", lambda repo, number, body: posts.append((repo, number)))
+    assert ding.main(["claim", "42"]) == 0
+    assert ding.main(["claim", "org/code#42"]) == 1
+    assert posts == [("me/kitchen", 42)]
 
 
 def test_new_refuses_an_executor_outside_the_code_repo(tmp_path, monkeypatch, capsys):

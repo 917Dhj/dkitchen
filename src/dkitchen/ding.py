@@ -363,17 +363,16 @@ def _repository_roots_and_config(*, load_outside_git: bool = False) -> tuple[lis
             return [cwd], config.load(root=cwd), None
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             return [cwd], None, exc
-    # A kitchen kept in its own repo works across two checkouts: its standing roles sit in the kitchen's, its
-    # executors in the code repo's worktrees. The board covers both, from either side.
+    # The board covers the same kitchen and linked code checkouts from each worktree.
     from dkitchen import config
 
     try:
         settings = config.load(root=top)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return roots, None, exc
-    if settings.split and settings.code_root is not None:
-        for other in (settings.root, settings.code_root):
-            if other.resolve() in roots:
+    if settings.code_repositories or (settings.split and settings.code_root is not None):
+        for other in (settings.root, *(view.code_root for view in settings.code_configs())):
+            if other is None or other.resolve() in roots:
                 continue
             try:
                 roots += [path for path in worktrees(other) if path not in roots]
@@ -3676,6 +3675,9 @@ def claim_task(args) -> int:
     if not match:
         raise ValueError("claim takes a ticket: 'NUMBER', '#NUMBER', OWNER/REPO#NUMBER, or the issue URL")
     repo, number = match[1], int(match[2])
+    if settings.code_repositories and repo.lower() != settings.kitchen_repo().lower():
+        raise ValueError(f"Tickets for this kitchen belong to {settings.kitchen_repo()}. "
+                         f"Check the ticket before claiming {repo}#{number}")
     with dispatch_lock(repo, number):
         row = dispatch_record(repo, number)
         # A terminal Worker can also have a native provider identity. A missing local
@@ -4086,7 +4088,7 @@ def main(argv=None) -> int:
     sub = commands.add_parser("kitchen", help="Show which kitchen this directory belongs to, or link one on this machine",
                               description="ding kitchen: print the kitchen this directory belongs to, its kitchen "
                                           "and code repos, and how it was found. ding kitchen link CODE_CHECKOUT: run "
-                                          "in a kitchen repo's checkout whose .dkitchen.toml sets code, to record on "
+                                          "in a kitchen checkout whose .dkitchen.toml sets code or code_repositories, to record on "
                                           "this machine where the kitchen and the code repo's checkout are, so "
                                           "`ding` run anywhere in the code repo or its worktrees finds the kitchen. "
                                           "The registry is $XDG_CONFIG_HOME/dkitchen/kitchens.toml "
@@ -4259,8 +4261,10 @@ def main(argv=None) -> int:
             if args.parent is None and (args.title is not None or args.replace and args.issue is None):
                 parser.error("--title goes with --parent, and --replace with --issue")
             from dkitchen import config
-            where = Path(args.cwd).expanduser().resolve() if args.cwd and Path(args.cwd).expanduser().is_dir() else None
-            settings = config.load(where)
+            where = Path(args.cwd).expanduser().resolve() if args.cwd else None
+            if args.cwd is not None and (where is None or not where.is_dir()):
+                raise ValueError("new validation: --cwd must name an existing directory.")
+            settings = config.dispatch_config(where)
             resolve_dispatch(args, settings)
             args.agy_model = (args.model if args.model is not None else settings.executor.agy_model).strip()
             args.agy_project = (args.project if args.project is not None else settings.executor.agy_project).strip()

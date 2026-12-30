@@ -62,6 +62,16 @@ def main_checkout(path: Path) -> Path:
     return common.parent if common.name == ".git" else common
 
 
+def same_checkout(left: Path, right: Path) -> bool:
+    """Compare working copies, including linked worktrees but excluding independent clones."""
+    if left.resolve() == right.resolve():
+        return True
+    try:
+        return main_checkout(left).resolve() == main_checkout(right).resolve()
+    except ValueError:
+        return False
+
+
 def entries(path: Path | None = None) -> dict[str, Entry]:
     path = path or registry_path()
     if not path.exists():
@@ -74,25 +84,38 @@ def entries(path: Path | None = None) -> dict[str, Entry]:
     if set(data) - {"kitchens"} or not isinstance(table, dict):
         raise ValueError(f"{path}: holds only a [kitchens.\"owner/name\"] table per code repo")
     found = {}
+    seen = set()
     for repo, values in table.items():
         if (not REPO.fullmatch(repo) or not isinstance(values, dict) or set(values) != {"kitchen", "code"}
                 or not all(isinstance(value, str) and os.path.isabs(value) for value in values.values())):
             raise ValueError(f"{path}: [kitchens.\"{repo}\"] must be a code repo owner/name holding absolute "
                              "paths kitchen and code; run `ding kitchen link` again to rewrite it")
+        if repo.lower() in seen:
+            raise ValueError(f"{path}: multiple kitchen links for {repo}")
+        seen.add(repo.lower())
         found[repo] = Entry(kitchen=Path(values["kitchen"]), code=Path(values["code"]))
     return found
 
 
-def lookup(root: Path, path: Path | None = None) -> tuple[str, Entry] | None:
+def lookup(root: Path, path: Path | None = None, *, known: dict[str, Entry] | None = None) -> tuple[str, Entry] | None:
     """The code repo whose checkout holds root and its registered kitchen, or None.
 
     Costs nothing on a machine without a registry, so single-repo kitchens run no extra git command."""
-    path = path or registry_path()
-    if not path.exists():
+    if known is None:
+        known = entries(path)
+    if not known:
         return None
-    known = entries(path)
-    repo = origin(root) if known else None
-    return (repo, known[repo]) if repo in known else None
+    repo = origin(root)
+    for name, entry in known.items():
+        if repo and name.lower() == repo.lower():
+            return name, entry
+    # A changed origin must not turn a claim from a linked worktree into a ticket on another project.
+    checkout = main_checkout(root) if (root / ".git").is_file() else root
+    for name, entry in known.items():
+        if checkout.resolve() == entry.code.resolve():
+            raise ValueError(f"{checkout} was linked as {name} but its origin has changed. "
+                             "Check the remote and run `ding kitchen link` again")
+    return None
 
 
 def write(found: dict[str, Entry], path: Path | None = None) -> None:
@@ -118,6 +141,10 @@ def show(settings, here: Path) -> int:
             print(f"{label}: unknown ({exc})")
     if settings.split:
         print(f"code checkout: {settings.code_root or 'not linked on this machine; run `ding kitchen link`'}")
+    if settings.code_repositories:
+        for view in settings.code_configs():
+            checkout = view.code_root if view.split else view.root
+            print(f"  {view.code_repo()}  {checkout or 'not linked on this machine; run `ding kitchen link`'}")
     print(f"shared: {'yes' if settings.shared else 'no'}")
     print("found: " + ("through " + str(registry_path()) if settings.root != here else "in this checkout"))
     return 0
@@ -125,20 +152,30 @@ def show(settings, here: Path) -> int:
 
 def link(settings, code_path: str, here: Path) -> int:
     """Register this kitchen checkout for its code repo, whose checkout is at code_path, on this machine."""
-    from dkitchen import config
+    from dkitchen import config, ding
 
     if settings.root != here or not (here / config.FILE).exists():
         raise ValueError(f"run `ding kitchen link` in the kitchen repo's checkout, beside its {config.FILE}")
-    if not settings.split:
-        raise ValueError(f"{config.FILE} names no separate code repo; set code = \"owner/name\" (and repo) first")
+    targets = [view.code for view in settings.code_configs() if view.split]
+    if not targets:
+        raise ValueError(f"{config.FILE} names no separate code repo; set code or code_repositories (and repo) first")
     code = main_checkout(Path(code_path).expanduser().resolve())
+    if same_checkout(here, code):
+        raise ValueError("The kitchen checkout cannot be linked as a separate code repository")
     found = origin(code)
-    if found != settings.code:
-        raise ValueError(f"{code} is a checkout of {found or 'no GitHub origin'}, not {settings.code}")
-    known = entries()
-    known[settings.code] = Entry(kitchen=here, code=code)
-    write(known)
-    print(f"linked {settings.code}: kitchen {here}, code {code} ({registry_path()})")
+    target = next((name for name in targets if found and name.lower() == found.lower()), None)
+    if target is None:
+        raise ValueError(f"{code} is a checkout of {found or 'no GitHub origin'}, not {', '.join(targets)}")
+    with ding.writer(registry_path().with_suffix(".lock"), blocking=True):
+        known = entries()
+        prior = next((name for name in known if name.lower() == target.lower()), None)
+        if prior:
+            entry = known.pop(prior)
+            if (entry.kitchen / config.FILE).exists() and not same_checkout(entry.kitchen, here):
+                raise ValueError(f"{target} already has a kitchen at {entry.kitchen}. Check {registry_path()}")
+        known[target] = Entry(kitchen=here, code=code)
+        write(known)
+    print(f"linked {target}: kitchen {here}, code {code} ({registry_path()})")
     return 0
 
 
@@ -164,6 +201,6 @@ def code_checkout(settings, where: Path | None = None) -> Path:
     if not settings.split:
         return settings.root
     root = config.repository_root(where)
-    if origin(root) != settings.code:
+    if (origin(root) or "").lower() != settings.code.lower():
         raise ValueError(f"{root} is not a checkout of the code repo {settings.code}; run this in one of its worktrees")
     return root

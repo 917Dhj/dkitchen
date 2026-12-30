@@ -5348,22 +5348,27 @@ def test_native_caller_ignores_another_sessions_standing_bot(dispatch_bot, monke
     assert "Claude Code session" in capsys.readouterr().err and not f.launches
 
 
-def test_auto_uses_split_kitchen_role_and_code_worktree(dispatch_bot, monkeypatch):
+@pytest.mark.parametrize("mapping", ['code = "example/code"', 'code_repositories = ["example/code"]'])
+def test_auto_uses_split_kitchen_role_and_code_worktree(dispatch_bot, monkeypatch, mapping):
     from dkitchen import kitchens
 
     f = dispatch_bot
     kitchen = f.cwd / "kitchen"
     kitchen.mkdir()
     (kitchen / ".dkitchen.toml").write_text(
-        'repo = "example/project"\ncode = "example/code"\n[executor]\ndefault = "claude"\n')
+        f'repo = "example/project"\n{mapping}\n[executor]\ndefault = "claude"\n')
     kitchens.write({"example/code": kitchens.Entry(kitchen=kitchen, code=f.cwd)})
     monkeypatch.setattr(kitchens, "origin", lambda path: "example/code" if path == f.cwd else None)
+    monkeypatch.setattr(kitchens, "main_checkout", lambda path: f.cwd)
     monkeypatch.chdir(kitchen)
     assert ding.main(f.argv) == 0
     assert [agent for agent, _ in f.launches] == ["claude"]
     row = f.intent()
     assert row["repo"] == f.repo and row["cwd"] == str(f.cwd)
     assert str(kitchen / "AGENTS.md") in row["brief"]
+    monkeypatch.chdir(f.cwd)
+    assert f.claim() == 0
+    assert len(f.comments) == 1
 
 
 @pytest.mark.parametrize("marker", ["ORCA_AGENT_SESSION_ID", "ORCA_STRUCTURED_SESSION", "ORCA_TERMINAL_HANDLE"])
