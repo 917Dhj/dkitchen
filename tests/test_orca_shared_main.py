@@ -46,13 +46,14 @@ def checkout(tmp_path, monkeypatch):
         return {"run_id": "run", "task_id": f"task{n}", "dispatch_id": f"dispatch{n}", "session_id": f"handle{n}",
                 "chat_id": f"chat{n}", "mode": "structured", "process_id": f"process{n}", "request_id": f"request{n}"}
 
-    def show(row, deadline):
+    def show(row, deadline, *, runtime_id):
+        assert runtime_id == f.runtime
         done = any(m["from_handle"] == row["session_id"] for m in f.done)
         return {"dispatch": {"status": "completed" if done else "dispatched", "capabilityRevokedAt": None},
                 "worker": {"stage": "settled", "state": "succeeded"} if done else {"stage": "input_accepted", "state": "ready"},
                 "projection": {"dispatchId": row["dispatch_id"], "taskId": row["task_id"], "runId": "run",
                                "outcome": "succeeded", "stage": {"activity": "done"}, "evidence": {"liveStatus": "fresh"}},
-                "observation": {"status": "live"}}
+                "observation": {"status": "live"}}, runtime_id
 
     def post(repo, n, body):
         assert repo == f.repo and n not in f.owners

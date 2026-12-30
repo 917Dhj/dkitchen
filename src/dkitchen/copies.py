@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -677,6 +678,40 @@ def _orca_close_blocker(repo: str, number: int, status: ding.TicketOwnerStatus) 
     return None
 
 
+def _suggest_worktree_cleanup(repo: str, number: int, entry: dict, registered: list[dict],
+                              owners: tuple[orca.ExecutorStatus, ...]) -> None:
+    path = Path(entry["path"])
+    if (not path.is_dir() or protected(path) or path.resolve() != path or Path.cwd().is_relative_to(path)
+            or not str(path).isprintable()):
+        return
+    for other in registered:
+        if other is not entry:
+            root = Path(other["path"]).resolve()
+            if root.is_relative_to(path) or path.is_relative_to(root):
+                return
+    released = None
+    for chat in owners:
+        if chat.cwd == str(path):
+            if chat.worktree_missing or chat.shared_main or chat.thread_id != entry.get("recorded_by"):
+                return
+            released = repo, number, chat.thread_id
+    if orca.protects_copy(path, released=released):
+        return
+    trees = ding.worktrees(path)
+    if path not in trees[1:] or not str(trees[0]).isprintable():
+        return
+    # git worktree remove can silently delete ignored files.
+    check = subprocess.run(["git", "--no-optional-locks", "-C", str(path), "status", "--porcelain",
+                            "--ignored", "--untracked-files=normal"], capture_output=True, timeout=60, check=False)
+    if check.returncode or check.stdout:
+        return
+    scan = live_pids_using(path)
+    if scan.live_pids or scan.unreadable_count:
+        return
+    print("Once the commits are saved elsewhere and no processes need this worktree, you can run")
+    print("  " + shlex.join(["git", "-C", str(trees[0]), "worktree", "remove", str(path)]))
+
+
 def close(args, settings: Config) -> int:
     repo = settings.kitchen_repo()
     ticket = f"{repo}#{args.ticket}"
@@ -693,7 +728,8 @@ def close(args, settings: Config) -> int:
                     row = ding.dispatch_record(repo, args.ticket)
                     if not row or ding.outstanding_messages(row):
                         return fail(f"cannot close {ticket}: unresolved Worker messages")
-                if (manual or chat.worktree_missing) and orca.executor_status(repo, args.ticket, chat.thread_id) != chat:
+                if ((manual or chat.worktree_missing or chat.receipt_runtime)
+                        and orca.executor_status(repo, args.ticket, chat.thread_id) != chat):
                     return fail(f"cannot close {ticket}: Orca Worker changed during verification")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         return fail(f"could not verify owners for {ticket}: {exc}")
@@ -712,9 +748,6 @@ def close(args, settings: Config) -> int:
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"ding: keeping sessions and copies for {ticket}: {exc}", file=sys.stderr)
             return 0
-    if owner_status.orca_owners:
-        print(f"keep all sessions and registered copies for {ticket} (Orca executor)")
-        return 0
     unverified_reason: str | None = None
     if owner_status.codex_unreachable:
         if owner_status.probe_errors:
@@ -722,10 +755,13 @@ def close(args, settings: Config) -> int:
             unverified_reason = f"could not verify Codex owners (failed sockets: {failed})"
         else:
             unverified_reason = "could not check Codex owners (App Server unreachable)"
-    working_ids = {owner["id"] for owner in owner_status.working}
-    if not args.dry_run:
-        archive_agy_owners(repo, args.ticket, owners=owner_status.owners, skip=working_ids)
-    archive_codex_owners(owner_status.idle_codex, dry_run=args.dry_run)
+    if owner_status.orca_owners:
+        print(f"keep all sessions and registered copies for {ticket} (Orca executor)")
+    else:
+        working_ids = {owner["id"] for owner in owner_status.working}
+        if not args.dry_run:
+            archive_agy_owners(repo, args.ticket, owners=owner_status.owners, skip=working_ids)
+        archive_codex_owners(owner_status.idle_codex, dry_run=args.dry_run)
     scratch_pair: tuple[Path, Path] | None = None
     scratch_invalid = False
     scratch_refs: tuple[str, ...] = ()
@@ -749,6 +785,16 @@ def close(args, settings: Config) -> int:
     registered_paths = set()
     for entry in (entry for entry in registered if entry["ticket"] == ticket):
         registered_paths.add(str(Path(entry["path"]).resolve()) if Path(entry["path"]).exists() else entry["path"])
+        if owner_status.orca_owners:
+            path = entry["path"]
+            print(f"kept registration for {entry['kind']} {path if path.isprintable() else repr(path)}")
+            if (not args.dry_run and entry["kind"] == "worktree"
+                    and not retention.unreadable and not retention.until_matches):
+                try:
+                    _suggest_worktree_cleanup(repo, args.ticket, entry, registered, owner_status.orca_owners)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    print(f"ding: could not check worktree for cleanup: {exc}", file=sys.stderr)
+            continue
         blockers = _copy_working_owners(entry, owner_status.working)
         if blockers:
             named = ", ".join(_format_owner(owner) for owner in blockers)

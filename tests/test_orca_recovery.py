@@ -18,7 +18,7 @@ def recovered_worker(tmp_path, monkeypatch, request):
     tmp_path.mkdir()
     f = SimpleNamespace(
         repo="example/project", ticket=42, cwd=tmp_path, runtime="epoch_old",
-        calls=[], sends=[], messages=[], comments=[], issue={"state": "open", "body": ""}, panes="", errors={},
+        calls=[], sends=[], messages=[], comments=[], issue={"state": "open", "body": ""}, panes="", intermediate={}, errors={},
     )
     f.intent = ding.dispatch_path(f.repo, f.ticket)
     (tmp_path / ".dkitchen.toml").write_text(f'repo = "{f.repo}"\n', encoding="utf-8")
@@ -90,7 +90,7 @@ def recovered_worker(tmp_path, monkeypatch, request):
         elif command == "worker-show":
             assert "--full" in argv
             dispatch = argv[argv.index("--dispatch") + 1]
-            result = {"ctx_old": f.old, "ctx_new": f.new}.get(dispatch)
+            result = {"ctx_old": f.old, "ctx_new": f.new, **f.intermediate}.get(dispatch)
         elif command == "show" and argv[1] == "worktree":
             assert f"path:{tmp_path}" in argv
             result = {"worktree": f.worktree}
@@ -393,6 +393,205 @@ def test_recover_refuses_missing_or_conflicting_proof(recovered_worker, record, 
     assert f.calls.count("worker-start") == 1 and f.sends == ["dispatch:ctx_old"] and len(f.comments) == 1
 
 
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}, {"restart": False, "main": True}], indirect=True)
+def test_finished_before_restart_can_hand_back_without_rebinding(recovered_worker, capsys):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    original, intent = json.loads(f.address.read_bytes()), f.intent.read_bytes()
+    f.runtime = "epoch_new"
+    capsys.readouterr()
+    assert ding.main(["status", "--issue", "42"]) == 0
+    assert json.loads(capsys.readouterr().out)["type"] == "done"
+    assert ding.main(["read", f.thread]) == 0
+    assert capsys.readouterr().out.strip() == "Verified result."
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    assert json.loads(f.address.read_bytes()) == dict(original, released=True)
+    assert f.intent.read_bytes() == intent and f.sends == ["dispatch:ctx_old"]
+    f.messages.pop()
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("case", ["worker_epoch", "endpoint", "worktree", "other_task", "runtime_changed"])
+def test_finished_before_restart_requires_original_identity_and_stable_lookup(recovered_worker, monkeypatch, case):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    f.runtime = "epoch_new"
+    if case == "worker_epoch":
+        f.old["worker"]["runtimeEpoch"] = f.runtime
+    elif case == "endpoint":
+        f.old["terminalResource"]["endpointId"] = f.runtime
+    elif case == "worktree":
+        f.worktree["instanceId"] = "replacement"
+    elif case == "other_task":
+        f.messages[-1]["payload"] = f.messages[-1]["payload"].replace("task_old", "other_task")
+    else:
+        run = subprocess.run
+
+        def restart_at_inbox(argv, **kwargs):
+            if argv[:3] == ["orca", "orchestration", "inbox"]:
+                f.runtime = "another_" + f.runtime
+            return run(argv, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", restart_at_inbox)
+    before = f.address.read_bytes()
+    assert orca.executor_status(f.repo, f.ticket, f.thread).state == "unknown"
+    assert ding.main(["read", f.thread]) == 1
+    assert ding.main(["release", "42"]) == 1
+    assert f.address.read_bytes() == before
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+def test_restart_does_not_reactivate_an_open_dispatch(recovered_worker):
+    f = recovered_worker
+    f.runtime = "epoch_new"
+    with pytest.raises(ValueError):
+        ding.executor_route(f.thread)
+    assert ding.main(["send", f.thread, "--from", "Verifier", "Do not send"]) == 1
+    assert ding.main(["release", "42"]) == 1
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False, "read": 0}], indirect=True)
+def test_finished_before_restart_can_check_pending_delivery(recovered_worker):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    f.runtime = "epoch_new"
+    assert ding.main(["release", "42"]) == 1
+    message = f.messages[0]
+    message["read"] = 1
+    assert ding.main(["delivery", message["thread_id"]]) == 0
+    assert ding.main(["release", "42"]) == 0
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+def add_intermediate(f):
+    middle = deepcopy(f.new)
+    middle["dispatch"].update(id="ctx_mid", taskId="task_mid", task_id="task_mid",
+                              status="completed", followedBy="ctx_new", completedAt="then")
+    middle["worker"].update(dispatchId="ctx_mid", state="succeeded", stage="settled")
+    middle["projection"].update(dispatchId="ctx_mid", taskId="task_mid", outcome="succeeded")
+    middle["projection"]["resource"].update(state="transferred")
+    middle["handedOnTo"] = "ctx_new"
+    f.new["dispatch"]["followUpOf"] = "ctx_mid"
+    for shown in (f.old, middle, f.new):
+        shown["terminalResource"]["priorOwnerDispatchIds"] = ["ctx_old", "ctx_mid"]
+    f.intermediate["ctx_mid"] = middle
+    return middle
+
+
+def test_recover_verifies_every_dispatch_and_only_confirms_the_tail(recovered_worker, capsys):
+    f = recovered_worker
+    add_intermediate(f)
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    before = f.address.read_bytes()
+    assert ding.main(["recover", "42"]) == 0
+    preview = capsys.readouterr().out
+    assert "ctx_mid" in preview and "--dispatch ctx_new" in preview
+    assert ding.main(["recover", "42", "--dispatch", "ctx_mid"]) == 1
+    assert f.address.read_bytes() == before
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    address = json.loads(f.address.read_bytes())
+    assert [r["dispatch_id"] for r in address["previous_dispatches"]] == ["ctx_old", "ctx_mid"]
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+def test_recover_after_success_in_the_same_runtime(recovered_worker):
+    f = recovered_worker
+    f.runtime = "epoch_old"
+    f.new["worker"]["runtimeEpoch"] = f.runtime
+    for shown in (f.old, f.new):
+        shown["terminalResource"]["endpointId"] = f.runtime
+    f.old["dispatch"]["status"] = "completed"
+    f.old["worker"]["state"] = "succeeded"
+    f.old["projection"]["outcome"] = "succeeded"
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    assert ding.executor_route(f.thread)["dispatch_id"] == "ctx_new"
+
+
+@pytest.mark.parametrize("case", ["skip", "cycle", "task", "resource", "process", "outcome", "active", "run"])
+def test_recover_refuses_conflicting_middle_dispatch(recovered_worker, case):
+    f = recovered_worker
+    middle = add_intermediate(f)
+    if case == "skip":
+        f.new["dispatch"]["followUpOf"] = "ctx_old"
+    elif case == "cycle":
+        middle["dispatch"]["followUpOf"] = "ctx_mid"
+    elif case == "task":
+        middle["dispatch"]["taskId"] = middle["projection"]["taskId"] = "task_new"
+    elif case == "resource":
+        middle["terminalResource"]["id"] = "different"
+    elif case == "process":
+        middle["dispatch"]["processIncarnation"] = "structured:other"
+    elif case == "outcome":
+        middle["projection"]["outcome"] = "failed"
+    elif case == "active":
+        middle["dispatch"]["status"] = "dispatched"
+    else:
+        middle["dispatch"]["runId"] = "another_run"
+    before = f.address.read_bytes()
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
+    assert f.address.read_bytes() == before
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+def test_recover_explains_how_to_continue_an_interrupted_worker(recovered_worker, capsys):
+    f = recovered_worker
+    f.runtime = "epoch_new"
+    f.old["dispatch"]["status"] = "failed"
+    f.old["worker"].update(state="failed", stage="settled")
+    f.old["projection"]["outcome"] = "failed"
+    assert ding.main(["recover", "42"]) == 1
+    error = capsys.readouterr().err
+    assert "same Worker Chat" in error and "ding recover 42" in error
+    f.old["terminalResource"]["ownerDispatchId"] = "other"
+    assert ding.main(["recover", "42"]) == 1
+    assert "same Worker Chat" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False, "read": 0}], indirect=True)
+def test_delivery_in_original_runtime_is_independent_of_worker_completion(recovered_worker):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages[0]["read"] = 1
+    assert ding.main(["delivery", f.messages[0]["thread_id"]]) == 0
+    assert ding.main(["release", "42"]) == 1
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+def test_recovery_can_extend_a_confirmed_chain_after_another_restart(recovered_worker):
+    f = recovered_worker
+    middle = add_intermediate(f)
+    tail = f.new
+    f.new = middle
+    for row in (f.old, middle):
+        row["terminalResource"].update(priorOwnerDispatchIds=["ctx_old"], ownerDispatchId="ctx_mid")
+        row["projection"]["resource"].update(ownerDispatchId="ctx_mid")
+        row["handedOnTo"] = row["dispatch"]["followedBy"] = "ctx_mid" if row is f.old else None
+    middle["projection"]["resource"]["state"] = "owned"
+    middle["projection"]["stage"]["activity"] = "done"
+    f.messages.append(worker_done(f, successor=True))
+    assert ding.main(["recover", "42", "--dispatch", "ctx_mid"]) == 0
+    f.new = tail
+    middle["terminalResource"] = deepcopy(tail["terminalResource"])
+    middle["projection"]["resource"].update(ownerDispatchId="ctx_new", state="transferred")
+    middle["handedOnTo"] = middle["dispatch"]["followedBy"] = "ctx_new"
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    f.runtime = "epoch_later"
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+
+
 def missing_checkout(f):
     f.cwd.rename(f.cwd.parent / "saved")
     settle_worker(f)
@@ -480,7 +679,9 @@ def test_missing_checkout_refuses_unverified_completion(recovered_worker, monkey
         entry, = copies.entries()
         monkeypatch.setattr(copies, "entries", lambda: [dict(entry, recorded_by="someone_else")])
     elif case == "unreachable":
-        f.runtime = "another_runtime"
+        def unreachable(**kwargs):
+            raise ValueError("Orca runtime unavailable")
+        monkeypatch.setattr(orca, "local_status", unreachable)
     before = f.address.read_bytes()
     assert ding.main(["recover", "42"]) == 1
     assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
@@ -496,6 +697,17 @@ def test_missing_main_checkout_stays_blocked(recovered_worker):
     assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
     assert ding.main(["release", "42"]) == 1
     assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+def test_missing_checkout_after_restart_needs_no_follow_up(recovered_worker):
+    f = recovered_worker
+    missing_checkout(f)
+    f.runtime = "another_runtime"
+    status = orca.executor_status(f.repo, f.ticket, f.thread)
+    assert status.worktree_missing and status.state == "done"
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
 
 
 @pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)

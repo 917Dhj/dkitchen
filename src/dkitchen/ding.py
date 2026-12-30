@@ -2310,7 +2310,7 @@ def _dispatch_with_current_route(original: dict, address: dict) -> dict:
             or any(history[0][key] != original.get(key) for key in orca.ROUTE_FIELDS)
             or not all(orca._identifier(address.get(key)) for key in orca.ROUTE_FIELDS)
             or any(len({entry[key] for entry in [*history, address]}) != len(history) + 1
-                   for key in orca.ROUTE_FIELDS)):
+                   for key in ("task_id", "dispatch_id"))):
         raise ValueError("Invalid Orca Worker recovery history")
     effective = dict(original, **{key: address[key] for key in orca.ROUTE_FIELDS + orca.RECOVERY_FIELDS})
     if not same_executor(effective, address):
@@ -2737,12 +2737,21 @@ def confirm_dispatch(binding: dict, receipt: dict) -> None:
 def worker_receipt_address(binding: dict) -> dict:
     thread = binding.get("thread_id")
     current = orca._executor_record(orca.executor_path(thread)) if thread else None
-    if not current or "previous_dispatches" not in current or current.get("runtime_id") == binding.get("runtime_id"):
+    if not current or current.get("mode") != "structured":
         return binding
-    verified, _ = orca.verified_claim(thread)
+    try:
+        verified, status = orca.verified_claim(thread)
+    except orca.ExecutorError:
+        # The original runtime can still confirm delivery when the completion report is missing.
+        if current == binding:
+            return binding
+        raise
     if current != verified:
         raise ValueError("Orca Worker changed during delivery lookup")
-    history = current["previous_dispatches"]
+    runtime = status.receipt_runtime or current["runtime_id"]
+    if current == binding:
+        return dict(binding, runtime_id=runtime)
+    history = current.get("previous_dispatches", [])
     for index, route in enumerate(history):
         if route["dispatch_id"] != binding.get("dispatch_id"):
             continue
@@ -2754,7 +2763,7 @@ def worker_receipt_address(binding: dict) -> dict:
             for key in orca.RECOVERY_FIELDS:
                 del previous[key]
         if previous == binding:
-            return dict(binding, runtime_id=current["runtime_id"])
+            return dict(binding, runtime_id=runtime)
     raise ValueError("Orca receipt does not match a verified previous Dispatch")
 
 
@@ -3657,15 +3666,14 @@ def recover_executor(repo: str, number: int, dispatch: str | None) -> int:
             return 0
         if binding.get("worktree_missing"):
             raise ValueError("This Worker was recovered for handback only")
-        if runtime == binding["runtime_id"]:
-            raise ValueError("Orca runtime has not changed")
         candidate = orca_worker.recover(binding, runtime, deadline=time.monotonic() + 10, worktree_missing=missing)
         successor = candidate["dispatch_id"]
         if missing:
             print("The registered worktree is missing. Recovery is for handback only.")
         if dispatch is None:
-            print(f"{repo}#{number}: {binding['dispatch_id']} ({binding['task_id']}) -> "
-                  f"{successor} ({candidate['task_id']}). No changes made.")
+            routes = candidate["previous_dispatches"][len(binding.get("previous_dispatches", [])):]
+            chain = " -> ".join(f"{r['dispatch_id']} ({r['task_id']})" for r in [*routes, candidate])
+            print(f"{repo}#{number}: {chain}. No changes made.")
             print(f"Confirm the follow-up belongs to this ticket, then run ding recover {number} --dispatch {successor}")
             return 0
         if dispatch != successor:
@@ -3673,7 +3681,7 @@ def recover_executor(repo: str, number: int, dispatch: str | None) -> int:
         if missing:
             orca.worker_worktree_missing(candidate)
         else:
-            orca._check_worktree(candidate)
+            orca._check_worktree(dict(candidate, runtime_id=runtime))
         if dispatch_record(repo, number) != row or orca._executor_record(path) != binding:
             raise ValueError("Orca Worker binding changed during recovery")
         save_dispatch(path, candidate)
@@ -4011,8 +4019,8 @@ def main(argv=None) -> int:
                                   "past [watch] overrun_factor x H")
             sub.epilog = ("Task command follows --, for example: launch NAME -- python task.py" if action == "launch" else
                           "Task command follows --, for example: run UUID --message TEXT --record exit.jsonl -- python task.py")
-    sub = commands.add_parser("recover", help="Verify a structured Orca Worker's direct follow-up after restart",
-                              description="Preview a direct Orca follow-up on the dispatch host. Check that it continues "
+    sub = commands.add_parser("recover", help="Verify a structured Orca Worker's latest follow-up",
+                              description="Preview the Orca follow-up chain on the dispatch host. Check that it continues "
                                           "the ticket before confirming its Dispatch ID. This keeps the Worker claimed.")
     sub.add_argument("ticket", type=int, metavar="N", help="Ticket number in this kitchen")
     sub.add_argument("--dispatch", metavar="ID", help="Confirm this exact successor. Omit to preview without changes.")
