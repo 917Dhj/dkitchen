@@ -121,18 +121,22 @@ def _lookup(dispatch_id: str, runtime: str, deadline: float) -> dict:
     return shown
 
 
-def _check_handoff(binding: dict, shown: dict, owner: dict) -> None:
+def _check_ownership(binding: dict, shown: dict, owner: dict) -> None:
     worker, projection = shown["worker"], _object(shown, "projection")
     options, resource = worker["startOptions"], shown["terminalResource"]
     agent = _provider(binding)
     _expect(_object(_object(options, "launch"), "effective"), agent=agent)
     if projection.get("provider") is not None:
         _expect(_object(projection, "provider"), id=agent)
-    prior = [entry["dispatch_id"] for entry in owner["previous_dispatches"]]
-    _expect(resource, id=owner["resource_id"], originDispatchId=prior[0], priorOwnerDispatchIds=prior,
+    prior = [entry["dispatch_id"] for entry in owner.get("previous_dispatches", [])]
+    resource_id = owner.get("resource_id", resource.get("id"))
+    if not orca._identifier(resource_id):
+        raise orca.ExecutorError("Missing Orca worker terminal resource")
+    origin = prior[0] if prior else owner["dispatch_id"]
+    _expect(resource, id=resource_id, originDispatchId=origin, priorOwnerDispatchIds=prior,
             releaseState="retained", releaseRequestedAt=None, releaseCompletedAt=None, releaseError=None)
     state = "owned" if binding["dispatch_id"] == owner["dispatch_id"] else "transferred"
-    _expect(_object(projection, "resource"), id=owner["resource_id"], ownerDispatchId=owner["dispatch_id"],
+    _expect(_object(projection, "resource"), id=resource_id, ownerDispatchId=owner["dispatch_id"],
             state=state, releaseState="retained")
     if "previous_dispatches" not in binding:
         return
@@ -172,8 +176,8 @@ def _check_worker(binding: dict, shown: dict, *, launching: bool = False, succes
     owner = successor or binding
     _expect(resource, ownershipState="owned", ownerDispatchId=owner["dispatch_id"], worktreeId=tree,
             terminalHandle=handle, endpointIncarnation=process, endpointId=owner["runtime_id"])
-    if "previous_dispatches" in owner:
-        _check_handoff(binding, shown, owner)
+    if "previous_dispatches" in owner or owner.get("worktree_missing"):
+        _check_ownership(binding, shown, owner)
 
 
 def _show(binding: dict, deadline: float, *, launching: bool = False) -> dict:
@@ -262,11 +266,14 @@ def _status(binding: dict, shown: dict, deadline: float) -> orca.ExecutorStatus:
             state, blocker = "done", None if binding["released"] else orca.HANDBACK_REQUIRED
     if binding["pending"]:
         blocker = "Orca dispatch pending reconciliation"
+    missing = binding.get("worktree_missing") is True
+    if missing and state != "done":
+        raise orca.ExecutorError("Missing worktree requires verified Worker completion")
     return orca.ExecutorStatus(binding["thread_id"], state, binding["name"], binding["cwd"], reply, blocker,
-                               shared_main=binding.get("shared_main") is True)
+                               shared_main=binding.get("shared_main") is True, worktree_missing=missing)
 
 
-def recover(binding: dict, runtime_id: str, *, deadline: float) -> dict:
+def recover(binding: dict, runtime_id: str, *, deadline: float, worktree_missing: bool = False) -> dict:
     _check_pins(binding)
     if binding["mode"] != "structured" or not orca._identifier(runtime_id) or runtime_id == binding["runtime_id"]:
         raise orca.ExecutorError("Expected a structured Worker on a previous Orca runtime")
@@ -281,10 +288,10 @@ def recover(binding: dict, runtime_id: str, *, deadline: float) -> dict:
         raise orca.ExecutorError("No Orca worker follow-up")
     previous = {key: binding[key] for key in orca.ROUTE_FIELDS}
     resource_id = binding.get("resource_id", _object(old, "terminalResource").get("id"))
-    if not orca._identifier(resource_id):
-        raise orca.ExecutorError("Missing Orca worker terminal resource")
     candidate = dict(binding, runtime_id=runtime_id, dispatch_id=next_id, resource_id=resource_id,
                      previous_dispatches=[*binding.get("previous_dispatches", []), previous])
+    if worktree_missing:
+        candidate["worktree_missing"] = True
     _check_worker(binding, old, successor=candidate)
     shown = _lookup(next_id, runtime_id, deadline)
     candidate["task_id"] = _object(shown, "dispatch").get("taskId")

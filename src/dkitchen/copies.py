@@ -670,8 +670,9 @@ def _orca_close_blocker(repo: str, number: int, status: ding.TicketOwnerStatus) 
             continue
         if not command or not Path(cwd).is_absolute():
             return "could not verify tmux pane"
-        path = Path(cwd).resolve()
-        if re.search(rf"issue{number}(?!\d)", name) or any(path.is_relative_to(root) for root in roots):
+        # Linux can append " (deleted)" to the cwd of a running process.
+        paths = {Path(cwd).resolve(), Path(cwd.removesuffix(" (deleted)")).resolve()}
+        if re.search(rf"issue{number}(?!\d)", name) or any(path.is_relative_to(root) for path in paths for root in roots):
             return "tmux job still running"
     return None
 
@@ -686,6 +687,9 @@ def close(args, settings: Config) -> int:
             owner_status = ding.inspect_ticket_owners(repo, args.ticket, args.socket, owners=owners)
             if owner_status.orca_owners and (reason := _orca_close_blocker(repo, args.ticket, owner_status)):
                 return fail(f"cannot close {ticket}: {reason}")
+            for chat in owner_status.orca_owners:
+                if chat.worktree_missing and orca.executor_status(repo, args.ticket, chat.thread_id) != chat:
+                    return fail(f"cannot close {ticket}: Orca Worker changed during verification")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         return fail(f"could not verify owners for {ticket}: {exc}")
     if args.dry_run:
