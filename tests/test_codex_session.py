@@ -5411,6 +5411,16 @@ def test_auto_does_not_fall_back_when_orca_is_unavailable(dispatch_bot, monkeypa
     assert not dispatch_bot.launches
 
 
+def assert_worker_wait_instructions(spec):
+    assert "keep waiting" in spec
+    assert all(gate in spec for gate in ("review", "approval", "decision", "CI", "long-running job"))
+    assert "end only this turn" in spec and "keep the Dispatch open" in spec
+    assert "Do not send `worker_done` while waiting" in spec and "Resume when notified" in spec
+    assert "Send `worker_done` exactly once" in spec
+    assert "`--outcome succeeded` only when the whole assignment is complete" in spec
+    assert "`--outcome failed` only when the assignment has ended in a definitive failure" in spec
+
+
 @pytest.mark.parametrize("executor", ["codex", "claude", "agy"])
 @pytest.mark.parametrize("mode", ["structured", "terminal"])
 @pytest.mark.parametrize("main", [False, True])
@@ -5426,6 +5436,7 @@ def test_orca_dispatch_shares_brief_only_with_verified_worker(orca_dispatch, mon
     assert ding.main(f.argv) == 0
     assert capsys.readouterr().out == "dispatch:ctx_1\n"
     assert f.launches[0][0] == executor and f.path.stat().st_mode & 0o777 == 0o600
+    assert_worker_wait_instructions(f.launches[0][1])
     assert f.claim("other") == 1
     assert not f.comments and "Write tests" not in capsys.readouterr().out
     assert f.claim() == 0
@@ -5505,6 +5516,7 @@ def test_auto_parent_opens_and_dispatches_only_the_child(dispatch_bot, monkeypat
     assert created == [(f.repo, 41, "Child", body)]
     assert f.intent()["name"] == "【#42】probe" and f.intent()["deps_open"] is None
     assert "ding claim example/project#42 --orca-worker" in f.launches[0][1]
+    assert_worker_wait_instructions(f.launches[0][1])
     assert not ding.dispatch_record(f.repo, 41)
     assert ding.main(args) == 1
     assert len(created) == len(f.launches) == 1
