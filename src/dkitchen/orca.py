@@ -173,7 +173,8 @@ def _executor_records() -> Iterator[dict]:
             yield record
 
 
-def protects_copy(path: Path, *, dispatch: dict | None = None) -> bool:
+def protects_copy(path: Path, *, dispatch: dict | None = None,
+                  released: tuple[str, int, str] | None = None) -> bool:
     """Protect reserved paths from copy cleanup and incompatible dispatches."""
     target = path.resolve()
     sharing = dispatch is not None and dispatch.get("shared_main") is True
@@ -193,6 +194,14 @@ def protects_copy(path: Path, *, dispatch: dict | None = None) -> bool:
         root = Path(cwd).resolve()
         shared = row.get("shared_main") is True and row.get("cwd") == cwd
         if root == target:
+            # Only a post-close hint can exclude the released owner's own two records.
+            if (released and not shared and cwd == str(target)
+                    and (row.get("repo"), row.get("ticket"), row.get("thread_id")) == released):
+                from dkitchen.ding import dispatch_path
+                repo, number, thread = released
+                if (binding == executor_path(thread) and row.get("released") is True and row.get("pending") is False
+                        or binding == dispatch_path(repo, number) and row.get("phase") == "claimed"):
+                    continue
             # A new ticket can use the same main checkout after an Orca
             # restart. Each Worker still verifies its own runtime on use.
             if sharing and shared and all(row.get(k) == dispatch[k] for k in ("host", "worktree_id", "instance_id")):

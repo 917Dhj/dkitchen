@@ -296,6 +296,8 @@ ding close 57 --dry-run                    # print the plan; change nothing
 
 **With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, all bound executors must be verified, done and explicitly released. A pending dispatch, an unresolved run, a live tmux job for the ticket or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place.
 
+Keep the worktree until `ding close` succeeds. The Orca close report lists every registered path. For a clean, exclusive linked worktree it can suggest a quoted `git worktree remove` command. Check that the commits are saved elsewhere, retention rules allow removal and no processes need the path before running it. The preview omits removal commands. Both paths use the same scratch approval manifest as native tickets.
+
 For a shared main checkout, `release` and `close` check the executor's own runs and look for tmux jobs whose session names contain `issue<N>` (such as `issue42`) or whose working directories fall under a path registered to that ticket. An unrelated job in the same main checkout can keep running.
 
 Closing another ticket preserves copies that overlap a locally bound linked worktree. A shared main checkout protects its own root and parent directories. A linked worktree or scratch folder beneath it follows its own ticket's cleanup rules.
