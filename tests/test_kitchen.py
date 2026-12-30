@@ -9008,8 +9008,11 @@ def orca_cli_identity(monkeypatch):
     responses = {command: {"ok": True, "result": result, "_meta": {"runtimeId": runtime_id}}
                  for command, result in results.items()}
     calls = []
+    run_local = subprocess.run
 
     def run(argv, **kwargs):
+        if argv[0] == "git":
+            return run_local(argv, **kwargs)
         assert argv[0] == "orca" and argv[-3:] == ["--environment", "local", "--json"]
         assert kwargs["timeout"] > 0 and kwargs["check"]
         assert kwargs["stderr"] == subprocess.DEVNULL
@@ -9145,6 +9148,286 @@ def test_orca_identity_reports_only_safe_cli_errors(orca_cli_identity, monkeypat
         orca.current()
     assert "private CLI output" not in str(raised.value)
     assert not orca.available(orca.Binding(orca.local_host(), "fixture-bot", "chat-root"))
+
+
+@pytest.fixture
+def orca_home_kitchen(orca_cli_identity, tmp_path, monkeypatch, capsys):
+    from dkitchen import roles
+
+    root = tmp_path.resolve() / "kitchen"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / ".dkitchen.toml").write_text('repo = "org/kitchen"\n')
+    nested = root / "nested"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+    take = ["role", "take", "Designer", "--via", "orca-bot", "--bot", "fixture-bot"]
+    assert ding.main(take) == 0
+    capsys.readouterr()
+    owner = roles.assignment("Designer", config.load())
+    unrelated = tmp_path.resolve() / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    monkeypatch.setattr(watch, "gh", lambda *a: pytest.fail("unexpected GitHub request"))
+    return SimpleNamespace(root=root, owner=owner, unrelated=unrelated, take=take)
+
+
+def enqueue_home_mail(owner, key, text):
+    from dkitchen import orca
+
+    orca.enqueue({**owner.route, "sender": "peer", "client_message_id": key, "message": text})
+
+
+@pytest.mark.parametrize("in_repo", [False, True])
+def test_orca_home_watch_and_inbox_from_unrelated_directory(orca_home_kitchen, monkeypatch, capsys, in_repo):
+    from dkitchen import orca, roles
+
+    kitchen = orca_home_kitchen
+    owner = kitchen.owner
+    record = roles.holder(owner.role, owner.repo)
+    assert record["kitchen_root"] == str(kitchen.root)
+    if in_repo:
+        subprocess.run(["git", "init", "-q", str(kitchen.unrelated)], check=True)
+        (kitchen.unrelated / ".dkitchen.toml").write_text('repo = "other/project"\n')
+
+    def poll(settings, repo, since, labels_since, seen, skip, role, versions):
+        assert Path.cwd() == settings.root == kitchen.root
+        assert (repo, role) == (owner.repo, owner.role)
+        enqueue_home_mail(owner, "first", "Please review")
+        return []
+
+    monkeypatch.setattr(watch, "collect", poll)
+    monkeypatch.setattr(watch, "pr_wakes", lambda *a: ([], {}))
+    assert ding.main(["watch"]) == 0
+    assert capsys.readouterr().out == "ORCA_INBOX_READY\n"
+    assert Path.cwd() == kitchen.unrelated
+    assert orca.delivery(owner.repo, "first")["state"] == "queued"
+    assert ding.main(["inbox"]) == 0
+    claim = json.loads(capsys.readouterr().out)
+    batch = claim["batch_id"]
+    assert [(item["id"], item["text"]) for item in claim["messages"]] == [("first", "Please review")]
+    assert orca.delivery(owner.repo, "first")["state"] == "claimed"
+
+    enqueue_home_mail(owner, "second", "Next request")
+    assert ding.main(["inbox", "--resume", batch]) == 0
+    assert json.loads(capsys.readouterr().out) == claim
+    assert ding.main(["inbox", "--review", batch]) == 0
+    assert json.loads(capsys.readouterr().out) == {"state": "needs_review", "batch_id": batch}
+    assert ding.main(["inbox", "--review", batch]) == 1
+    assert ding.main(["inbox", "--ack", batch]) == 1
+    capsys.readouterr()
+    assert ding.main(["inbox", "--ack", batch, "--receipt", "receipt-123"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"state": "acknowledged", "batch_id": batch}
+    assert orca.delivery(owner.repo, "first")["state"] == "acknowledged"
+    assert orca.delivery(owner.repo, "second")["state"] == "queued"
+
+
+def test_orca_home_same_holder_take_upgrades_a_legacy_record(orca_home_kitchen, monkeypatch, capsys):
+    from dkitchen import roles
+
+    kitchen = orca_home_kitchen
+    owner = kitchen.owner
+    record = roles.holder(owner.role, owner.repo)
+    del record["kitchen_root"]
+    ding.append_jsonl(roles.registry(owner.repo), record)
+    enqueue_home_mail(owner, "legacy", "Queued before registration")
+    assert ding.main(["inbox"]) == 1
+    assert "ding role take" in capsys.readouterr().err
+
+    monkeypatch.chdir(kitchen.root)
+    assert ding.main(["watch", "--via", "orca-bot", "--for", "Designer",
+                      "--until-ready", "--generation", str(owner.generation)]) == 0
+    assert capsys.readouterr().out == "ORCA_INBOX_READY\n"
+    assert ding.main(["inbox", "--role", "Designer", "--claim"]) == 0
+    batch = json.loads(capsys.readouterr().out)["batch_id"]
+    assert ding.main(["inbox", "--resume", batch]) == 0
+    assert json.loads(capsys.readouterr().out)["batch_id"] == batch
+    assert ding.main(kitchen.take) == 0
+    capsys.readouterr()
+    updated = roles.holder(owner.role, owner.repo)
+    assert (updated["id"], updated["generation"]) == (record["id"], record["generation"])
+    assert updated["kitchen_root"] == str(kitchen.root)
+
+    monkeypatch.chdir(kitchen.unrelated)
+    assert ding.main(["inbox", "--ack", batch]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "acknowledged"
+    assert ding.main(["inbox"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"batch_id": None, "messages": []}
+
+
+@pytest.mark.parametrize("bad_record", [
+    {"kitchen_root": "relative"},
+    {"kitchen_root": None},
+    {"generation": True},
+    {"generation": "1"},
+    {"id": "orca-bot:bad-id"},
+    {"host": "wrong-host"},
+    {"bot_id": "wrong-bot"},
+    {"chat_id": "wrong-home"},
+    {"repo": None},
+])
+def test_orca_home_refuses_bad_registrations(orca_home_kitchen, bad_record, capsys):
+    from dkitchen import orca, roles
+
+    owner = orca_home_kitchen.owner
+    record = roles.holder(owner.role, owner.repo)
+    if "repo" in bad_record:
+        roles.registry(owner.repo).write_text("")
+    ding.append_jsonl(roles.registry(owner.repo), {**record, **bad_record})
+    enqueue_home_mail(owner, "pending", "Leave queued")
+    for action in ("watch", "inbox"):
+        assert ding.main([action]) == 1
+        assert "kitchen checkout" in capsys.readouterr().err
+    assert not watch.default_state(owner.repo, owner.role).exists()
+    assert orca.delivery(owner.repo, "pending")["state"] == "queued"
+
+
+@pytest.mark.parametrize("change", ["move", "symlink", "repo", "role"])
+def test_orca_home_refuses_a_moved_or_reconfigured_checkout(orca_home_kitchen, change, capsys):
+    from dkitchen import orca
+
+    kitchen = orca_home_kitchen
+    if change in {"move", "symlink"}:
+        new = kitchen.root.with_name("moved")
+        kitchen.root.rename(new)
+        if change == "symlink":
+            kitchen.root.symlink_to(new, target_is_directory=True)
+    else:
+        data = 'repo = "other/kitchen"\n' if change == "repo" else 'repo = "org/kitchen"\n[roles]\ndesigner = "Design"\n'
+        (kitchen.root / ".dkitchen.toml").write_text(data)
+    owner = kitchen.owner
+    enqueue_home_mail(owner, "pending", "Leave queued")
+    for action in ("watch", "inbox"):
+        assert ding.main([action]) == 1
+        assert "kitchen checkout" in capsys.readouterr().err
+    assert not watch.default_state(owner.repo, owner.role).exists()
+    assert orca.delivery(owner.repo, "pending")["state"] == "queued"
+
+
+@pytest.mark.parametrize("action", ["watch", "inbox"])
+@pytest.mark.parametrize("other_repo", ["org/kitchen", "other/kitchen"])
+def test_orca_home_rechecks_uniqueness_before_wake_or_claim(orca_home_kitchen, monkeypatch, capsys, action, other_repo):
+    from uuid import uuid4
+
+    from dkitchen import orca, roles
+
+    owner = orca_home_kitchen.owner
+    record = roles.holder(owner.role, owner.repo)
+
+    def add_assignment():
+        other = {**record, "repo": other_repo, "role": "Verifier", "id": orca.PREFIX + str(uuid4())}
+        roles.publish(other_repo, "Verifier", other, None, from_bot=False)
+        enqueue_home_mail(owner, "pending", "Keep queued")
+
+    if action == "watch":
+        def poll(*args, **kwargs):
+            add_assignment()
+            return []
+
+        monkeypatch.setattr(watch, "collect", poll)
+        monkeypatch.setattr(watch, "pr_wakes", lambda *a: ([], {}))
+    else:
+        verify = orca.verify_current
+
+        def verify_then_assign(binding):
+            verify(binding)
+            add_assignment()
+
+        monkeypatch.setattr(orca, "verify_current", verify_then_assign)
+
+    assert ding.main([action]) == 1
+    captured = capsys.readouterr()
+    assert "No unique standing role" in captured.err and captured.out == ""
+    assert orca.delivery(owner.repo, "pending")["state"] == "queued"
+
+
+def test_orca_home_refuses_multiple_current_roles(orca_home_kitchen, monkeypatch, capsys):
+    from dkitchen import orca, roles
+
+    kitchen = orca_home_kitchen
+    owner = kitchen.owner
+    monkeypatch.chdir(kitchen.root)
+    assert ding.main(["role", "take", "Verifier", *kitchen.take[3:]]) == 0
+    other = roles.assignment("Verifier", config.load())
+    capsys.readouterr()
+    enqueue_home_mail(owner, "designer", "Design request")
+    enqueue_home_mail(other, "verifier", "Verify request")
+    monkeypatch.chdir(kitchen.unrelated)
+    for action in ("watch", "inbox"):
+        assert ding.main([action]) == 1
+        assert "No unique standing role" in capsys.readouterr().err
+    assert orca.delivery(owner.repo, "designer")["state"] == "queued"
+    assert orca.delivery(owner.repo, "verifier")["state"] == "queued"
+
+    monkeypatch.chdir(kitchen.root)
+    assert ding.main(["inbox", "--role", "Verifier", "--claim"]) == 0
+    batch = json.loads(capsys.readouterr().out)["batch_id"]
+    assert ding.main(["inbox", "--ack", batch]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "acknowledged"
+
+
+@pytest.mark.parametrize("action", ["watch", "inbox"])
+def test_orca_home_command_is_fenced_by_role_handoff(orca_home_kitchen, monkeypatch, capsys, action):
+    from dkitchen import orca, roles
+
+    owner = orca_home_kitchen.owner
+    record = roles.holder(owner.role, owner.repo)
+    enqueue_home_mail(owner, "pending", "Leave queued")
+    verify_current = orca.verify_current
+
+    def handoff(binding):
+        verify_current(binding)
+        ding.append_jsonl(roles.registry(owner.repo), {**record, "generation": owner.generation + 2})
+
+    monkeypatch.setattr(orca, "verify_current", handoff)
+    assert ding.main([action]) == 1
+    captured = capsys.readouterr()
+    assert "changed hands" in captured.err and captured.out == ""
+    assert Path.cwd() == orca_home_kitchen.unrelated
+    assert not watch.default_state(owner.repo, owner.role).exists()
+    assert orca.delivery(owner.repo, "pending")["state"] == "queued"
+
+
+def test_orca_home_inbox_fences_batches_by_role_and_generation(orca_home_kitchen, capsys):
+    from dkitchen import orca
+
+    owner = orca_home_kitchen.owner
+    for role, generation in (("Verifier", owner.generation), (owner.role, owner.generation - 1)):
+        route = {"repo": owner.repo, "role": role, "generation": generation}
+        key = f"{role}-{generation}"
+        orca.enqueue({**route, "sender": "peer", "client_message_id": key, "message": "Different owner"})
+        batch = orca.claim(**route)["batch_id"]
+        before = orca.delivery(owner.repo, key)
+        for option in ("--resume", "--review", "--ack"):
+            assert ding.main(["inbox", option, batch]) == 1
+            assert capsys.readouterr().out == ""
+        assert orca.delivery(owner.repo, key) == before
+
+
+def test_orca_side_chat_cannot_enter_home_inbox_or_native_inbox(orca_home_kitchen, orca_cli_identity,
+                                                             monkeypatch, capsys):
+    from dkitchen import inbox, orca
+
+    owner = orca_home_kitchen.owner
+    enqueue_home_mail(owner, "pending", "Home only")
+    orca_cli_identity.home["self"] = False
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "native-session")
+    monkeypatch.setattr(inbox, "wait", lambda *a, **kw: pytest.fail("Orca side chat reached native inbox"))
+    for action in ("watch", "inbox"):
+        assert ding.main([action]) == 1
+        assert "owner Home Chat" in capsys.readouterr().err
+    assert orca.delivery(owner.repo, "pending")["state"] == "queued"
+
+
+@pytest.mark.parametrize("worker_terminal", [False, True])
+def test_plain_inbox_retains_native_provider_behavior(monkeypatch, capsys, worker_terminal):
+    from dkitchen import inbox
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "native-session")
+    if worker_terminal:
+        monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "terminal")
+    inbox.deliver("native-session", "native message", None)
+    assert ding.main(["inbox"]) == 0
+    assert "native message" in capsys.readouterr().out
 
 
 @pytest.fixture

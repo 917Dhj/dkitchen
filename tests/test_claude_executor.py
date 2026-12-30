@@ -87,15 +87,21 @@ def test_one_waiter_per_session(waiter, capsys):
     assert "already runs" in capsys.readouterr().err
 
 
+def wait_for_listener_info(session_id):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if recorded := inbox.listener(session_id):
+            return recorded
+        time.sleep(0.01)
+    pytest.fail("Listener did not publish its session metadata")
+
+
 def test_wait_blocks_until_a_message_arrives_and_records_itself(capsys):
     results = []
     worker = threading.Thread(target=lambda: results.append(
         inbox.wait(CLAUDE_ID, block=True, poll=0.02, environ={"CLAUDE_CODE_SESSION_ID": TRANSCRIPT_ID})))
     worker.start()
-    deadline = time.monotonic() + 5
-    while inbox.listener(CLAUDE_ID) is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    recorded = inbox.listener(CLAUDE_ID)
+    recorded = wait_for_listener_info(CLAUDE_ID)
     assert recorded["transcript_id"] == TRANSCRIPT_ID and recorded["pid"] == os.getpid()
     assert inbox.deliver(CLAUDE_ID, "wake up", "Orchestrator")["outcome"] == "inbox_queued"
     worker.join(5)
@@ -601,11 +607,7 @@ def test_agy_inbox_wait_read_status_info_and_bare_uuid(tmp_path, monkeypatch, ca
     worker = threading.Thread(target=lambda: results.append(
         inbox.wait(AGY_ID, block=True, poll=0.02, kind="agy")))
     worker.start()
-    deadline = time.monotonic() + 5
-    while inbox.listener(AGY_ID) is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-
-    recorded = inbox.listener(AGY_ID)
+    recorded = wait_for_listener_info(AGY_ID)
     assert recorded["kind"] == "agy" and recorded["app_data_dir"] == str(app_data)
     assert ding.resolve_target(AGY_ID, None, None) == f"agy:{AGY_ID}"
     assert ding.main(["read", f"agy:{AGY_ID}"]) == 0

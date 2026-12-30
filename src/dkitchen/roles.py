@@ -14,14 +14,16 @@ Records go to ``$XDG_STATE_HOME/ding/roles/OWNER-REPO.jsonl``, appended under a 
 from __future__ import annotations
 
 import hashlib
+import subprocess
 import sys
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from dkitchen import ding, inbox, orca
+from dkitchen import config as kitchen_config
+from dkitchen import ding, inbox, kitchens, orca
 from dkitchen.config import Config, state_root
 from dkitchen.watch import designer_roles, role_variants
 
@@ -33,6 +35,11 @@ def registry(repo: str) -> Path:
 def role_lock(repo: str, role: str):
     key = hashlib.sha256(f"{repo}\0{role}".encode()).hexdigest()
     return ding.writer(registry(repo).parent / "locks" / key, blocking=True)
+
+
+def _home_lock(binding: orca.Binding):
+    key = hashlib.sha256(f"{binding.host}\0{binding.bot_id}\0{binding.chat_id}".encode()).hexdigest()
+    return ding.writer(registry("_").parent / "locks" / f"home-{key}", blocking=True)
 
 
 def standing(config: Config) -> list[str]:
@@ -112,6 +119,7 @@ class Assignment:
     generation: int
     thread_id: str
     binding: orca.Binding | None = None
+    kitchen_root: str | None = None
 
     @property
     def route(self) -> dict:
@@ -122,12 +130,75 @@ class Assignment:
         if (not current or current.get("generation", 0) != self.generation
                 or address(self.role, current) != self.thread_id or bot_binding(current) != self.binding):
             raise ValueError(f"{self.role} changed hands; message not delivered")
+        if self.kitchen_root is not None and current.get("kitchen_root") != self.kitchen_root:
+            raise ValueError(f"{self.role} kitchen checkout changed")
+
+    @contextmanager
+    def guard_home(self):
+        if self.kitchen_root is None:
+            yield
+            return
+        with _home_lock(self.binding):
+            _home_registration(self.binding)
+            yield
 
     @contextmanager
     def locked(self):
-        with ding.writer(registry(self.repo), blocking=True):
+        with self.guard_home(), ding.writer(registry(self.repo), blocking=True):
             self.validate()
             yield
+
+
+@dataclass(frozen=True)
+class BotHome:
+    config: Config
+    owner: Assignment
+
+
+def _matches_home(record: dict, binding: orca.Binding) -> bool:
+    return (record.get("kind") == "orca-bot" and
+            (record.get("host"), record.get("bot_id"), record.get("chat_id"))
+            == (binding.host, binding.bot_id, binding.chat_id))
+
+
+def _home_registration(binding: orca.Binding) -> tuple[Path, dict]:
+    matches = [(path, record) for path in registry("_").parent.glob("*.jsonl") for record in _latest(path)
+               if _matches_home(record, binding)]
+    if len(matches) != 1:
+        raise ValueError("No unique standing role for this Orca Bot Home. Use an explicit command from the kitchen checkout")
+    return matches[0]
+
+
+def bot_home(binding: orca.Binding) -> BotHome:
+    path, record = _home_registration(binding)
+    repo, role, generation = record.get("repo"), record["role"], record.get("generation")
+    thread_id = record["id"]
+    invalid = "Invalid Orca Bot role registration. Use an explicit command from the kitchen checkout"
+    if (not repo or not kitchens.REPO.fullmatch(repo) or registry(repo) != path
+            or type(generation) is not int or generation < 1 or not thread_id.startswith(orca.PREFIX)):
+        raise ValueError(invalid)
+    try:
+        if ding.run_target(thread_id) != thread_id:
+            raise ValueError(invalid)
+    except ValueError:
+        raise ValueError(invalid) from None
+    saved_root = record.get("kitchen_root")
+    missing_root = ("Cannot verify the Orca Bot kitchen checkout. "
+                    "Run ding role take NAME --via orca-bot --bot ID from the kitchen checkout")
+    if not isinstance(saved_root, str) or not Path(saved_root).is_absolute():
+        raise ValueError(missing_root)
+    try:
+        root = Path(saved_root).resolve(strict=True)
+        if str(root) != saved_root or not root.is_dir():
+            raise ValueError(missing_root)
+        settings = kitchen_config.load(root)
+        actual_repo = settings.repo or kitchens.origin(settings.root)
+        if settings.root.resolve() != root or actual_repo != repo or canonical(role, settings) != role:
+            raise ValueError(missing_root)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise ValueError(missing_root) from None
+    owner = Assignment(repo, role, generation, thread_id, binding, saved_root)
+    return BotHome(replace(settings, root=root, repo=repo), owner)
 
 
 def assignment(name: str, config: Config) -> Assignment:
@@ -202,6 +273,26 @@ def bot_inbox(config: Config, role: str | None, ack: str | None, resume: str | N
         batch = next(value for value in (ack, resume, review) if value is not None)
         owner = current_assignment(repo, orca.batch_role(repo, batch))
     bot_owner(owner, generation)
+    return _read_bot_inbox(owner, ack, resume, review=review, receipt=receipt)
+
+
+def home_inbox(ack: str | None, resume: str | None, *, review: str | None, receipt: str | None) -> dict:
+    binding = orca.current()
+    if any(value is not None for value in (ack, resume, review)):
+        try:
+            local = kitchen_config.load()
+            local_repo = local.repo or kitchens.origin(local.root)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            pass
+        else:
+            if local_repo and any(_matches_home(record, binding) for record in holders(local_repo).values()):
+                return bot_inbox(local, None, ack, resume, review=review, receipt=receipt)
+    home = bot_home(binding)
+    return _read_bot_inbox(home.owner, ack, resume, review=review, receipt=receipt)
+
+
+def _read_bot_inbox(owner: Assignment, ack: str | None, resume: str | None, *,
+                    review: str | None, receipt: str | None) -> dict:
     orca.verify_current(owner.binding)
     with role_lock(owner.repo, owner.role), owner.locked():
         if review is not None:
@@ -244,11 +335,12 @@ def take(name: str, config: Config, *, bot: str | None = None) -> int:
 
         old = before["id"] if before and not same and before["kind"] in inbox.PREFIXES else None
         if binding:
-            record.update(asdict(binding))
+            record.update(asdict(binding), kitchen_root=str(config.root.resolve()))
         if old_bot and not same:
             from dkitchen import watch
             watch.recover_bot_mail(config, repo, role, generation)
-        publish(repo, role, record, old, from_bot=bool(old_bot and not binding))
+        with _home_lock(binding) if binding else nullcontext():
+            publish(repo, role, record, old, from_bot=bool(old_bot and not binding))
         if old_bot and not same:
             for key in orca.outstanding(repo, role, record["generation"])["review_ids"]:
                 print(f"Previous claim needs review. Check `ding delivery {key}` before resending.")
