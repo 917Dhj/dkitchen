@@ -218,7 +218,7 @@ def verify(binding: dict, *, caller: bool = False, timeout: float = 5) -> None:
         _expect(_object(result, "terminal"), handle=handle, executionHostId="local", worktreeId=binding["worktree_id"])
 
 
-def completion(pins: dict, messages: list[dict]) -> dict:
+def completion(pins: dict, messages: list[dict], *, outcome: str = "succeeded") -> dict:
     matches = []
     for message in messages:
         if (message.get("type") != "worker_done" or message.get("run_id") != pins["run_id"]
@@ -230,10 +230,10 @@ def completion(pins: dict, messages: list[dict]) -> dict:
             raise orca.ExecutorError("Malformed Orca worker_done")
         data = json.loads(payload, object_pairs_hook=orca._unique_fields)
         if isinstance(data, dict) and data.get("dispatchId") == pins["dispatch_id"]:
-            _expect(data, taskId=pins["task_id"], outcome="succeeded")
+            _expect(data, taskId=pins["task_id"], outcome=outcome)
             matches.append(message)
     if len(matches) != 1:
-        raise orca.ExecutorError("No unique successful Orca worker_done for this dispatch")
+        raise orca.ExecutorError("No unique matching Orca worker_done for this dispatch")
     return matches[0]
 
 
@@ -247,18 +247,19 @@ def _status(binding: dict, shown: dict, runtime: str, deadline: float) -> orca.E
     historical = runtime != binding["runtime_id"]
     if historical and (binding["mode"] != "structured" or binding["pending"]):
         raise orca.ExecutorError("Cannot verify an old Orca Worker on this runtime")
-    dispatch, worker = shown["dispatch"], shown["worker"]
+    dispatch = shown["dispatch"]
     projection = _object(shown, "projection")
     _expect(projection, dispatchId=binding["dispatch_id"], taskId=binding["task_id"], runId=binding["run_id"])
     state, blocker, reply = "working", "Orca executor still working", None
+    failed_receipt = None
     if dispatch.get("status") == "dispatched":
         _active(shown)
     else:
-        _expect(dispatch, status="completed")
-        _expect(worker, stage="settled", state="succeeded")
-        _expect(projection, outcome="succeeded")
-        # A worker may report success before finishing its last turn.
+        outcome = _settled_outcome(shown)
+        # A Worker can report either outcome before finishing its last turn.
         activity = _object(projection, "stage").get("activity")
+        if outcome == "failed" and activity not in ("working", "done", "unknown"):
+            raise orca.ExecutorError("Unrecognized failed Worker activity")
         if activity != "working":
             if shown["observation"]["status"] != "exited":
                 _expect(_object(projection, "stage"), activity="done")
@@ -267,29 +268,42 @@ def _status(binding: dict, shown: dict, runtime: str, deadline: float) -> orca.E
                 "orchestration", "inbox", "--run", binding["run_id"], "--limit", "1000", "--full",
                 runtime_id=runtime, timeout=_remaining(deadline),
             )
-            body = completion(binding, orca._rows(result, "messages")).get("body")
-            reply = body if isinstance(body, str) else None
-            state, blocker = "done", None if binding["released"] else orca.HANDBACK_REQUIRED
-    if historical and state != "done":
+            message = completion(binding, orca._rows(result, "messages"), outcome=outcome)
+            if outcome == "failed":
+                state, failed_receipt = "failed", message["id"]
+            else:
+                state = "done"
+                body = message.get("body")
+                reply = body if isinstance(body, str) else None
+            blocker = None if binding["released"] else orca.HANDBACK_REQUIRED
+    if binding["released"] and binding.get("failed_receipt") != failed_receipt:
+        raise orca.ExecutorError("Orca handback outcome changed")
+    if historical and state == "working":
         raise orca.ExecutorError("An earlier runtime requires verified Worker completion")
     if binding["pending"]:
         blocker = "Orca dispatch pending reconciliation"
     missing = binding.get("worktree_missing") is True
-    if missing and state != "done":
+    if missing and state == "working":
         raise orca.ExecutorError("Missing worktree requires verified Worker completion")
     return orca.ExecutorStatus(binding["thread_id"], state, binding["name"], binding["cwd"], reply, blocker,
                                shared_main=binding.get("shared_main") is True, worktree_missing=missing,
-                               receipt_runtime=runtime if historical else None)
+                               receipt_runtime=runtime if historical else None, failed_receipt=failed_receipt)
+
+
+def _settled_outcome(shown: dict) -> str:
+    outcome = {"completed": "succeeded", "failed": "failed"}.get(shown["dispatch"].get("status"))
+    if not outcome:
+        raise orca.ExecutorError("Orca Worker has not settled")
+    _expect(shown["worker"], state=outcome, stage="settled")
+    _expect(shown["projection"], outcome=outcome)
+    return outcome
 
 
 def _check_predecessor(binding: dict, shown: dict, owner: dict) -> None:
     _check_worker(binding, shown, successor=owner)
-    outcome = {"completed": "succeeded", "failed": "failed"}.get(shown["dispatch"].get("status"))
-    if not outcome:
-        raise orca.ExecutorError("Orca Worker predecessor has not settled")
-    _expect(shown["worker"], state=outcome, stage="settled")
+    _settled_outcome(shown)
     _expect(shown["projection"], dispatchId=binding["dispatch_id"], taskId=binding["task_id"],
-            runId=binding["run_id"], outcome=outcome)
+            runId=binding["run_id"])
 
 
 def recover(binding: dict, runtime_id: str, *, deadline: float, worktree_missing: bool = False) -> dict:
@@ -304,7 +318,7 @@ def recover(binding: dict, runtime_id: str, *, deadline: float, worktree_missing
         _check_worker(binding, old, historical=True)
         if dispatch.get("status") == "failed":
             raise orca.ExecutorError(
-                "No Orca follow-up. If the assignment is unfinished, continue it in the same Worker Chat "
+                "No Orca follow-up. Check ding status for failure handback or continue in the same Worker Chat "
                 f"in Orca, then run ding recover {binding['ticket']} again")
         raise orca.ExecutorError(f"No Orca follow-up. Check ding status --issue {binding['ticket']} before handback")
 
@@ -338,6 +352,6 @@ def recover(binding: dict, runtime_id: str, *, deadline: float, worktree_missing
         _check_predecessor(previous, receipt, candidate)
     _check_worker(candidate, shown)
     current = _status(candidate, shown, runtime_id, deadline)
-    if shown["dispatch"]["status"] != "dispatched" and current.state != "done":
+    if shown["dispatch"]["status"] != "dispatched" and current.state not in ("done", "failed"):
         raise orca.ExecutorError("Orca worker follow-up has not finished its last turn")
     return candidate

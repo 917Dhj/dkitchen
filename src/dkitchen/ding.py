@@ -3680,7 +3680,7 @@ def recover_executor(repo: str, number: int, dispatch: str | None) -> int:
         return 0
 
 
-def release_executor(repo: str, number: int) -> int:
+def release_executor(repo: str, number: int, *, failed: bool = False) -> int:
     """Record explicit operator handback. Keep the dispatch, session and worktree."""
     from dkitchen import copies
 
@@ -3694,6 +3694,8 @@ def release_executor(repo: str, number: int) -> int:
         if not same_executor(row, binding):
             raise ValueError("Orca executor no longer matches this dispatch")
         if binding.get("released") is True:
+            if failed != ("failed_receipt" in binding):
+                raise ValueError("Release outcome differs from the recorded handback")
             print(f"Orca executor already released for {repo}#{number}")
             return 0
         status = inspect_ticket_owners(repo, number, None)
@@ -3702,19 +3704,26 @@ def release_executor(repo: str, number: int) -> int:
         chat = status.orca_owners[0]
         if chat.blocker != orca.HANDBACK_REQUIRED:
             raise ValueError(chat.blocker or "Orca executor changed during handback")
+        if chat.state == "failed" and not failed:
+            raise ValueError(f"Worker failed. To acknowledge failure, run ding release {number} --failed")
+        if failed and (chat.state != "failed" or not chat.failed_receipt):
+            raise ValueError("--failed requires a verified failed Worker")
         ready = replace(status, orca_owners=(replace(chat, blocker=None),))
         if reason := copies._orca_close_blocker(repo, number, ready):
             raise ValueError(f"Cannot release Orca executor: {reason}")
         if outstanding := outstanding_messages(row):
             raise ValueError("Check pending Orca messages with ding delivery ID: " + ", ".join(sorted(outstanding)))
         current, checked = orca.verified_claim(thread)
-        if current != binding or checked != chat:
+        if current != binding or checked != chat or dispatch_record(repo, number) != row:
             raise ValueError("Orca executor changed during handback")
         released = dict(binding, released=True)
+        if failed:
+            released["failed_receipt"] = checked.failed_receipt
         if checked.worktree_missing:
             released["worktree_missing"] = True
         save_dispatch(path, released)
-        print(f"Released Orca executor for {repo}#{number}. Session and worktree records preserved.")
+        outcome = "failed " if failed else ""
+        print(f"Released {outcome}Orca executor for {repo}#{number}. Session and worktree records preserved.")
         return 0
 
 
@@ -4005,6 +4014,7 @@ def main(argv=None) -> int:
     sub.add_argument("--dispatch", metavar="ID", help="Confirm this exact successor. Omit to preview without changes.")
     sub = commands.add_parser("release", help="Record handback of an idle Orca executor after checking its jobs and messages")
     sub.add_argument("ticket", type=int, metavar="N", help="Ticket number in this kitchen")
+    sub.add_argument("--failed", action="store_true", help="Acknowledge a verified failed Worker without claiming success")
     sub = commands.add_parser("claim", help="Post this session's owner line on a ticket and print the next step",
                               description="The executor posts its owner marker with a status block. "
                                           "An Orca Worker must claim from the dispatched worktree.")
@@ -4523,7 +4533,7 @@ def main(argv=None) -> int:
         if args.action == "recover":
             return recover_executor(github_repository(), args.ticket, args.dispatch)
         if args.action == "release":
-            return release_executor(github_repository(), args.ticket)
+            return release_executor(github_repository(), args.ticket, failed=args.failed)
         if args.action == "claim":
             return claim_task(args)
         if args.action in {"own", "close"}:

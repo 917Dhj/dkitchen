@@ -176,12 +176,12 @@ def settle_worker(f):
     f.new["projection"].update(outcome="succeeded", stage={"activity": "done"})
 
 
-def worker_done(f, *, successor):
+def worker_done(f, *, successor, outcome=None):
     dispatch = (f.new if successor else f.old)["dispatch"]
     return {"id": f"done_{dispatch['id']}", "type": "worker_done", "run_id": dispatch["runId"],
             "to_handle": f"run:{dispatch['runId']}", "from_handle": dispatch["assigneeHandle"],
             "payload": json.dumps({"dispatchId": dispatch["id"], "taskId": dispatch["taskId"],
-                                   "outcome": "succeeded" if successor else "failed"}),
+                                   "outcome": outcome or ("succeeded" if successor else "failed")}),
             "body": "Verified result." if successor else "Paused before restart.", "read": 1}
 
 
@@ -772,3 +772,77 @@ def test_close_rechecks_the_missing_path_after_job_checks(recovered_worker, monk
     monkeypatch.setattr(subprocess, "run", recreate)
     assert ding.main(["close", "42", "--dry-run"]) == 1
     assert f.cwd.exists()
+
+
+def fail_worker(f):
+    f.new["dispatch"].update(status="failed", completedAt="now", capabilityRevokedAt="now")
+    f.new["worker"].update(state="failed", stage="settled")
+    f.new["projection"].update(outcome="failed", stage={"activity": "done"})
+    f.messages.append(worker_done(f, successor=True, outcome="failed"))
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}, {"main": True}], indirect=True)
+def test_failed_worker_requires_explicit_handback(recovered_worker, capsys):
+    f = recovered_worker
+    fail_worker(f)
+    if f.old is not f.new:
+        f.messages.append(worker_done(f, successor=False))
+        f.new["observation"]["status"] = "exited"
+        f.new["projection"]["stage"]["activity"] = "unknown"
+        assert ding.main(["release", "42", "--failed"]) == 1
+        assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    capsys.readouterr()
+    assert ding.main(["status", f.thread]) == 0
+    assert json.loads(capsys.readouterr().out)["type"] == "failed"
+    assert ding.main(["read", f.thread]) == 1
+    assert ding.main(["release", "42"]) == 1
+    assert "--failed" in capsys.readouterr().err
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    assert ding.main(["send", f.thread, "--from", "Verifier", "resume"]) == 1
+    assert ding.main(["release", "42", "--failed"]) == 0
+    saved = f.address.read_bytes()
+    assert json.loads(saved)["failed_receipt"] == "done_" + f.new["dispatch"]["id"]
+    assert ding.main(["release", "42", "--failed"]) == 0
+    assert saved == f.address.read_bytes()
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    assert f.sends == ["dispatch:ctx_old"] and len(f.comments) == 1
+    f.messages[1]["id"] = "changed"
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("case", ["open", "success", "working", "stale", "missing", "duplicate", "wrong", "job"])
+def test_failed_handback_refuses_unverified_or_busy_worker(recovered_worker, case):
+    f = recovered_worker
+    original = f.address.read_bytes()
+    if case == "success":
+        settle_worker(f)
+        f.messages.append(worker_done(f, successor=True))
+    elif case != "open":
+        fail_worker(f)
+        if case == "working":
+            f.new["projection"]["stage"]["activity"] = "working"
+        elif case == "stale":
+            f.new["projection"]["evidence"]["liveStatus"] = "stale"
+        elif case == "missing":
+            f.messages.pop()
+        elif case == "duplicate":
+            f.messages.append(f.messages[-1])
+        elif case == "wrong":
+            f.messages[-1] = worker_done(f, successor=True)
+        elif case == "job":
+            f.panes = f"issue42\t0\tpython\t{f.cwd}\n"
+    assert ding.main(["release", "42", "--failed"]) == 1
+    assert f.address.read_bytes() == original
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False, "read": 0}], indirect=True)
+def test_failure_after_restart_needs_original_delivery(recovered_worker):
+    f = recovered_worker
+    fail_worker(f)
+    f.runtime = "epoch_new"
+    assert ding.main(["release", "42", "--failed"]) == 1
+    f.messages[0]["read"] = 1
+    assert ding.main(["delivery", f.messages[0]["thread_id"]]) == 0
+    assert ding.main(["release", "42", "--failed"]) == 0
+    assert f.sends == ["dispatch:ctx_old"]
