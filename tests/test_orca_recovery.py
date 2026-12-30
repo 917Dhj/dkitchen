@@ -1,6 +1,7 @@
 import json
 import subprocess
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,9 +13,11 @@ from dkitchen import copies, ding, orca
 def recovered_worker(tmp_path, monkeypatch, request):
     settings = getattr(request, "param", {})
     main = settings.get("main", False)
+    tmp_path = tmp_path / "checkout"
+    tmp_path.mkdir()
     f = SimpleNamespace(
         repo="example/project", ticket=42, cwd=tmp_path, runtime="epoch_old",
-        calls=[], sends=[], messages=[], comments=[], issue={"state": "open", "body": ""},
+        calls=[], sends=[], messages=[], comments=[], issue={"state": "open", "body": ""}, panes="",
     )
     f.intent = ding.dispatch_path(f.repo, f.ticket)
     (tmp_path / ".dkitchen.toml").write_text(f'repo = "{f.repo}"\n', encoding="utf-8")
@@ -71,9 +74,9 @@ def recovered_worker(tmp_path, monkeypatch, request):
 
     def fake_run(argv, **kwargs):
         if argv == ["git", "rev-parse", "--show-toplevel"]:
-            return subprocess.CompletedProcess(argv, 0, str(tmp_path) + "\n")
+            return subprocess.CompletedProcess(argv, 0, str(Path.cwd()) + "\n")
         if argv[:2] == ["tmux", "list-panes"]:
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, 0, f.panes, "")
         assert argv[0] == "orca" and argv[-3:] == ["--environment", "local", "--json"], argv
         command = argv[2] if argv[1] in {"orchestration", "worktree"} else argv[1]
         f.calls.append(command)
@@ -140,6 +143,9 @@ def recovered_worker(tmp_path, monkeypatch, request):
     monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "coordinator")
 
     assert ding.main(["send", f.thread, "--from", "Verifier", "Before restart"]) == 0
+    if not settings.get("restart", True):
+        f.new = f.old
+        return f
     f.runtime = "epoch_new"
     f.old["dispatch"].update(status="failed", capabilityRevokedAt="then", completedAt="then", followedBy="ctx_new")
     f.old["worker"].update(state="failed", stage="settled")
@@ -377,3 +383,165 @@ def test_recover_refuses_missing_or_conflicting_proof(recovered_worker, record, 
     assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
     assert (f.address.read_bytes(), f.intent.read_bytes(), ding.sent_log().read_bytes(), copies.entries()) == before
     assert f.calls.count("worker-start") == 1 and f.sends == ["dispatch:ctx_old"] and len(f.comments) == 1
+
+
+def missing_checkout(f):
+    f.cwd.rename(f.cwd.parent / "saved")
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}, {"restart": True}], indirect=True)
+def test_completed_worker_without_checkout_can_only_hand_back(recovered_worker, capsys):
+    f = recovered_worker
+    intent, registered = f.intent.read_bytes(), copies.entries()
+    missing_checkout(f)
+    old = f.address.read_bytes()
+    confirm = ["recover", "42", "--dispatch", "ctx_new"]
+    if f.runtime == "epoch_new":
+        assert ding.main(["release", "42"]) == 1
+        assert ding.main(["recover", "42"]) == 0
+        assert "handback only" in capsys.readouterr().out
+        assert f.address.read_bytes() == old
+        assert ding.main(confirm) == 0
+        assert ding.main(confirm) == 0
+    assert ding.main(["read", f.thread]) == 0
+    assert "Verified result." in capsys.readouterr().out
+    assert ding.main(["status", "--issue", "42"]) == 0
+    assert json.loads(capsys.readouterr().out)["worktree_missing"] is True
+    with pytest.raises(orca.ExecutorError):
+        orca.executor_address(f.thread)
+    assert ding.main(["send", f.thread, "--from", "Verifier", "Do not send"]) == 1
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    assert ding.main(["release", "42"]) == 0
+    released = f.address.read_bytes()
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    assert "would close example/project#42" in capsys.readouterr().out
+    assert f.address.read_bytes() == released and f.intent.read_bytes() == intent
+    assert not f.cwd.exists() and copies.entries() == registered and orca.protects_copy(f.cwd)
+    assert f.sends == ["dispatch:ctx_old"] and f.calls.count("worker-start") == 1 and len(f.comments) == 1
+    f.messages.clear()
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+@pytest.mark.parametrize("recovered_worker", [{"read": 0}], indirect=True)
+def test_missing_checkout_keeps_message_and_job_checks(recovered_worker, monkeypatch):
+    f = recovered_worker
+    missing_checkout(f)
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    assert ding.main(["release", "42"]) == 1
+    f.messages[0]["read"] = 1
+    assert ding.main(["delivery", f.messages[0]["thread_id"]]) == 0
+    f.panes = f"training\t0\tpython\t{f.cwd} (deleted)\n"
+    assert ding.main(["release", "42"]) == 1
+    f.panes = ""
+    run = {"thread_id": f.thread, "cwd": str(f.cwd)}
+    with monkeypatch.context() as patch:
+        patch.setattr(ding, "registered_runs", lambda **kw: [run])
+        patch.setattr(ding, "run_state", lambda *args, **kw: "lost")
+        assert ding.main(["release", "42"]) == 1
+    assert ding.main(["release", "42"]) == 0
+    assert f.sends == ["dispatch:ctx_old"]
+    f.panes = f"training\t0\tpython\t{f.cwd} (deleted)\n"
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+@pytest.mark.parametrize("case", ["working", "finishing", "missing_done", "conflicting_done", "wrong_instance",
+                                  "dangling_link", "unregistered", "wrong_owner", "unreachable"])
+def test_missing_checkout_refuses_unverified_completion(recovered_worker, monkeypatch, case):
+    f = recovered_worker
+    active = deepcopy(f.new)
+    missing_checkout(f)
+    if case == "working":
+        f.new = active
+    elif case == "finishing":
+        f.new["projection"]["stage"]["activity"] = "working"
+    elif case == "missing_done":
+        f.messages.clear()
+    elif case == "conflicting_done":
+        f.messages.append(worker_done(f, successor=True))
+    elif case == "wrong_instance":
+        f.cwd.mkdir()
+        f.worktree["instanceId"] = "replacement"
+    elif case == "dangling_link":
+        f.cwd.symlink_to(f.cwd.parent / "absent")
+    elif case == "unregistered":
+        monkeypatch.setattr(copies, "entries", list)
+    elif case == "wrong_owner":
+        entry, = copies.entries()
+        monkeypatch.setattr(copies, "entries", lambda: [dict(entry, recorded_by="someone_else")])
+    elif case == "unreachable":
+        f.runtime = "another_runtime"
+    before = f.address.read_bytes()
+    assert ding.main(["recover", "42"]) == 1
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
+    assert ding.main(["release", "42"]) == 1
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    assert f.address.read_bytes() == before
+
+
+@pytest.mark.parametrize("recovered_worker", [{"main": True}], indirect=True)
+def test_missing_main_checkout_stays_blocked(recovered_worker):
+    f = recovered_worker
+    missing_checkout(f)
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
+    assert ding.main(["release", "42"]) == 1
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+def test_deleted_after_handback_still_requires_matching_completion(recovered_worker):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    assert ding.main(["release", "42"]) == 0
+    f.cwd.rename(f.cwd.parent / "saved")
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    f.old["projection"]["resource"]["ownerDispatchId"] = "ctx_elsewhere"
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+def test_path_reuse_cannot_reactivate_a_handback_only_worker(recovered_worker):
+    f = recovered_worker
+    missing_checkout(f)
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    f.cwd.mkdir()
+    assert ding.main(["release", "42"]) == 1
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    with pytest.raises(orca.ExecutorError):
+        orca.executor_address(f.thread)
+
+
+def test_path_reappears_during_confirmation(recovered_worker, monkeypatch):
+    f = recovered_worker
+    missing_checkout(f)
+    old = f.address.read_bytes()
+    metadata = orca._metadata
+
+    def replace_path(*args, **kwargs):
+        result = metadata(*args, **kwargs)
+        if args[:2] == ("orchestration", "inbox"):
+            f.cwd.mkdir()
+        return result
+
+    monkeypatch.setattr(orca, "_metadata", replace_path)
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
+    assert f.address.read_bytes() == old and f.cwd.exists()
+
+
+def test_close_rechecks_the_missing_path_after_job_checks(recovered_worker, monkeypatch):
+    f = recovered_worker
+    missing_checkout(f)
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    assert ding.main(["release", "42"]) == 0
+    run = subprocess.run
+
+    def recreate(argv, **kwargs):
+        if argv[:2] == ["tmux", "list-panes"]:
+            f.cwd.mkdir()
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recreate)
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    assert f.cwd.exists()
