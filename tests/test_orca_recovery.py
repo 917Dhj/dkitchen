@@ -1,0 +1,581 @@
+import json
+import subprocess
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from dkitchen import copies, ding, orca
+
+
+@pytest.fixture
+def recovered_worker(tmp_path, monkeypatch, request):
+    settings = getattr(request, "param", {})
+    main = settings.get("main", False)
+    f = SimpleNamespace(
+        repo="example/project", ticket=42, cwd=tmp_path, runtime="epoch_old",
+        calls=[], sends=[], messages=[], comments=[], issue={"state": "open", "body": ""}, intermediate={},
+    )
+    f.intent = ding.dispatch_path(f.repo, f.ticket)
+    (tmp_path / ".dkitchen.toml").write_text(f'repo = "{f.repo}"\n', encoding="utf-8")
+    tree_id = f"project::{tmp_path}"
+    chat, handle, run = "chat", "structworker_handle", "run"
+    process = f"structured:{chat}"
+    f.worktree = {
+        "id": tree_id, "repoId": "project", "path": str(tmp_path), "hostId": "local",
+        "isMainWorktree": main, "isBare": False, "isArchived": False, "instanceId": "instance",
+    }
+    effects = [
+        {"kind": "worktree", "id": tree_id, "action": "reused"},
+        {"kind": "terminal", "id": handle, "action": "created", "role": "agent", "sessionId": chat,
+         "surface": "background"},
+        {"kind": "dispatch_input", "id": handle, "role": "agent", "state": "accepted"},
+    ]
+    launch = {"requested": {"agent": "codex"}, "effective": {"agent": "codex"}}
+    start = {
+        "state": "ready", "stage": "input_accepted", "turnStart": "observed", "keptOpen": True,
+        "runId": run, "taskId": "task_old", "dispatchId": "ctx_old", "mode": {"mode": "structured"},
+        "mutation": {"requestId": "request_old", "replayed": False}, "launch": launch, "effects": effects,
+    }
+    f.old = {
+        "dispatch": {
+            "id": "ctx_old", "runId": run, "taskId": "task_old", "task_id": "task_old", "contractVersion": 1,
+            "assigneeHandle": handle, "processIncarnation": process, "status": "dispatched",
+            "hostScope": {"kind": "local", "hostId": "local"},
+            "dispatchedAt": "start", "capabilityRevokedAt": None, "completedAt": None,
+            "followUpOf": None, "followedBy": None,
+        },
+        "worker": {
+            "dispatchId": "ctx_old", "runtimeEpoch": f.runtime, "state": "ready", "stage": "input_accepted",
+            "worktreeId": tree_id, "agentTerminalHandle": handle, "effects": effects,
+            "startOptions": {
+                "mode": {"mode": "structured"}, "agent": "codex", "launch": launch,
+                "resolvedWorktreeId": tree_id, "worktree": f"path:{tmp_path}", "terminal": None,
+            },
+        },
+        "projection": {
+            "dispatchId": "ctx_old", "taskId": "task_old", "runId": run,
+            "stage": {"activity": "working"}, "evidence": {"liveStatus": "fresh"},
+            "resource": {"id": "resource", "state": "owned", "ownerDispatchId": "ctx_old",
+                         "releaseState": "retained", "terminalState": "retained"},
+        },
+        "terminalResource": {
+            "id": "resource", "ownershipState": "owned", "releaseState": "retained", "terminalHandle": handle,
+            "endpointIncarnation": process, "endpointId": f.runtime, "worktreeId": tree_id,
+            "originDispatchId": "ctx_old", "ownerDispatchId": "ctx_old", "priorOwnerDispatchIds": [],
+            "releaseRequestedAt": None, "releaseCompletedAt": None, "releaseError": None,
+        },
+        "handedOnTo": None, "observation": {"status": "live", "exactWorker": True, "addressable": True},
+    }
+    f.new = deepcopy(f.old)
+
+    def fake_run(argv, **kwargs):
+        if argv == ["git", "rev-parse", "--show-toplevel"]:
+            return subprocess.CompletedProcess(argv, 0, str(tmp_path) + "\n")
+        if argv[:2] == ["tmux", "list-panes"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        assert argv[0] == "orca" and argv[-3:] == ["--environment", "local", "--json"], argv
+        command = argv[2] if argv[1] in {"orchestration", "worktree"} else argv[1]
+        f.calls.append(command)
+        if command == "worker-start":
+            assert b"ding claim example/project#42 --orca-worker" in kwargs["input"]
+            result = start
+        elif command == "worker-show":
+            assert "--full" in argv
+            dispatch = argv[argv.index("--dispatch") + 1]
+            result = {"ctx_old": f.old, "ctx_new": f.new, **f.intermediate}.get(dispatch)
+        elif command == "show" and argv[1] == "worktree":
+            assert f"path:{tmp_path}" in argv
+            result = {"worktree": f.worktree}
+        elif command == "status":
+            result = {"target": {"kind": "local"},
+                      "caller": {"live": True, "orcaSessionId": f"orca_session_id:{chat}"},
+                      "runtime": {"runtimeId": f.runtime, "reachable": True}}
+        elif command == "send":
+            recipient = argv[argv.index("--to") + 1]
+            assert argv[argv.index("--delivery") + 1] == "immediate"
+            body = kwargs["input"].decode()
+            f.sends.append(recipient)
+            f.messages.append({
+                "type": "handoff", "run_id": run, "to_handle": recipient, "subject": "dkitchen",
+                "body": body, "id": f"msg_{len(f.sends)}", "read": settings.get("read", 1),
+                "thread_id": argv[argv.index("--thread-id") + 1],
+            })
+            result = {}
+        elif command == "inbox":
+            assert argv[argv.index("--run") + 1] == run and "--full" in argv
+            result = {"messages": f.messages}
+        else:
+            pytest.fail(f"unexpected Orca command {argv}")
+        data = {"ok": result is not None, "result": result, "_meta": {"runtimeId": f.runtime}}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data).encode())
+
+    def issue_json(argv):
+        assert argv == ["api", f"repos/{f.repo}/issues/{f.ticket}"]
+        return f.issue
+
+    def issue_comments(resource):
+        assert resource == f"repos/{f.repo}/issues/{f.ticket}/comments?per_page=100"
+        return f.comments.copy()
+
+    def post_owner(repo, ticket, body):
+        assert (repo, ticket) == (f.repo, f.ticket)
+        f.comments.append({"body": body})
+        return "fixture"
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(copies, "shared_main_checkout", lambda path: main)
+    monkeypatch.setattr(ding, "gh_json", issue_json)
+    monkeypatch.setattr(ding, "gh_records", issue_comments)
+    monkeypatch.setattr(ding, "post_owner", post_owner)
+    monkeypatch.setattr(ding, "app_server", lambda *args: pytest.fail("unexpected App Server call"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "coordinator")
+    assert ding.main(["new", "--via", "orca", "--executor", "codex", "--issue", "42",
+                      "--cwd", str(tmp_path), "--name", "Probe", "--message", "Original assignment"]) == 0
+    f.thread = json.loads(f.intent.read_bytes())["thread_id"]
+    f.address = orca.executor_path(f.thread)
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", chat)
+    assert ding.main(["claim", f"{f.repo}#42", "--orca-worker", f.thread]) == 0
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "coordinator")
+
+    assert ding.main(["send", f.thread, "--from", "Verifier", "Before restart"]) == 0
+    if not settings.get("restart", True):
+        f.new = f.old
+        return f
+    f.runtime = "epoch_new"
+    f.old["dispatch"].update(status="failed", capabilityRevokedAt="then", completedAt="then", followedBy="ctx_new")
+    f.old["worker"].update(state="failed", stage="settled")
+    f.old["projection"].update(outcome="failed", stage={"activity": "unknown"},
+                               evidence={"liveStatus": "unavailable"})
+    f.old["projection"]["resource"].update(state="transferred", ownerDispatchId="ctx_new", terminalState=None)
+    f.old["handedOnTo"] = "ctx_new"
+    f.new["dispatch"].update(id="ctx_new", taskId="task_new", task_id="task_new", followUpOf="ctx_old")
+    f.new["worker"].update(dispatchId="ctx_new", runtimeEpoch=f.runtime)
+    f.new["worker"]["startOptions"].update(
+        agent=None, launch={"requested": {"agent": None}, "effective": {"agent": "codex"}},
+        terminal=handle, worktree=f"id:{tree_id}",
+        mode={"mode": "terminal", "preferred": "structured", "reason": "reused_terminal"},
+    )
+    f.new["worker"]["effects"][1] = {"kind": "terminal", "id": handle, "action": "reused", "role": "agent"}
+    f.new["projection"].update(dispatchId="ctx_new", taskId="task_new", provider={"id": "codex"})
+    f.new["projection"]["resource"].update(ownerDispatchId="ctx_new")
+    for shown in (f.old, f.new):
+        shown["terminalResource"].update(endpointId=f.runtime, ownerDispatchId="ctx_new",
+                                         priorOwnerDispatchIds=["ctx_old"], retainedReason="user_requested")
+    return f
+
+
+def settle_worker(f):
+    f.new["dispatch"].update(status="completed", completedAt="now", capabilityRevokedAt="now")
+    f.new["worker"].update(state="succeeded", stage="settled")
+    f.new["projection"].update(outcome="succeeded", stage={"activity": "done"})
+
+
+def worker_done(f, *, successor):
+    dispatch = (f.new if successor else f.old)["dispatch"]
+    return {"id": f"done_{dispatch['id']}", "type": "worker_done", "run_id": dispatch["runId"],
+            "to_handle": f"run:{dispatch['runId']}", "from_handle": dispatch["assigneeHandle"],
+            "payload": json.dumps({"dispatchId": dispatch["id"], "taskId": dispatch["taskId"],
+                                   "outcome": "succeeded" if successor else "failed"}),
+            "body": "Verified result." if successor else "Paused before restart.", "read": 1}
+
+
+def test_recover_previews_and_rebinds_the_same_live_executor(recovered_worker, capsys):
+    f = recovered_worker
+    original_address, original_intent = f.address.read_bytes(), f.intent.read_bytes()
+    original_sent = ding.sent_log().read_bytes()
+    original_copies = copies.entries()
+    capsys.readouterr()
+    with pytest.raises(ValueError):
+        ding.executor_route(f.thread)
+    assert ding.main(["recover", "42"]) == 0
+    assert "ctx_new" in capsys.readouterr().out
+    assert f.address.read_bytes() == original_address and f.intent.read_bytes() == original_intent
+    assert ding.main(["recover", "42", "--dispatch", "ctx_other"]) == 1
+    assert f.address.read_bytes() == original_address and f.intent.read_bytes() == original_intent
+
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    rebound = f.address.read_bytes()
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    assert f.address.read_bytes() == rebound and f.intent.read_bytes() == original_intent
+    assert ding.sent_log().read_bytes() == original_sent and copies.entries() == original_copies
+    assert len(f.comments) == 1 and f.calls.count("worker-start") == 1
+    assert f.sends == ["dispatch:ctx_old"]
+
+    route = ding.executor_route(f.thread, f"{f.repo}#42")
+    assert (route["runtime_id"], route["task_id"], route["dispatch_id"]) == ("epoch_new", "task_new", "ctx_new")
+    old = json.loads(original_address)
+    for key in ("repo", "ticket", "thread_id", "worktree_id", "instance_id", "mode", "session_id", "chat_id",
+                "process_id", "run_id"):
+        assert route[key] == old[key]
+    assert orca.executor_status(f.repo, f.ticket, f.thread).state == "working"
+    assert ding.main(["release", "42"]) == 1
+    assert ding.main(["send", f.thread, "--from", "Verifier", "After restart"]) == 0
+    assert f.sends == ["dispatch:ctx_old", "dispatch:ctx_new"]
+    old_request = f.messages[0]["thread_id"]
+    capsys.readouterr()
+    assert ding.main(["delivery", old_request]) == 0
+    assert json.loads(capsys.readouterr().out)["message_id"] == f.messages[0]["id"]
+    assert f.sends == ["dispatch:ctx_old", "dispatch:ctx_new"]
+
+
+@pytest.mark.parametrize("recovered_worker", [{"main": False}, {"main": True}], indirect=True)
+def test_recover_requires_successful_completion_to_release(recovered_worker, capsys):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages += [worker_done(f, successor=False), worker_done(f, successor=True)]
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    assert "ding recover 42" in capsys.readouterr().err
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    f.messages.pop()
+    capsys.readouterr()
+    assert ding.main(["release", "42"]) == 1
+    assert ding.main(["read", f.thread]) == 1
+    assert json.loads(f.address.read_bytes())["released"] is False
+
+    f.messages.append(worker_done(f, successor=True))
+    f.new["projection"]["stage"]["activity"] = "working"
+    assert ding.main(["release", "42"]) == 1
+    f.new["projection"]["stage"]["activity"] = "done"
+    capsys.readouterr()
+    assert ding.main(["read", f.thread]) == 0
+    assert capsys.readouterr().out.strip() == "Verified result."
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    assert "would close example/project#42" in capsys.readouterr().out
+    assert json.loads(f.address.read_bytes())["released"] is True
+    assert orca.protects_copy(f.cwd)
+    assert f.sends == ["dispatch:ctx_old"] and len(f.comments) == 1
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_recover_retries_an_interrupted_confirmation(recovered_worker, monkeypatch, published):
+    f = recovered_worker
+    before, intent = f.address.read_bytes(), f.intent.read_bytes()
+    save = ding.save_dispatch
+    confirm = ["recover", "42", "--dispatch", "ctx_new"]
+
+    def interrupted(path, binding):
+        assert path == f.address
+        if published:
+            save(path, binding)
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ding, "save_dispatch", interrupted)
+        assert ding.main(confirm) == 1
+    assert (f.address.read_bytes() != before) is published
+    assert ding.main(confirm) == 0
+    address = json.loads(f.address.read_bytes())
+    assert address["dispatch_id"] == "ctx_new"
+    assert address["previous_dispatches"] == [
+        {"runtime_id": "epoch_old", "task_id": "task_old", "dispatch_id": "ctx_old"},
+    ]
+    assert f.intent.read_bytes() == intent and f.sends == ["dispatch:ctx_old"]
+
+
+def test_recovered_worker_needs_original_claim_and_live_lineage(recovered_worker):
+    f = recovered_worker
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    f.new["dispatch"]["followUpOf"] = "ctx_elsewhere"
+    assert orca.executor_status(f.repo, f.ticket, f.thread).state == "unknown"
+    f.new["dispatch"]["followUpOf"] = "ctx_old"
+    original = json.loads(f.intent.read_bytes())
+    ding.save_dispatch(f.intent, dict(original, task_id="another_task"))
+    assert orca.executor_status(f.repo, f.ticket, f.thread).state == "unknown"
+    assert ding.main(["send", f.thread, "--from", "Verifier", "Do not send"]) == 1
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+@pytest.mark.parametrize("recovered_worker", [{"read": 0}], indirect=True)
+def test_pending_handoff_uses_the_old_recipient_in_the_verified_run(recovered_worker, capsys):
+    f = recovered_worker
+    pending = f.messages[0]
+    client_id = pending["thread_id"]
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    assert ding.main(["release", "42"]) == 1
+    pending.update(read=1, to_handle="dispatch:ctx_new")
+    assert ding.main(["delivery", client_id]) == 1
+    pending["to_handle"] = "dispatch:ctx_old"
+    capsys.readouterr()
+    assert ding.main(["delivery", client_id]) == 0
+    assert json.loads(capsys.readouterr().out)["message_id"] == pending["id"]
+    assert ding.main(["release", "42"]) == 0
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+def test_recovery_rejects_unconfirmed_intermediate_owner(recovered_worker):
+    f = recovered_worker
+    for shown in (f.old, f.new):
+        shown["terminalResource"]["priorOwnerDispatchIds"] = ["ctx_old", "ctx_intermediate"]
+    before = f.address.read_bytes()
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
+    assert f.address.read_bytes() == before
+
+
+def test_recovered_worker_can_repeat_its_claim_without_a_second_owner(recovered_worker, monkeypatch, capsys):
+    f = recovered_worker
+    intent = f.intent.read_bytes()
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "chat")
+    capsys.readouterr()
+    assert ding.main(["claim", f"{f.repo}#42", "--orca-worker", f.thread]) == 0
+    assert "Original assignment" in capsys.readouterr().out
+    assert len(f.comments) == 1 and f.intent.read_bytes() == intent
+
+
+@pytest.mark.parametrize("field", ["pending", "released"])
+def test_non_writeable_claim_stays_unchanged(recovered_worker, field):
+    f = recovered_worker
+    ding.save_dispatch(f.address, dict(json.loads(f.address.read_bytes()), **{field: True}))
+    before = f.address.read_bytes()
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
+    assert f.address.read_bytes() == before
+
+
+def test_confirm_rechecks_the_resource_and_preserves_the_claim(recovered_worker):
+    f = recovered_worker
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    before = f.address.read_bytes()
+    f.new["terminalResource"]["id"] = f.new["projection"]["resource"]["id"] = "new_resource"
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
+    assert orca.executor_status(f.repo, f.ticket, f.thread).state == "unknown"
+    assert f.address.read_bytes() == before
+
+
+@pytest.mark.parametrize(("record", "section", "field", "value"), [
+    ("old", None, "handedOnTo", None),
+    ("old", "dispatch", "status", "dispatched"),
+    ("new", "dispatch", "followUpOf", "unrelated_dispatch"),
+    ("new", "dispatch", "runId", "unrelated_run"),
+    ("new", "dispatch", "assigneeHandle", "unrelated_handle"),
+    ("new", "dispatch", "processIncarnation", "structured:another_chat"),
+    ("new", "projection", "provider", {"id": "another_agent"}),
+    ("new", "worker", "runtimeEpoch", "epoch_old"),
+    ("new", "worker", "worktreeId", "unrelated_worktree"),
+    ("new", "terminalResource", "id", "different_resource"),
+    ("new", "terminalResource", "ownerDispatchId", "unrelated_dispatch"),
+    ("new", "terminalResource", "priorOwnerDispatchIds", []),
+    ("new", "terminalResource", "releaseState", "released"),
+    ("new", "terminalResource", "releaseState", "releasing"),
+    ("new", "terminalResource", "releaseRequestedAt", "now"),
+    ("new", "projection", "resource", {"state": "transferred", "ownerDispatchId": "ctx_other"}),
+    ("new", "observation", "exactWorker", False),
+    ("worktree", None, "instanceId", "replaced"),
+    ("issue", None, "state", "closed"),
+    ("issue", None, "body", "Orca executor: worker 00000000-0000-4000-8000-000000000042"),
+])
+def test_recover_refuses_missing_or_conflicting_proof(recovered_worker, record, section, field, value):
+    f = recovered_worker
+    target = getattr(f, record)
+    if section:
+        target = target[section]
+    target[field] = value
+    before = (f.address.read_bytes(), f.intent.read_bytes(), ding.sent_log().read_bytes(), copies.entries())
+    assert ding.main(["recover", "42"]) == 1
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
+    assert (f.address.read_bytes(), f.intent.read_bytes(), ding.sent_log().read_bytes(), copies.entries()) == before
+    assert f.calls.count("worker-start") == 1 and f.sends == ["dispatch:ctx_old"] and len(f.comments) == 1
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}, {"restart": False, "main": True}], indirect=True)
+def test_finished_before_restart_can_hand_back_without_rebinding(recovered_worker, capsys):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    original, intent = json.loads(f.address.read_bytes()), f.intent.read_bytes()
+    f.runtime = "epoch_new"
+    capsys.readouterr()
+    assert ding.main(["status", "--issue", "42"]) == 0
+    assert json.loads(capsys.readouterr().out)["type"] == "done"
+    assert ding.main(["read", f.thread]) == 0
+    assert capsys.readouterr().out.strip() == "Verified result."
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    assert json.loads(f.address.read_bytes()) == dict(original, released=True)
+    assert f.intent.read_bytes() == intent and f.sends == ["dispatch:ctx_old"]
+    f.messages.pop()
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("case", ["worker_epoch", "endpoint", "worktree", "other_task", "runtime_changed"])
+def test_finished_before_restart_requires_original_identity_and_stable_lookup(recovered_worker, monkeypatch, case):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    f.runtime = "epoch_new"
+    if case == "worker_epoch":
+        f.old["worker"]["runtimeEpoch"] = f.runtime
+    elif case == "endpoint":
+        f.old["terminalResource"]["endpointId"] = f.runtime
+    elif case == "worktree":
+        f.worktree["instanceId"] = "replacement"
+    elif case == "other_task":
+        f.messages[-1]["payload"] = f.messages[-1]["payload"].replace("task_old", "other_task")
+    else:
+        run = subprocess.run
+
+        def restart_at_inbox(argv, **kwargs):
+            if argv[:3] == ["orca", "orchestration", "inbox"]:
+                f.runtime = "another_" + f.runtime
+            return run(argv, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", restart_at_inbox)
+    before = f.address.read_bytes()
+    assert orca.executor_status(f.repo, f.ticket, f.thread).state == "unknown"
+    assert ding.main(["read", f.thread]) == 1
+    assert ding.main(["release", "42"]) == 1
+    assert f.address.read_bytes() == before
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+def test_restart_does_not_reactivate_an_open_dispatch(recovered_worker):
+    f = recovered_worker
+    f.runtime = "epoch_new"
+    with pytest.raises(ValueError):
+        ding.executor_route(f.thread)
+    assert ding.main(["send", f.thread, "--from", "Verifier", "Do not send"]) == 1
+    assert ding.main(["release", "42"]) == 1
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False, "read": 0}], indirect=True)
+def test_finished_before_restart_can_check_pending_delivery(recovered_worker):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    f.runtime = "epoch_new"
+    assert ding.main(["release", "42"]) == 1
+    message = f.messages[0]
+    message["read"] = 1
+    assert ding.main(["delivery", message["thread_id"]]) == 0
+    assert ding.main(["release", "42"]) == 0
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+def add_intermediate(f):
+    middle = deepcopy(f.new)
+    middle["dispatch"].update(id="ctx_mid", taskId="task_mid", task_id="task_mid",
+                              status="completed", followedBy="ctx_new", completedAt="then")
+    middle["worker"].update(dispatchId="ctx_mid", state="succeeded", stage="settled")
+    middle["projection"].update(dispatchId="ctx_mid", taskId="task_mid", outcome="succeeded")
+    middle["projection"]["resource"].update(state="transferred")
+    middle["handedOnTo"] = "ctx_new"
+    f.new["dispatch"]["followUpOf"] = "ctx_mid"
+    for shown in (f.old, middle, f.new):
+        shown["terminalResource"]["priorOwnerDispatchIds"] = ["ctx_old", "ctx_mid"]
+    f.intermediate["ctx_mid"] = middle
+    return middle
+
+
+def test_recover_verifies_every_dispatch_and_only_confirms_the_tail(recovered_worker, capsys):
+    f = recovered_worker
+    add_intermediate(f)
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    before = f.address.read_bytes()
+    assert ding.main(["recover", "42"]) == 0
+    preview = capsys.readouterr().out
+    assert "ctx_mid" in preview and "--dispatch ctx_new" in preview
+    assert ding.main(["recover", "42", "--dispatch", "ctx_mid"]) == 1
+    assert f.address.read_bytes() == before
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    address = json.loads(f.address.read_bytes())
+    assert [r["dispatch_id"] for r in address["previous_dispatches"]] == ["ctx_old", "ctx_mid"]
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+def test_recover_after_success_in_the_same_runtime(recovered_worker):
+    f = recovered_worker
+    f.runtime = "epoch_old"
+    f.new["worker"]["runtimeEpoch"] = f.runtime
+    for shown in (f.old, f.new):
+        shown["terminalResource"]["endpointId"] = f.runtime
+    f.old["dispatch"]["status"] = "completed"
+    f.old["worker"]["state"] = "succeeded"
+    f.old["projection"]["outcome"] = "succeeded"
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    assert ding.executor_route(f.thread)["dispatch_id"] == "ctx_new"
+
+
+@pytest.mark.parametrize("case", ["skip", "cycle", "task", "resource", "process", "outcome", "active", "run"])
+def test_recover_refuses_conflicting_middle_dispatch(recovered_worker, case):
+    f = recovered_worker
+    middle = add_intermediate(f)
+    if case == "skip":
+        f.new["dispatch"]["followUpOf"] = "ctx_old"
+    elif case == "cycle":
+        middle["dispatch"]["followUpOf"] = "ctx_mid"
+    elif case == "task":
+        middle["dispatch"]["taskId"] = middle["projection"]["taskId"] = "task_new"
+    elif case == "resource":
+        middle["terminalResource"]["id"] = "different"
+    elif case == "process":
+        middle["dispatch"]["processIncarnation"] = "structured:other"
+    elif case == "outcome":
+        middle["projection"]["outcome"] = "failed"
+    elif case == "active":
+        middle["dispatch"]["status"] = "dispatched"
+    else:
+        middle["dispatch"]["runId"] = "another_run"
+    before = f.address.read_bytes()
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 1
+    assert f.address.read_bytes() == before
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+def test_recover_explains_how_to_continue_an_interrupted_worker(recovered_worker, capsys):
+    f = recovered_worker
+    f.runtime = "epoch_new"
+    f.old["dispatch"]["status"] = "failed"
+    f.old["worker"].update(state="failed", stage="settled")
+    f.old["projection"]["outcome"] = "failed"
+    assert ding.main(["recover", "42"]) == 1
+    error = capsys.readouterr().err
+    assert "same Worker Chat" in error and "ding recover 42" in error
+    f.old["terminalResource"]["ownerDispatchId"] = "other"
+    assert ding.main(["recover", "42"]) == 1
+    assert "same Worker Chat" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False, "read": 0}], indirect=True)
+def test_delivery_in_original_runtime_is_independent_of_worker_completion(recovered_worker):
+    f = recovered_worker
+    settle_worker(f)
+    f.messages[0]["read"] = 1
+    assert ding.main(["delivery", f.messages[0]["thread_id"]]) == 0
+    assert ding.main(["release", "42"]) == 1
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+def test_recovery_can_extend_a_confirmed_chain_after_another_restart(recovered_worker):
+    f = recovered_worker
+    middle = add_intermediate(f)
+    tail = f.new
+    f.new = middle
+    for row in (f.old, middle):
+        row["terminalResource"].update(priorOwnerDispatchIds=["ctx_old"], ownerDispatchId="ctx_mid")
+        row["projection"]["resource"].update(ownerDispatchId="ctx_mid")
+        row["handedOnTo"] = row["dispatch"]["followedBy"] = "ctx_mid" if row is f.old else None
+    middle["projection"]["resource"]["state"] = "owned"
+    middle["projection"]["stage"]["activity"] = "done"
+    f.messages.append(worker_done(f, successor=True))
+    assert ding.main(["recover", "42", "--dispatch", "ctx_mid"]) == 0
+    f.new = tail
+    middle["terminalResource"] = deepcopy(tail["terminalResource"])
+    middle["projection"]["resource"].update(ownerDispatchId="ctx_new", state="transferred")
+    middle["handedOnTo"] = middle["dispatch"]["followedBy"] = "ctx_new"
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    f.runtime = "epoch_later"
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
