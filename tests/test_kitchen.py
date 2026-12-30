@@ -9227,6 +9227,43 @@ def test_orca_home_refuses_a_moved_or_reconfigured_checkout(orca_home_kitchen, c
     assert orca.delivery(owner.repo, "pending")["state"] == "queued"
 
 
+@pytest.mark.parametrize("action", ["watch", "inbox"])
+@pytest.mark.parametrize("other_repo", ["org/kitchen", "other/kitchen"])
+def test_orca_home_rechecks_uniqueness_before_wake_or_claim(orca_home_kitchen, monkeypatch, capsys, action, other_repo):
+    from uuid import uuid4
+
+    from dkitchen import orca, roles
+
+    owner = orca_home_kitchen.owner
+    record = roles.holder(owner.role, owner.repo)
+
+    def add_assignment():
+        other = {**record, "repo": other_repo, "role": "Verifier", "id": orca.PREFIX + str(uuid4())}
+        roles.publish(other_repo, "Verifier", other, None, from_bot=False)
+        enqueue_home_mail(owner, "pending", "Keep queued")
+
+    if action == "watch":
+        def poll(*args, **kwargs):
+            add_assignment()
+            return []
+
+        monkeypatch.setattr(watch, "collect", poll)
+        monkeypatch.setattr(watch, "pr_wakes", lambda *a: ([], {}))
+    else:
+        verify = orca.verify_current
+
+        def verify_then_assign(binding):
+            verify(binding)
+            add_assignment()
+
+        monkeypatch.setattr(orca, "verify_current", verify_then_assign)
+
+    assert ding.main([action]) == 1
+    captured = capsys.readouterr()
+    assert "No unique standing role" in captured.err and captured.out == ""
+    assert orca.delivery(owner.repo, "pending")["state"] == "queued"
+
+
 def test_orca_home_refuses_multiple_current_roles(orca_home_kitchen, monkeypatch, capsys):
     from dkitchen import orca, roles
 

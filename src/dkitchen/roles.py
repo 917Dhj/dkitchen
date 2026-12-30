@@ -37,6 +37,11 @@ def role_lock(repo: str, role: str):
     return ding.writer(registry(repo).parent / "locks" / key, blocking=True)
 
 
+def _home_lock(binding: orca.Binding):
+    key = hashlib.sha256(f"{binding.host}\0{binding.bot_id}\0{binding.chat_id}".encode()).hexdigest()
+    return ding.writer(registry("_").parent / "locks" / f"home-{key}", blocking=True)
+
+
 def standing(config: Config) -> list[str]:
     """The roles one session holds: the orchestrator, each designer line, and the verifier.
 
@@ -129,8 +134,17 @@ class Assignment:
             raise ValueError(f"{self.role} kitchen checkout changed")
 
     @contextmanager
+    def guard_home(self):
+        if self.kitchen_root is None:
+            yield
+            return
+        with _home_lock(self.binding):
+            _home_registration(self.binding)
+            yield
+
+    @contextmanager
     def locked(self):
-        with ding.writer(registry(self.repo), blocking=True):
+        with self.guard_home(), ding.writer(registry(self.repo), blocking=True):
             self.validate()
             yield
 
@@ -147,12 +161,16 @@ def _matches_home(record: dict, binding: orca.Binding) -> bool:
             == (binding.host, binding.bot_id, binding.chat_id))
 
 
-def bot_home(binding: orca.Binding) -> BotHome:
+def _home_registration(binding: orca.Binding) -> tuple[Path, dict]:
     matches = [(path, record) for path in registry("_").parent.glob("*.jsonl") for record in _latest(path)
                if _matches_home(record, binding)]
     if len(matches) != 1:
         raise ValueError("No unique standing role for this Orca Bot Home. Use an explicit command from the kitchen checkout")
-    path, record = matches[0]
+    return matches[0]
+
+
+def bot_home(binding: orca.Binding) -> BotHome:
+    path, record = _home_registration(binding)
     repo, role, generation = record.get("repo"), record["role"], record.get("generation")
     thread_id = record["id"]
     invalid = "Invalid Orca Bot role registration. Use an explicit command from the kitchen checkout"
@@ -321,7 +339,8 @@ def take(name: str, config: Config, *, bot: str | None = None) -> int:
         if old_bot and not same:
             from dkitchen import watch
             watch.recover_bot_mail(config, repo, role, generation)
-        publish(repo, role, record, old, from_bot=bool(old_bot and not binding))
+        with _home_lock(binding) if binding else nullcontext():
+            publish(repo, role, record, old, from_bot=bool(old_bot and not binding))
         if old_bot and not same:
             for key in orca.outstanding(repo, role, record["generation"])["review_ids"]:
                 print(f"Previous claim needs review. Check `ding delivery {key}` before resending.")

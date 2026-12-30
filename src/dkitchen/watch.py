@@ -1909,7 +1909,7 @@ class BotWatch:
         if not self.until_ready or not orca.has_mail(self.owner.repo, self.owner.role):
             return False
         # Serialize the final check with handoff, stop and claim. An idle watch never takes this lock.
-        with ding.writer(roles.registry(self.owner.repo), blocking=True):
+        with self.owner.guard_home(), ding.writer(roles.registry(self.owner.repo), blocking=True):
             if self.moved() or not orca.has_mail(self.owner.repo, self.owner.role):
                 return False
             print("ORCA_INBOX_READY", flush=True)
