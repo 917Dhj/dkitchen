@@ -5,6 +5,7 @@ Every key is optional. The defaults match the English templates in kitchen/:
     repo = "owner/name"                  # the kitchen repo, holding the tickets; default: the repository gh sees here
     # code = "owner/code"               # the code repo, when the kitchen lives in a repo of its own; needs repo.
     #                                   # Each machine links the two with `ding kitchen link CODE_CHECKOUT`.
+    # code_repositories = ["owner/lib"] # other code repos using these tickets, linked on each machine
     # shared = false                    # true when other people work in the code repo; needs a separate code repo
 
     [roles]
@@ -486,6 +487,8 @@ class Config:
     outbound: Outbound = Outbound()
     storage: Storage = Storage()
     check: Check | None = None
+    code_repositories: tuple[str, ...] = ()  # primary first, empty for a single code repo
+    code_roots: tuple[tuple[str, Path], ...] = ()  # machine-local links for the whole kitchen
 
     @property
     def designer_signatures(self) -> tuple[str, ...]:
@@ -493,8 +496,22 @@ class Config:
 
     @property
     def split(self) -> bool:
-        """Whether the kitchen lives in its own repo, apart from the code repo."""
+        """Whether the selected code repo differs from the ticket repo."""
         return self.code is not None and self.code != self.repo
+
+    def code_configs(self) -> tuple[Config, ...]:
+        """One view per code repo, always in declaration order regardless of the caller's checkout."""
+        if not self.code_repositories:
+            return (self,)
+        roots = dict(self.code_roots)
+        return tuple(replace(self, code=None if name == self.repo else name, code_root=roots.get(name))
+                     for name in self.code_repositories)
+
+    def for_code(self, repo: str) -> Config:
+        """Select a member for repo-specific policy. Unrelated repos keep their existing cross-repo rules."""
+        if not self.code_repositories:
+            return self
+        return next((view for view in self.code_configs() if view.code_repo().lower() == repo.lower()), self)
 
     @property
     def merger(self) -> str:
@@ -731,7 +748,8 @@ def load(cwd: Path | None = None, *, root: Path | None = None) -> Config:
     A code repo registered on this machine (`ding kitchen link`) uses its registered kitchen, so an executor's worktree
     finds the kitchen kept in its own repo. Otherwise the kitchen is the .dkitchen.toml at the checkout's root, if any."""
     root = repository_root(cwd) if root is None else root
-    registered = kitchens.lookup(root)
+    known = kitchens.entries()
+    registered = kitchens.lookup(root, known=known)
     if registered is not None:
         code, entry = registered
         if (root / FILE).exists() and root not in BOTH_WARNED:
@@ -742,6 +760,13 @@ def load(cwd: Path | None = None, *, root: Path | None = None) -> Config:
             raise ValueError(f"{kitchens.registry_path()}: {code} is linked to {entry.kitchen}, which has no {FILE}; "
                              "run `ding kitchen link` there again")
         settings = read(entry.kitchen / FILE, entry.kitchen)
+        if settings.code_repositories:
+            selected = settings.for_code(code)
+            if not selected.split or selected.code.lower() != code.lower():
+                raise ValueError(f"{entry.kitchen / FILE} no longer declares {code} as a code repository")
+            if kitchens.main_checkout(root).resolve() != entry.code.resolve():
+                raise ValueError(f"{code} is linked at {entry.code}, not this checkout. Check `ding kitchen link`")
+            return with_code_roots(selected, known)
         if settings.code != code:
             raise ValueError(f"{kitchens.registry_path()}: {code} is linked to {entry.kitchen}, whose {FILE} "
                              f"sets code = {settings.code!r}; run `ding kitchen link` there again")
@@ -750,11 +775,60 @@ def load(cwd: Path | None = None, *, root: Path | None = None) -> Config:
     if not path.exists():
         return Config(root=root)
     settings = read(path, root)
+    if settings.code_repositories:
+        return with_code_roots(settings, known)
     if settings.split:
-        entry = kitchens.entries().get(settings.code)
+        entry = known.get(settings.code)
         if entry is not None and entry.kitchen == root:
             settings = replace(settings, code_root=entry.code)
     return settings
+
+
+def dispatch_config(where: Path | None) -> Config:
+    """Resolve the target before creating any ticket. An unlinked member can look like its own kitchen."""
+    target = load(where)
+    if where is None or where == Path.cwd().resolve():
+        return target
+    caller = load()
+    if caller.code_repositories and (
+            target.repo != caller.repo or target.code_repo() not in caller.code_repositories
+            or not kitchens.same_checkout(caller.root, target.root)):
+        raise ValueError(f"{where} is not linked to the kitchen at {caller.root}. "
+                         "Check code_repositories and run `ding kitchen link` from the kitchen checkout")
+    return target
+
+
+def with_code_roots(settings: Config, known: dict[str, kitchens.Entry]) -> Config:
+    """Include only declared checkouts linked to this kitchen, never another kitchen's registry entries."""
+    names = {name.lower(): name for name in settings.code_repositories if name != settings.repo}
+    roots = {}
+    for name, entry in known.items():
+        member = names.get(name.lower())
+        if (member and kitchens.same_checkout(entry.kitchen, settings.root)
+                and (kitchens.origin(entry.code) or "").lower() == member.lower()):
+            roots[member] = entry.code
+    return replace(settings, code_root=roots.get(settings.code), code_roots=tuple(roots.items()))
+
+
+def code_repositories(values: object, repo: str | None, code: str | None) -> tuple[str, ...]:
+    if not repo or not isinstance(values, list) or not values:
+        raise ValueError(f"{FILE}: code_repositories needs repo and a nonempty list of owner/name values")
+    primary = code or repo
+    names = [primary]
+    seen = set()
+    for name in values:
+        if (not isinstance(name, str) or not kitchens.REPO.fullmatch(name)
+                or any(part in (".", "..") for part in name.split("/"))):
+            raise ValueError(f"{FILE}: code_repositories entries must look like owner/name")
+        if name.lower() in seen:
+            raise ValueError(f"{FILE}: duplicate code_repositories entry {name}")
+        seen.add(name.lower())
+        if name.lower() == primary.lower():
+            continue
+        if name.lower() == repo.lower():
+            raise ValueError(f"{FILE}: omit code to use the kitchen repo itself as a code repository")
+        names.append(name)
+    return tuple(names) if len(names) > 1 else ()
 
 
 def read(path: Path, root: Path) -> Config:
@@ -772,7 +846,7 @@ def read(path: Path, root: Path) -> Config:
             RENAME_WARNED.add(path)
             print(f"{FILE}: [stations] is now [roles]; rename the section", file=sys.stderr)
         data["roles"] = data.pop("stations")
-    unknown = sorted(set(data) - {"repo", "code", "shared", "check", "build", *sections})
+    unknown = sorted(set(data) - {"repo", "code", "code_repositories", "shared", "check", "build", *sections})
     if unknown:
         raise ValueError(f"{FILE}: unknown keys: {', '.join(unknown)}")
     repo, code, shared = data.get("repo"), data.get("code"), data.get("shared", False)
@@ -789,5 +863,6 @@ def read(path: Path, root: Path) -> Config:
     if "build" in data and not isinstance(data["build"], dict):
         raise ValueError(f"{FILE}: [build] must be a table")
     check = check_section(data["check"]) if "check" in data else None
-    return Config(root=root, repo=repo, code=code, shared=shared, check=check,
+    members = code_repositories(data["code_repositories"], repo, code) if "code_repositories" in data else ()
+    return Config(root=root, repo=repo, code=code, shared=shared, check=check, code_repositories=members,
                   **{name: section(cls, data[name], name) for name, cls in sections.items() if name in data})

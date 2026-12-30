@@ -20,6 +20,7 @@ It talks to native Codex sessions through the Codex App Server. A ticket can als
 - [Taking a standing role in an Orca Bot](#taking-a-standing-role-in-an-orca-bot)
 - [Waking an Orca Bot with a background command](#waking-an-orca-bot-with-a-background-command)
 - [Scheduling an Orca Bot wake](#scheduling-an-orca-bot-wake)
+- [One kitchen for several code repositories](#one-kitchen-for-several-code-repositories)
 - [A kitchen in its own repo](#a-kitchen-in-its-own-repo)
 - [Files `ding` keeps](#files-ding-keeps)
 - [When a wake-up does not arrive](#when-a-wake-up-does-not-arrive)
@@ -107,7 +108,7 @@ For native Codex, `new` creates a saved, interactive session through the existin
 
 `--cwd`, `--name`, and one of `--message` or `--message-file` are required. The working directory must exist. `ding` resolves its path and uses that directory, including a subdirectory or a directory outside Git. The title and first message must contain non-whitespace text; their text is sent unchanged. `--message -` reads the first message from stdin, and `--message-file PATH` reads it from a UTF-8 file. `--socket PATH` selects an existing App Server socket.
 
-`--issue N` starts the session for ticket `#N` in the repository of `--cwd`. `--name` is still required and should be a short title; `ding` fills it into the `[sessions] name` template from [.dkitchen.toml](#dkitchentoml), by default `【#{issue}】{name}`, so `--issue 57 --name 'Ablation'` names the session `【#57】Ablation`. `ding` writes nothing to GitHub for it. Instead, the first message opens with one paragraph asking the new session to claim the ticket with [`ding claim`](#claude-code-executors-claim-and-inbox):
+`--issue N` starts the session for ticket `#N` in the kitchen that owns `--cwd`. For a [linked code repository](#one-kitchen-for-several-code-repositories), the ticket stays in its kitchen repository. `--name` is still required and should be a short title; `ding` fills it into the `[sessions] name` template from [.dkitchen.toml](#dkitchentoml), by default `【#{issue}】{name}`, so `--issue 57 --name 'Ablation'` names the session `【#57】Ablation`. `ding` writes nothing to GitHub for it. Instead, the first message opens with one paragraph asking the new session to claim the ticket with [`ding claim`](#claude-code-executors-claim-and-inbox):
 
 ```text
 You own ticket 917Dhj/my-repo#57. Before anything else, run `ding claim 917Dhj/my-repo#57` and do what it prints.
@@ -996,7 +997,8 @@ Put this file at the repo root to change the kitchen's words. Every key is optio
 
 ```toml
 repo = "owner/name"                  # the kitchen repo, holding the tickets; default: the repository gh sees here
-# code = "owner/code"               # the code repo, for a kitchen in its own repo; see A kitchen in its own repo
+# code = "owner/code"               # default code repository when separate from the kitchen
+# code_repositories = ["owner/tool"] # optional additional code repositories, requires repo
 # shared = false                    # true when other people work in the code repo; needs a code other than repo
 
 [roles]
@@ -1118,9 +1120,40 @@ signatures = ["总设计：", "总设计（训练）："]
 
 `ding board --status` also uses `[status] fields`, after `--status-fields` and `DING_STATUS_FIELDS`. A misspelled key is an error, so a typo cannot silently fall back to a default.
 
+## One kitchen for several code repositories
+
+A project can keep its tickets and rules in one repository while moving part of its code into a second repository. For example, `org/project` holds the tickets and some code, and `org/renderer` holds the rendering library. Put these keys at the top of the kitchen's `.dkitchen.toml`, before any tables.
+
+```toml
+repo = "org/project"
+code_repositories = ["org/project", "org/renderer"]
+```
+
+The default code repository is always included, even if you omit it from `code_repositories`. It defaults to `repo`. In a [separate kitchen](#a-kitchen-in-its-own-repo), keep the existing `code` value as the default and list additional repositories in `code_repositories`. A kitchen with one code repository needs no changes.
+
+On each machine, run `ding kitchen link` from the kitchen checkout once for each external code repository. Use the path to an existing clone. Check the result from the executor's intended worktree before dispatch.
+
+```bash
+cd ~/work/project
+ding kitchen link ~/work/renderer
+(cd ~/work/renderer-42 && ding kitchen)
+```
+
+For an existing worktree of `org/renderer` at `~/work/renderer-42`, expect `kitchen repo: org/project` and `code repo: org/renderer`. If the pair is wrong, check the clone's `origin` and the local link before proceeding.
+
+Each external repository has one linked clone on this machine, including its Git worktrees. A second clone does not inherit that link. After moving a checkout, rerun `ding kitchen link` from the kitchen with the current path. The command refuses to replace a link to a different kitchen that still has its configuration file.
+
+```bash
+ding new --cwd ~/work/renderer-42 --issue 42 --name 'Renderer' --message-file brief.md
+```
+
+Both native executors and Orca Workers claim and report on `org/project#42`. For Orca, also register `org/renderer` as a Git project on the dispatch host. Run `ding pr` and `ding code-issue` from the renderer worktree. They publish to `org/renderer` and record the fully qualified link on the original ticket. The kitchen's approval and outbound rules still apply.
+
+On a kitchen ticket, `PR #7` refers to the default code repository. Write `PR org/renderer#7` or the pull request URL for another repository. `ding watch` and `ding waits` distinguish PRs by repository and number. From the kitchen checkout, pass `--repo org/renderer` to `ding review` or `ding merge` to select that repository.
+
 ## A kitchen in its own repo
 
-A kitchen can live in a private **kitchen repo** of its own, paired with one **code repo**: the kitchen repo holds the house rules, `.dkitchen.toml` and the tickets; the code repo receives only PRs and code issues, written in the user's name. Nothing of the kitchen lands in the code repo, so it suits a repo other people work in, and also a personal repo you want free of kitchen files. [ADR 0003](adr/0003-kitchen-repo-apart-from-code-repo.md) records why.
+A private **kitchen repo** can serve one or more **code repos**. The kitchen repo holds the house rules, `.dkitchen.toml` and the tickets. Each code repo receives only PRs and code issues, written in the user's name. Nothing of the kitchen lands in the code repo, so it suits a repo other people work in, and also a personal repo you want free of kitchen files. [ADR 0003](adr/0003-kitchen-repo-apart-from-code-repo.md) records why.
 
 ```toml
 # .dkitchen.toml in the kitchen repo
@@ -1143,7 +1176,7 @@ The registry is keyed by the code repo's `owner/name`, read from `origin`, so `d
 
 **Where sessions run.** The orchestrator, designers and verifier work in the kitchen's checkout and read the code repo's checkout beside it. Executors work in worktrees of the code repo: in a kitchen of its own, `ding new` refuses a `--cwd` that is not a code repo checkout, and gives the executor the kitchen's location. A native Codex session gets it as developer instructions, alongside its own: read the kitchen's `AGENTS.md` first, `#N` means a ticket in the kitchen repo, and PRs and code issues go out through `ding pr` and `ding code-issue` as the kitchen's `docs/agents/contributing.md` says. For a native Claude Code executor the same paragraph opens the printed first message, and `ding` reminds you on stderr to open the session with `--add-dir <kitchen>`.
 
-**Commands and the two repos.** Tickets, labels, the log and night orders are read and written in the kitchen repo, wherever `ding` runs. `ding merge`, `ding review PR SHA` and the PR checks of `ding watch` and `ding waits` use the code repo. `ding check` and `ding map` run in a code repo checkout, with the kitchen's `[check]`, or with the code repo's own `[tool.dkitchen.check]` once the team adopts the checks; the guard-change rule then covers the code repo's tool settings and CI files, since `.dkitchen.toml` is not there. `ding check-refs` run in the kitchen's checkout reads `file:line` references from the linked code checkout. `ding board` lists sessions working in either checkout and their worktrees.
+**Commands and repository selection.** Tickets, labels, the log and night orders are read and written in the kitchen repo, wherever `ding` runs. `ding merge`, `ding review PR SHA` and the PR checks of `ding watch` and `ding waits` use the code repo. `ding check` and `ding map` run in a code repo checkout, with the kitchen's `[check]`, or with the code repo's own `[tool.dkitchen.check]` once the team adopts the checks; the guard-change rule then covers the code repo's tool settings and CI files, since `.dkitchen.toml` is not there. `ding check-refs` run in the kitchen's checkout reads `file:line` references from the linked code checkout. `ding board` lists sessions in the kitchen and its linked code checkouts, including their worktrees.
 
 **`ding pr` and `ding code-issue`.** `ding pr 42 --title T --body-file pr.md [--draft] [--base B]` opens a PR in the code repo from the current branch, which `origin` must already hold at HEAD, then comments `PR: owner/code#N` on ticket #42. That line ties the PR to the ticket for the watches, `ding waits` and shared reviews. `ding pr 42 --ready 57` marks the ticket's PR 57 ready for review. `ding code-issue 42 --title T --body-file issue.md` opens a code issue and comments `Code issue: owner/code#N`; a ticket that starts from a code issue carries the same line in its body. The ticket comment is signed by `--from ROLE`, or else by the calling executor session, after a status block. Both commands also work in a single-repo kitchen, where the PR goes to the same repo.
 
@@ -1157,7 +1190,7 @@ Before anything is posted from a kitchen of its own, the title and body are scan
 - `ding merge` refuses: the team merges. `[merge] by` says who merges, `orchestrator` or `team`; it defaults to `team` in a shared code repo and `orchestrator` elsewhere, so a personal code repo kept apart from its kitchen still merges with `ding merge`.
 - `ding watch` and `ding waits` leave PR waits alone, since the team, not a role, answers them.
 
-**Watching both repos.** A `PR:` line in a new ticket comment reads as `PR owner/code#N opened, recorded on #T`. The orchestrator's watch also wakes for comments by other people on code repo PRs and issues that your account opened, such as `team/project#57 code repo comment by @alice`. Such a comment never counts as your words, even from your own login; an answer goes back through the ticket. Reviews submitted with no line comments are not seen, since GitHub lists them per PR only. Stalled drafts are those you opened in the code repo.
+**Watching linked repositories.** A `PR:` line in a new ticket comment reads as `PR owner/code#N opened, recorded on #T`. The orchestrator's watch also wakes for comments by other people on code repo PRs and issues that your account opened, such as `team/project#57 code repo comment by @alice`. Such a comment never counts as your words, even from your own login; an answer goes back through the ticket. Reviews submitted with no line comments are not seen, since GitHub lists them per PR only. Stalled drafts are those you opened in the code repo.
 
 ## Files `ding` keeps
 

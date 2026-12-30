@@ -25,7 +25,7 @@ dkitchen is a multi-agent workflow for **Claude Code**, **Antigravity (`agy`)**,
 - **Roles instead of babysitting:** an orchestrator, designer, verifier, and per-ticket executors talk directly through GitHub issues and `ding`, instead of using you as the message bus.
 - **Long jobs wake their owner:** `ding launch` runs experiments or builds in `tmux` and wakes the owning session when a job exits, stalls, or overruns.
 - **Unattended with clear lines:** `/goodnight` collects approvals before you step away, watches keep tickets moving overnight, and `/goodmorning` brings you only the calls that stay with you.
-- **Single repo or private kitchen:** keep everything in one repo, or put the kitchen in a private repo of its own that sends clean PRs and issues to a shared team repo with no kitchen internals leaked.
+- **One kitchen can serve [several code repositories](docs/ding.md#one-kitchen-for-several-code-repositories).** Keep tickets alongside your code or in a private kitchen. Executors work in the selected repository and report back on the original ticket.
 
 ## 🍽️ Why a kitchen
 

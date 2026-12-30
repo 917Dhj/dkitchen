@@ -48,9 +48,9 @@ Ask these as rounds, as [Installing](../../kitchen/README.md#installing) says, a
 
 Done when the language is settled, where the kitchen lives is settled, and every need has an answer.
 
-## 4. Make the kitchen repo
+## 4. Set up the kitchen repository and links
 
-Only for a kitchen of its own; skip this step for a kitchen in this repo. Show the user these changes and make them once approved, each GitHub change by name:
+If the kitchen lives in this repo, skip to [linking additional repositories](#when-one-kitchen-serves-several-code-repositories). For a new private kitchen, show the user the following changes and make them once approved, naming each GitHub change.
 
 1. `gh repo create <owner>/<name> --private`, cloned to the settled path.
 2. In it, a `.dkitchen.toml` with `repo = "<owner>/<name>"`, `code = "<this repo>"`, and `shared = true` when this repo is shared, and a `.gitignore` listing `CLAUDE.local.md` and `.claude/settings.local.json`. Commit and push them.
@@ -60,6 +60,10 @@ Only for a kitchen of its own; skip this step for a kitchen in this repo. Show t
 From here on, every path a build skill names is in the kitchen's checkout, and its `ding` and `gh` commands run there, as [Installing](../../kitchen/README.md#installing) says. Another machine that runs sessions repeats steps 3 and 4 with its own paths.
 
 Done when `ding kitchen`, run in the kitchen's checkout, shows the kitchen repo, the code repo, and this checkout.
+
+### When one kitchen serves several code repositories
+
+If the user wants one kitchen to manage additional repositories, follow [One kitchen for several code repositories](../../docs/ding.md#one-kitchen-for-several-code-repositories). Preserve the kitchen's `repo`, its default `code` if set, and its approval rules. Add the selected repositories to the top-level `code_repositories` array. From the kitchen checkout, run `ding kitchen link <checkout>` for each external repository on each machine that runs sessions. Verify the kitchen and code repository names with `ding kitchen` in each target worktree. For Orca Workers, check each target project's Git registration as well.
 
 ## 5. Build each part
 

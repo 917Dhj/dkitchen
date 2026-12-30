@@ -39,7 +39,7 @@ session refuses to start, and a running one exits once another session takes the
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
@@ -69,8 +69,9 @@ from dkitchen import github, inbox, kitchens, truncate
 from dkitchen.config import Config, Sessions
 
 SHELLS = {"bash", "sh", "zsh", "dash", "fish"}
-PR_NAMED = re.compile(r"(?<![A-Za-z])PR\s*#?\s*(\d+)|https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)"
-                      r"|(?<![A-Za-z])PR\s+([\w.-]+/[\w.-]+)#(\d+)")
+# A qualified owner may start with digits. Match it before a bare PR number.
+PR_NAMED = re.compile(r"(?<![A-Za-z])PR\s+([\w.-]+/[\w.-]+)#(\d+)|https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)"
+                      r"|(?<![A-Za-z])PR\s*#?\s*(\d+)")
 VIEWER: list[str] = []  # the gh login, read once: in a split kitchen, the user's and the agents' code repo account
 COMMAND_TIMEOUT = 120  # seconds a [watch] commands entry may run before it counts as failed
 INBOX_POLL_SECONDS = 1.0  # how often a watch holding its session's inbox looks for peer messages, during polls too
@@ -473,6 +474,7 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
     if versions is None:
         versions = {}
     awaiting = config.labels.awaiting_user
+    external = {view.code_repo().lower(): view for view in config.code_configs() if view.split} if role is None else {}
     if role is None:
         prefetch = [
             f"repos/{repo}/issues?state=open&labels={awaiting}&per_page=100",
@@ -480,8 +482,8 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
             f"repos/{repo}/issues/events?per_page=100&page=1",
             f"repos/{repo}/pulls?state=all&sort=created&direction=desc&per_page=100&page=1",
         ]
-        if config.split:
-            code = config.code_repo()
+        for view in external.values():
+            code = view.code_repo()
             prefetch += [
                 f"repos/{code}/issues/comments?sort=updated&direction=desc&per_page=100&page=1",
                 f"repos/{code}/pulls/comments?sort=updated&direction=desc&per_page=100&page=1",
@@ -496,9 +498,11 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
         who = signer(body, config)
         if number in skip:
             continue
-        if role is None and config.split and comment["created_at"] >= since:
+        if external and comment["created_at"] >= since:
             from dkitchen.outbound import PR_LINE
             for code, pull in PR_LINE.findall(body):
+                if config.code_repositories and code.lower() not in external:
+                    continue
                 found.append((comment["updated_at"], f"PR {code}#{pull} opened, recorded on #{number} "
                               f"{comment['html_url']}", True))
         if role is not None:
@@ -521,9 +525,10 @@ def collect(config: Config, repo: str, since: str, labels_since: str, seen: set[
             if event["event"] == "labeled" and label.startswith(config.labels.prefix) and event["issue"]["number"] not in skip:
                 found.append((event["created_at"], f"#{event['issue']['number']} label +{label} {event['issue']['html_url']}", True))
         for pull in newer(f"repos/{repo}/pulls?state=all&sort=created&direction=desc", "created_at", since, pages=1):
-            found.append((pull["created_at"], f"PR #{pull['number']} opened: {truncate(pull['title'], 80)} {pull['html_url']}", True))
-        if config.split:
-            found += outside_comments(config, since, versions)
+            ref = f"{repo if config.code_repositories else ''}#{pull['number']}"
+            found.append((pull["created_at"], f"PR {ref} opened: {truncate(pull['title'], 80)} {pull['html_url']}", True))
+        for view in external.values():
+            found += outside_comments(view, since, versions)
 
     def reported(stamp: str, line: str) -> bool:
         if line in versions and versions[line] in seen:
@@ -589,11 +594,11 @@ def _main_checkout(path: Path) -> Path | None:
 
 
 def own_run(run: dict, config: Config) -> bool:
-    """Whether a registered run started in this kitchen's checkout or its code checkout, or a worktree of either."""
+    """Whether a registered run started in a checkout or linked worktree of this kitchen."""
     checkout = _main_checkout(Path(run["cwd"]))
     if checkout is None:
         return False
-    for root in (config.root, config.code_root):
+    for root in (config.root, *(view.code_root for view in config.code_configs())):
         if root is None:
             continue
         if checkout == _main_checkout(root) or checkout == root.resolve():
@@ -812,28 +817,38 @@ def answered_by(body: str, role: str, config: Config) -> bool:
     return named(first, role, config, signature=True)
 
 
-def named_prs(waiting: str, repo: str) -> set[int]:
+def named_prs(waiting: str, repo: str, *, bare: bool = True) -> set[int]:
     """The PRs of this repository a wait field names, as `PR #N`, `PRN`, `PR owner/name#N`, or a /pull/ link."""
     numbers = set()
     for match in PR_NAMED.finditer(normalized(waiting)):
-        if match.group(1):
-            numbers.add(int(match.group(1)))
-        elif match.group(2) and match.group(2).lower() == repo.lower():
-            numbers.add(int(match.group(3)))
-        elif match.group(4) and match.group(4).lower() == repo.lower():
-            numbers.add(int(match.group(5)))
+        owner, number, url_owner, url_number, unqualified = match.groups()
+        if unqualified:
+            if bare:
+                numbers.add(int(unqualified))
+        elif (owner or url_owner).lower() == repo.lower():
+            numbers.add(int(number or url_number))
     return numbers
 
 
-def ticket_prs(config: Config, ticket: int, cache: dict) -> set[int]:
-    """The code repo PRs the ticket's `PR:` lines record, read once per cache."""
+def _named_code_prs(waiting: str, config: Config) -> dict[tuple[str, int], Config]:
+    """A bare PR number on a kitchen ticket refers only to the primary code repo."""
+    refs = {}
+    for index, view in enumerate(config.code_configs()):
+        code = view.code_repo()
+        for number in sorted(named_prs(waiting, code, bare=index == 0)):
+            refs[code, number] = view
+    return refs
+
+
+def ticket_prs(config: Config, ticket: int, cache: dict) -> set[tuple[str, int]]:
+    """The qualified PRs the ticket's `PR:` lines record, read once per cache."""
     key = ("links", ticket)
     if key not in cache:
         from dkitchen.outbound import PR_LINE
-        kitchen, code = config.kitchen_repo(), config.code_repo()
+        kitchen = config.kitchen_repo()
         issue = issue_info(kitchen, ticket)
         texts = [issue.get("body") or "", *(comment["body"] or "" for comment in comments_backwards(kitchen, issue))]
-        cache[key] = {int(number) for text in texts for repo, number in PR_LINE.findall(text) if repo == code}
+        cache[key] = {(repo.lower(), int(number)) for text in texts for repo, number in PR_LINE.findall(text)}
     return cache[key]
 
 
@@ -847,56 +862,60 @@ def own_pr(pr: dict, ticket: int) -> bool:
 
 
 def finished_prs(waiting: str, ticket: int, config: Config, repo: str,
-                 cache: dict[int, dict]) -> tuple[set[str], str]:
+                 cache: dict) -> tuple[set[str], str]:
     """For a wait naming PRs: the roles whose rows it no longer needs, and a note for the rows it keeps.
 
     When every PR named is merged or closed and is the ticket's own, the review and merge are over: the orchestrator,
     the verifier, and each PR's `review:<NAME>` reviewer are dropped. When a finished PR belongs to another ticket,
     the wait is a dependency that is now ready, so every row stays, noted with what happened to that PR."""
-    repo = config.code_repo()
-    numbers = sorted(named_prs(waiting, repo))
-    if not numbers:
+    refs = _named_code_prs(waiting, config)
+    if not refs:
         return set(), ""
-    missing = [number for number in numbers if number not in cache]
+    missing = [ref for ref in refs if ref not in cache]
     if len(missing) > 1 and RECENT.get() is not None:
         shared = RECENT.get()
-        to_fetch = [number for number in missing if ("gh", f"repos/{repo}/pulls/{number}") not in shared]
+        to_fetch = {(code, n): f"repos/{code}/pulls/{n}" for code, n in missing
+                    if ("gh", f"repos/{code}/pulls/{n}") not in shared}
         if len(to_fetch) > 1:
-            def _fetch_pr(num: int) -> tuple[dict, bool]:
+            def _fetch_pr(path: str) -> tuple[dict, bool]:
                 try:
-                    return gh(f"repos/{repo}/pulls/{num}"), True
+                    return gh(path), True
                 except RuntimeError as error:
                     if isinstance(error, github.RateLimitError) or "404" not in str(error):
                         raise
                     return {"state": "open"}, False
 
             with ThreadPoolExecutor(max_workers=min(COMMENT_PREFETCH_WORKERS, len(to_fetch))) as pool:
-                futures = [pool.submit(copy_context().run, _fetch_pr, num) for num in to_fetch]
-                for num, future in zip(to_fetch, futures):
+                futures = [pool.submit(copy_context().run, _fetch_pr, path) for path in to_fetch.values()]
+                for ref, future in zip(to_fetch, futures):
                     payload, ok = future.result()
-                    cache[num] = payload
+                    cache[ref] = payload
                     if ok:
-                        shared[("gh", f"repos/{repo}/pulls/{num}")] = payload
-    for number in numbers:
-        if number not in cache:
+                        shared[("gh", to_fetch[ref])] = payload
+    for code, number in refs:
+        if (code, number) not in cache:
             try:
-                cache[number] = gh_cached(f"repos/{repo}/pulls/{number}")
+                cache[code, number] = gh_cached(f"repos/{code}/pulls/{number}")
             except RuntimeError as error:
                 if isinstance(error, github.RateLimitError) or "404" not in str(error):
                     raise
-                cache[number] = {"state": "open"}  # `PR #N` naming no PR: keep the wait as written
-    prs = {number: cache[number] for number in numbers}
-    finished = {number: pr for number, pr in prs.items() if pr.get("state") != "open"}
-    own = ((lambda number, pr: number in ticket_prs(config, ticket, cache)) if config.split
-           else (lambda number, pr: own_pr(pr, ticket)))
-    if len(finished) == len(prs) and all(own(number, pr) for number, pr in prs.items()):
+                cache[code, number] = {"state": "open"}  # A missing PR cannot clear the wait.
+    finished = {ref: cache[ref] for ref in refs if cache[ref].get("state") != "open"}
+
+    def own(code: str, number: int) -> bool:
+        if refs[code, number].split:
+            return (code.lower(), number) in ticket_prs(config, ticket, cache)
+        return own_pr(cache[code, number], ticket)
+
+    if len(finished) == len(refs) and all(own(*ref) for ref in refs):
         roles = {config.roles.orchestrator, config.roles.verifier}
-        for pr in prs.values():
+        for pr in finished.values():
             roles.update(label["name"][7:].strip() for label in pr.get("labels", [])
                          if label["name"].startswith("review:") and label["name"][7:].strip())
         return roles, ""
-    return set(), "; ".join(f"PR #{number} {'merged' if pr.get('merged_at') else 'closed'}"
-                            for number, pr in finished.items())
+    qualify = len(config.code_repositories) > 1
+    return set(), "; ".join(f"PR {code if qualify else ''}#{number} {'merged' if pr.get('merged_at') else 'closed'}"
+                            for (code, number), pr in finished.items())
 
 
 def _role_cleared(role: str, done: set[str], config: Config) -> bool:
@@ -904,7 +923,7 @@ def _role_cleared(role: str, done: set[str], config: Config) -> bool:
 
 
 def _pr_wait_status(waiting_text: str, role: str, ticket: int, config: Config, repo: str,
-                    cache: dict[int, dict]) -> tuple[bool, str]:
+                    cache: dict) -> tuple[bool, str]:
     """Whether `role`'s wait is cleared by finished own PRs, and any finished-PR note to keep.
 
     Semicolon-separated clauses are evaluated independently so a merged own PR in one clause clears
@@ -917,11 +936,10 @@ def _pr_wait_status(waiting_text: str, role: str, ticket: int, config: Config, r
     if not role_clauses:
         done, note = finished_prs(waiting_text, ticket, config, repo, cache)
         return _role_cleared(role, done, config), note
-    code_repo = config.code_repo()
     notes: list[str] = []
     any_active = False
     for clause in role_clauses:
-        if named_prs(clause, code_repo):
+        if _named_code_prs(clause, config):
             done, note = finished_prs(clause, ticket, config, repo, cache)
             if _role_cleared(role, done, config):
                 continue
@@ -1076,18 +1094,28 @@ def pr_waits(config: Config, repo: str, skip: set[int]) -> list[dict]:
     return found
 
 
+def _code_pr_waits(config: Config, repo: str, skip: set[int]) -> Iterator[dict]:
+    """Share ticket filters only with the kitchen itself. Qualify multi-repo PR rows and cursor keys."""
+    views = config.code_configs()
+    for view in views:
+        code = view.code_repo() if len(views) > 1 else repo
+        for item in pr_waits(view, code, set() if view.split else skip):
+            yield {**item, "ref": f"{code}#{item['ticket']}"} if len(views) > 1 else item
+
+
 def pr_wakes(config: Config, repo: str, role: str | None, reported: set[str], observed: dict,
              skip: set[int]) -> tuple[list[tuple[str, str, str]], dict]:
     found, pending = [], {}
     moment = now()
     target = role or config.roles.orchestrator
     orchestrator = bool(role_variants(target, config) & role_variants(config.roles.orchestrator, config))
-    for item in pr_waits(config, repo, skip):
+    for item in _code_pr_waits(config, repo, skip):
         kind = item["kind"]
-        key = f"{item['ticket']}:{item['head']}:{kind}"
+        key = f"{item.get('ref', item['ticket'])}:{item['head']}:{kind}"
         since = observed.get(key, moment)
         pending[key] = since
-        line = f"PR #{item['ticket']} {item['summary']}; waiting on {item['role']} {item['url']}"
+        ref = item.get("ref", "#" + str(item["ticket"]))
+        line = f"PR {ref} {item['summary']}; waiting on {item['role']} {item['url']}"
         if (not (kind == "blocked" and item["pending_only"]) and key not in reported and
                 role_variants(target, config) & role_variants(item["role"], config)):
             found.append((moment, line, key))
@@ -1140,22 +1168,21 @@ def stalled(config: Config, repo: str, checkout: Path, hours: float, skip: set[i
     cutoff = stamp(moment - timedelta(hours=hours))
     age = lambda updated: (moment - datetime.fromisoformat(updated.replace("Z", "+00:00"))).total_seconds() / 60
     found = []
-    page = 1
-    # In a split kitchen the drafts are the code repo's, and only those the kitchen's account opened; ticket numbers
-    # to skip name kitchen issues, not code repo PRs.
-    code, mine = config.code_repo(), viewer() if config.split else None
-    pr_skip = set() if config.split else skip
-    while True:
-        batch = gh_cached(f"repos/{code}/pulls?state=open&sort=updated&direction=asc&per_page=100&page={page}")
-        pulls = batch if mine is None else [pull for pull in batch if (pull.get("user") or {}).get("login") == mine]
-        found += [{"ticket": pull["number"], "pr": True, "kind": "stalled", "role": config.roles.orchestrator,
-                   "minutes": age(pull["updated_at"]), "created_at": pull["updated_at"], "url": pull["html_url"],
-                   "summary": f"draft: {truncate(pull['title'], 120)}",
-                   **({"ref": f"{code}#{pull['number']}"} if config.split else {})}
-                  for pull in pulls if pull["updated_at"] < cutoff and pull.get("draft") and pull["number"] not in pr_skip]
-        if any(pull["updated_at"] >= cutoff for pull in batch) or len(batch) < 100:
-            break
-        page += 1
+    views = config.code_configs()
+    for view in views:
+        # In a separate code repo only drafts by the kitchen's account count.
+        code, mine = view.code_repo(), viewer() if view.split else None
+        pr_skip = set() if view.split else skip
+        for page in itertools.count(1):
+            batch = gh_cached(f"repos/{code}/pulls?state=open&sort=updated&direction=asc&per_page=100&page={page}")
+            pulls = batch if mine is None else [pull for pull in batch if (pull.get("user") or {}).get("login") == mine]
+            found += [{"ticket": pull["number"], "pr": True, "kind": "stalled", "role": config.roles.orchestrator,
+                       "minutes": age(pull["updated_at"]), "created_at": pull["updated_at"], "url": pull["html_url"],
+                       "summary": f"draft: {truncate(pull['title'], 120)}",
+                       **({"ref": f"{code}#{pull['number']}"} if view.split or len(views) > 1 else {})}
+                      for pull in pulls if pull["updated_at"] < cutoff and pull.get("draft") and pull["number"] not in pr_skip]
+            if any(pull["updated_at"] >= cutoff for pull in batch) or len(batch) < 100:
+                break
     done_hours = min(hours, DONE_STALLED_HOURS)
     done_cutoff = stamp(moment - timedelta(hours=done_hours))
     done_labels = {f"{config.labels.prefix}done", f"{config.labels.prefix}{config.status.done}"}
@@ -1203,7 +1230,7 @@ def waits(args, config: Config) -> int:
         minutes = config.watch.design_answer_minutes if args.minutes is None else args.minutes
         skip = {config.log.issue} if config.log.issue else set()
         found = unanswered_waits(config, config.repository(), minutes, skip, roles=names) if names else []
-        found += [item for item in pr_waits(config, config.code_repo(), set() if config.split else skip)
+        found += [item for item in _code_pr_waits(config, config.code_repo(), skip)
                   if item["minutes"] > minutes and (args.role is None or
                      role_variants(args.role, config) & role_variants(item["role"], config))]
         found.sort(key=lambda item: (item["created_at"], item["ticket"], item["role"]))
@@ -1214,7 +1241,8 @@ def waits(args, config: Config) -> int:
             print(json.dumps([{**item, "station": item["role"]} for item in found + quiet], ensure_ascii=False))
         else:
             for item in found:
-                print(f"{'PR ' if 'head' in item else ''}#{item['ticket']} waiting on {item['role']} for {item['minutes']:.0f} minutes: "
+                ref = item.get("ref", "#" + str(item["ticket"]))
+                print(f"{'PR ' if 'head' in item else ''}{ref} waiting on {item['role']} for {item['minutes']:.0f} minutes: "
                       f"{item['summary']} {item['url']}")
             if quiet:
                 print("stalled:")
@@ -2034,8 +2062,9 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     detail = (f"comments and PRs since {since}, labels since {labels_since}" if role is None
               else f"requests and handoffs to {role!r} since {since}")
     also = " and this session's inbox" if own else ""
-    print(f"Watching {repo}{f' and its code repo {config.code_repo()}' if config.split else ''}: {detail}{also}",
-          file=sys.stderr)
+    external = [view.code_repo() for view in config.code_configs() if view.split]
+    codes = f" and its code repo{'s' if len(external) > 1 else ''} {', '.join(external)}" if external else ""
+    print(f"Watching {repo}{codes}: {detail}{also}", file=sys.stderr)
 
     def nap(seconds: float) -> int | None:
         """Sleep until the next poll or return the watch exit code on an inbox wake."""
@@ -2136,8 +2165,7 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                  command_observed=command_observed, next_stale=next_stale, next_idle=next_idle) -> SimpleNamespace:
             versions = {}
             found = collect(config, repo, since, labels_since, seen, skip, role, versions)
-            pr_found, pr_pending = pr_wakes(config, config.code_repo(), role, pr_reported, pr_observed,
-                                            set() if config.split else skip)
+            pr_found, pr_pending = pr_wakes(config, config.code_repo(), role, pr_reported, pr_observed, skip)
             quiet, idle_found, design_found, pending, stale_ids = [], [], [], observed, set()
             wait_found = finished_waits(config, repo, since, wait_reported, wait_checked, skip) if role is None else []
             close_found = closable_tickets(config, repo, since, close_reported, close_checked, skip) if role is None else []

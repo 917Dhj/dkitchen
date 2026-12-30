@@ -369,6 +369,8 @@ def review(args, config: Config) -> int:
     explicit_repo = getattr(args, "repo", None)
     if explicit_repo is not None and not kitchens.REPO.fullmatch(explicit_repo):
         return fail(f"--repo must look like owner/name, not {explicit_repo!r}")
+    if explicit_repo:
+        config = config.for_code(explicit_repo)
     code_repo = config.code_repo() if explicit_repo is not None else None
     cross_repo = explicit_repo is not None and not _same_repo(explicit_repo, code_repo)
     if config.shared and not cross_repo and getattr(args, "ticket", None) is None:
@@ -484,6 +486,8 @@ def merge(args, config: Config) -> int:
     explicit_repo = getattr(args, "repo", None)
     if explicit_repo is not None and not kitchens.REPO.fullmatch(explicit_repo):
         return fail(f"--repo must look like owner/name, not {explicit_repo!r}")
+    if explicit_repo:
+        config = config.for_code(explicit_repo)
     code_repo = config.code_repo()
     cross_repo = explicit_repo is not None and not _same_repo(explicit_repo, code_repo)
     repo = explicit_repo if cross_repo else code_repo
