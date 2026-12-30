@@ -22,18 +22,20 @@ Watches on the same host share a GitHub poll cache with ETag revalidation under 
 
 ## Orca Bot inbox
 
-In the assigned Bot's owner Home Chat, enter the kitchen. Verify the Bot and chat with `ding status --role <role>`. Use its `generation` for `<N>` throughout this assignment. Choose one way to collect mail per role.
+In the owner's Home Chat, a Bot with one current role can watch and collect mail from its home directory. Choose one wake method per role.
 
 **Daemon task (recommended for agy).** Have the operator disable any Automation for this role and stop its persistent watch before switching.
 
-1. Use `run_command` to run `ding watch --via orca-bot --for <role> --until-ready --generation <N>` alone, exactly as shown. Single-quote names with spaces or parentheses. Use a simple alias for names with special characters. Omit `--background`, `--stop`, `&` and redirection.
+1. Use `run_command` to run only `ding watch`. Omit `cd`, shell operators and flags.
    Pass the required `WaitMsBeforeAsync` field. The dkitchen agy plugin sets it to `500` and enables `IsDaemon` automatically. Without the hook, set `IsDaemon: true` and `WaitMsBeforeAsync: 500` explicitly.
 2. When the tool returns a task ID, end the turn without polling. Claim only if the task's completion notification or immediate result reports exit 0 and a line containing only `ORCA_INBOX_READY`. Otherwise stop and check the assignment and watch state.
-3. After acknowledging the batch, start the same task again. Never rearm after a stop or handoff.
+3. After acknowledging the batch, run `ding watch` again. Never rearm after a stop or handoff.
+
+For multiple assignments, enter the intended kitchen and check `ding status --role <role>` for the generation `<N>`. Run `ding watch --via orca-bot --for <role> --until-ready --generation <N>` there. Single-quote names with spaces or parentheses.
 
 **Scheduled wakes.** The operator starts `ding watch --via orca-bot --for <role> --background` once from a trusted local shell. It keeps running across batches. A separate Automation targets the assigned Home Chat and runs `ding ready --role <role> --generation <N>` in the kitchen before scheduled turns. Exit 0 means work, 1 healthy idle, and 2 an error. Manual turns skip this check. After a reboot, check the watch in `ding status --role <role>` and restart it if stopped.
 
-**Claiming mail.** For manual collection or after a wake, run `ding inbox --role <role> --claim --generation <N>`. Stop on error or a null `batch_id`. Handle the messages, including events from `ding watch`, under the usual approvals.
+**Claiming mail.** Run `ding inbox` for one role. For multiple assignments or a scheduled wake, use `ding inbox --role <role> --claim --generation <N>` in the kitchen. Stop on error or a null `batch_id`. Handle the messages, including events from `ding watch`, under the usual approvals.
 
 - For read-only work, run `ding inbox --ack <batch>` after completing the whole batch.
 - Before an external action, run `ding inbox --review <batch>` once. Stop if it fails. When all outcomes are verified, run `ding inbox --ack <batch> --receipt <reference>` with a nonsecret evidence reference.

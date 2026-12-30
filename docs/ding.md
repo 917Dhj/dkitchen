@@ -621,6 +621,7 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | `ding night open\|show\|close` | Orchestrator opens/closes; any role reads | Records night orders on `[log] issue`, shows the open orders and their link, or closes them. Orders expire at `--until`. Calls no model. |
 | `ding watch [--background] [--for NAME]` | A native role, in the background | Waits for GitHub activity, prints it as one batch, and exits. `--for NAME` selects requests and explicit handoffs to that role. See [Watches](../kitchen/team/watch.md). |
 | `ding watch --via orca-bot --for NAME [--background]` | Local operator | Keeps collecting matching events into the Bot's role inbox. Use `--stop` to request a graceful stop. |
+| `ding watch` | Bot owner Home Chat with one current role | Waits for mail from any directory. Run `ding inbox` to claim it. |
 | `ding watch --via orca-bot --for NAME --until-ready --generation N` | Assigned Bot's owner Home Chat | Exits with `ORCA_INBOX_READY` when the role has queued mail. The Bot claims the batch separately. |
 | `ding ready --role NAME [--generation N]` | Scheduled [Bot precheck](#scheduling-an-orca-bot-wake) | Checks for claimable work without claiming it. |
 | `ding role take NAME`<br>`ding role [NAME]`<br>`ding role NAME --to` | The holder or a peer | `take` records the holder for this host and repository. Use `--via orca-bot --bot ID` for a Bot. List holders with `ding role`, print one holder's id with NAME (exit 1 if vacant), or get its send target with `--to`. See [Role holders](#role-holders-role). |
@@ -790,15 +791,11 @@ ding role
 ding status --role Designer
 ```
 
-Use a Bot ID or a unique display name for `BOT`. The Orca CLI must be on PATH and able to identify the caller, an active local Bot and its open owner Home Chat. The registration pins the hostname digest, Bot ID and chat ID. A side chat, group chat, paused Bot or incompatible CLI cannot take the role. A hostname change breaks the binding. Hand the role back before renaming the host. These checks select a mailbox. Project approval rules still apply.
+Use a Bot ID or a unique display name for `BOT`. The Orca CLI must be on PATH and able to identify the caller, an active local Bot and its open owner Home Chat. The registration pins the hostname digest, Bot ID and chat ID. It also stores the kitchen directory on this host. After an upgrade from an older registration or a checkout move, repeat the same `role take` command once in the kitchen. The same holder keeps its address and generation. A side chat, group chat, paused Bot or incompatible CLI cannot take the role. A hostname change breaks the binding. Hand the role back before renaming the host. These checks select a mailbox. Project approval rules still apply.
 
 From a native role or another registered Bot, run `ding send --role Designer 'Please check the migration'`. Keep the message ID from stderr for `ding delivery`. Sending can succeed while Orca is offline. `ding role` shows availability and message counts. `ding status --role Designer` also lists open batch IDs and message IDs that need review. Availability means the CLI can find the registered chat.
 
-In the Designer Bot's owner Home Chat, claim pending mail.
-
-```bash
-ding inbox --role Designer --claim
-```
+In the owner's Home Chat, run `ding inbox` to claim pending mail. With one current role, the Bot can claim, resume, review and acknowledge a batch from its home directory. For multiple assignments, enter the intended kitchen and run `ding inbox --role Designer --claim --generation 1` with the role and generation from `ding status --role Designer`.
 
 The claim returns JSON with `batch_id` and `messages`. Stop on error or a null ID (empty inbox). Set `BATCH` to the returned ID. For read-only work, finish the whole batch and run `ding inbox --ack "$BATCH"`.
 
@@ -830,23 +827,22 @@ Both Bot watch modes use the native role filters and batching rules. The watch s
 
 For an `agy` Bot, use a daemon task to leave the chat idle between batches. Its completion notification can start a new turn without a scheduled Automation or a new user message. For another provider, first verify that its background task survives the turn and wakes the idle chat on exit. Otherwise use manual collection or [scheduled wakes](#scheduling-an-orca-bot-wake).
 
-1. In the assigned Bot's owner Home Chat, enter the kitchen. Check the Bot, chat and `generation` with `ding status --role Designer`. Replace `1` in both commands below with that generation.
-2. In `agy`, use `run_command` to run this command alone. Keep the argument order and spacing shown. Put single quotes around names with spaces or parentheses, such as `'Training designer'`. Use a simple role alias for names with special characters like `&`.
+1. In the owner's Home Chat, use `run_command` to run this command alone, even when each call starts in the Bot's home directory.
 
    ```bash
-   ding watch --via orca-bot --for Designer --until-ready --generation 1
+   ding watch
    ```
 
-   The dkitchen agy plugin includes a `PreToolUse` hook that requires `python3` on the path. In Orca it sets `IsDaemon: true` and `WaitMsBeforeAsync: 500` for this command form, even if the Bot requests `IsDaemon: false`. Include the required `WaitMsBeforeAsync` field so the call passes tool validation. Normal permission checks still apply.
-
-   If you installed only `ding`, disabled the plugin or use a different command form, set both values explicitly. Omit `--background`, `--stop`, shell `&` and redirection. When the tool returns a task ID, end the turn without polling. On first setup, have the operator check that the chat goes idle while `ding status --role Designer` shows a running watch.
-3. If the command finishes immediately, check its result. Otherwise check the task's completion notification. Proceed only on exit 0 with `ORCA_INBOX_READY` on a line by itself. The watch leaves the mail queued. Claim it in the same chat.
+   Supply the tool's required `WaitMsBeforeAsync` field. With `python3` on PATH, the dkitchen agy plugin sets it to `500` and sets `IsDaemon: true`. Without the hook, set both values explicitly. Chaining shell commands or redirecting output prevents the hook from matching. Normal permission checks still apply.
+2. When the tool returns a task ID, end the turn. Wait for a completion notification without polling. If the command exits immediately, check its result directly. Only on exit 0 with `ORCA_INBOX_READY` on its own line, claim the mail in the same chat.
 
    ```bash
-   ding inbox --role Designer --claim --generation 1
+   ding inbox
    ```
 
-4. [Handle and acknowledge the batch](#taking-a-standing-role-in-an-orca-bot). After a successful acknowledgement, repeat step 2 with the same generation. On a missing marker, error, empty claim or change of holder, stop and check `ding status --role Designer` before proceeding.
+3. [Handle and acknowledge the batch](#taking-a-standing-role-in-an-orca-bot), then run `ding watch` again. On a missing marker, error, empty claim or change of holder, stop and check `ding status --role Designer` in the kitchen.
+
+Each short command checks the live Bot and owner Home Chat and uses the unique current role and generation. If the Bot holds several roles, choose the kitchen and run `ding watch --via orca-bot --for Designer --until-ready --generation 1` there with the current role and generation. The hook also recognizes this standalone form. Single-quote names with spaces or parentheses.
 
 To verify the setup, check that the chat turn ends while `watch.state` is `running`. After the next approved message, check its ID with `ding delivery` and confirm the Bot starts another watch.
 

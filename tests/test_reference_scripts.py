@@ -233,6 +233,12 @@ def agy_watch_hook(command, *, session="fixture", tool="run_command", **args):
     return json.loads(result.stdout)
 
 
+def test_agy_watch_hook_arms_bare_home_watch():
+    assert agy_watch_hook("ding watch", IsDaemon=False) == {
+        "decision": "allow", "overwrite": {"IsDaemon": True, "WaitMsBeforeAsync": 500},
+    }
+
+
 @pytest.mark.parametrize("role, args", [
     ("Designer", {}), ("总设计（训练）", {"IsDaemon": False}), ("'Training designer'", {}),
 ])
@@ -244,10 +250,12 @@ def test_agy_watch_hook_sets_daemon_mode(role, args):
 
 @pytest.mark.parametrize("context", [{"session": None}, {"session": "  "}, {"tool": "other"}])
 def test_agy_watch_hook_requires_orca_run_command(context):
+    assert agy_watch_hook("ding watch", **context) == {"decision": "allow"}
     assert agy_watch_hook(ORCA_WATCH, **context) == {"decision": "allow"}
 
 
 @pytest.mark.parametrize("command", [
+    "ding inbox", "ding watch && true", "cd repo && ding watch", "ding watch --background",
     "echo hello", "ding watch --for Designer", "ding watch --via orca-bot --for Designer --background",
     ORCA_WATCH + " --stop", ORCA_WATCH.replace("Designer", "--help"), ORCA_WATCH.replace("Designer", "$ROLE"),
     ORCA_WATCH.replace("--generation 1", "--generation 0"), "cd repo && " + ORCA_WATCH,

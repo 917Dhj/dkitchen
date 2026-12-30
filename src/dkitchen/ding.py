@@ -3906,7 +3906,8 @@ def main(argv=None) -> int:
     sub = commands.add_parser("inbox", help="Read Claude Code, agy or Orca Bot messages",
                               description="Messages ding sends to a Claude Code or Antigravity (agy) session wait in "
                                           "its inbox. Keep `ding inbox --wait` running as a background task: it exits "
-                                          "when messages arrive, which wakes the session; start it again after handling them.")
+                                          "when messages arrive, which wakes the session; start it again after handling them. "
+                                          "In a registered Orca Bot owner Home Chat, `ding inbox` claims a JSON batch for the role.")
     sub.add_argument("session", nargs="?", help="Session id (claude:<id>, agy:<id>, or bare id; default: the calling session)")
     sub.add_argument("--role", help="Orca Bot role to claim for or acknowledge")
     sub.add_argument("--generation", type=int, help="Require this role generation when claiming")
@@ -4013,6 +4014,8 @@ def main(argv=None) -> int:
                                                          "stalled items carry \"kind\": \"stalled\"")
     sub = commands.add_parser("watch", help="Wait for GitHub activity the orchestrator must handle, then exit",
                                 description="Wait for GitHub activity the orchestrator must handle, print it, and exit. "
+                                            "In a registered Orca Bot owner Home Chat, `ding watch` waits for inbox readiness "
+                                            "and prints ORCA_INBOX_READY. "
                                             "With --for NAME, watch executor comments waiting on that role, design requests, and explicit handoffs. "
                                             "[roles.aliases] adds equivalent names; bracket/colon width is normalized. "
                                             "Configure [status] paused to suppress role wakes for paused executors. "
@@ -4345,6 +4348,8 @@ def main(argv=None) -> int:
             return roles.ready(config.load(), args.role, args.generation)
         if args.action in {"relay", "merge", "review", "log", "watch", "waits"}:
             from dkitchen import config, orchestrate, watch
+            if args.action == "watch" and len(argv) == 1 and orca.in_orca():
+                return watch.home_watch(args)
             settings = config.load()
             if args.action == "watch" and args.via == "orca-bot":
                 return watch.bot_watch(args, settings, argv[1:])
@@ -4406,12 +4411,17 @@ def main(argv=None) -> int:
             if args.receipt is not None and args.ack is None:
                 raise ValueError("--receipt requires --ack")
             has_batch = any(value is not None for value in (args.ack, args.resume, args.review))
-            if args.claim or has_batch or args.role is not None:
+            home = (orca.in_orca() and args.session is None and args.role is None
+                    and not (args.claim or args.wait or args.all))
+            if home or args.claim or has_batch or args.role is not None:
                 from dkitchen import config, roles
-                if args.session is not None or not (has_batch or args.claim and args.role):
-                    raise ValueError("use ding inbox --role NAME --claim, --resume BATCH, --review BATCH or --ack BATCH")
-                result = roles.bot_inbox(config.load(), args.role, args.ack, args.resume, generation=args.generation,
-                                         review=args.review, receipt=args.receipt)
+                if home:
+                    result = roles.home_inbox(args.ack, args.resume, review=args.review, receipt=args.receipt)
+                else:
+                    if args.session is not None or not (has_batch or args.claim and args.role):
+                        raise ValueError("use ding inbox --role NAME --claim, --resume BATCH, --review BATCH or --ack BATCH")
+                    result = roles.bot_inbox(config.load(), args.role, args.ack, args.resume, generation=args.generation,
+                                             review=args.review, receipt=args.receipt)
                 print(json.dumps(result, ensure_ascii=False))
                 return 0
             session = args.session

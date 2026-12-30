@@ -1937,7 +1937,24 @@ class BotWatch:
         raise ValueError(f"Could not confirm watch startup. Check {log} and ding status --role {self.owner.role}")
 
 
-def bot_watch(args, config: Config, options: list[str]) -> int:
+def home_watch(args) -> int:
+    from dkitchen import orca, roles
+
+    home = roles.bot_home(orca.current())
+    args.until_ready = True
+    args.generation = home.owner.generation
+    cwd = os.open(".", os.O_RDONLY)
+    try:
+        os.chdir(home.config.root)
+        return bot_watch(args, home.config, [], owner=home.owner)
+    finally:
+        try:
+            os.fchdir(cwd)
+        finally:
+            os.close(cwd)
+
+
+def bot_watch(args, config: Config, options: list[str], *, owner=None) -> int:
     from dkitchen import ding, orca, roles
 
     if args.until_ready != (args.generation is not None):
@@ -1948,7 +1965,8 @@ def bot_watch(args, config: Config, options: list[str]) -> int:
         raise ValueError("Bot watches use the role's default cursor and no Codex socket. Choose --stop or --background")
     if not math.isfinite(args.interval) or args.interval <= 0 or not math.isfinite(args.settle) or args.settle < 0:
         raise ValueError("Use a positive poll interval and a nonnegative settle time")
-    owner = roles.assignment(args.role or config.roles.orchestrator, config)
+    if owner is None:
+        owner = roles.assignment(args.role or config.roles.orchestrator, config)
     roles.bot_owner(owner, args.generation)
     if args.until_ready:
         orca.verify_current(owner.binding)
