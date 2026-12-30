@@ -282,6 +282,20 @@ When the status shows `"type": "done"` and `"worktree_missing": true`, check the
 
 The claim and local copy registry must identify the same linked worktree and executor. The parent directory must still be accessible at its original path. A missing main checkout, a symlink, a replacement checkout or an ambiguous completion blocks handback. Release and close still check jobs and preserve the local records.
 
+### Manual handback when a Worker report is lost
+
+If you have independently verified the result but Orca has lost the completion report or session, record your decision on the dispatch host. Use the original kitchen and local state. If the Worker has a follow-up, [recover it first](#recover-a-dispatch-or-hand-it-back).
+
+```bash
+ding release 42 --manual --reason 'Verified the merged change in PR #43 and checked the test results.'
+ding info '#42'
+ding close 42 --dry-run
+```
+
+The ticket stays open until you run `ding close 42`. The local executor record stores the reason, time, OS user ID and Dispatch ID. Keep secrets out of the reason. Repeating the same command preserves the first record. `ding info` shows the decision and `ding status` reports `manual_release`. This supplies no Worker reply for `ding read`.
+
+The original claim must still match the ticket. Orca must confirm that the Dispatch has settled and its Worker is inactive, or that both the Dispatch and its endpoint are gone. An unavailable Orca service, a live task, conflicting ownership, an unresolved job or a pending message blocks handback. A stale terminal handle after a runtime restart cannot establish that its process exited. Release and close keep all sessions and registered copies.
+
 ## Closing a ticket: `own` and `close`
 
 `ding claim` registers the executor's linked worktree in the ticket's local copy registry ([`copies.jsonl`](#files-ding-keeps)). The shared main checkout stays out of this registry and `ding close` never removes it. A tool that makes another copy for a ticket, such as a run snapshot or a scratch folder, registers it:
@@ -294,7 +308,7 @@ ding close 57 --dry-run                    # print the plan; change nothing
 
 `close` reads the full owner history before it writes to GitHub. If the lookup fails, the ticket stays open. Use `--dry-run` to see the decision without changing anything.
 
-**With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, all bound executors must be verified, done and explicitly released. A pending dispatch, an unresolved run, a live tmux job for the ticket or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place.
+**With an [Orca executor](#inspect-an-orca-executor) anywhere in the history**, every bound executor needs an explicit release after verified completion or [manual handback](#manual-handback-when-a-worker-report-is-lost). A pending dispatch, an unresolved run, a live tmux job for the ticket or an unverified owner blocks closure. On success, only the GitHub issue closes. All sessions and registered copies stay in place.
 
 For a shared main checkout, `release` and `close` check the executor's own runs and look for tmux jobs whose session names contain `issue<N>` (such as `issue42`) or whose working directories fall under a path registered to that ticket. An unrelated job in the same main checkout can keep running.
 
@@ -628,6 +642,7 @@ These commands carry out the kitchen's routine steps, as the house rules in [kit
 | `ding relay 42 --message TEXT [--comment TEXT]` | Orchestrator | Sends to the executor, then posts a signed ticket comment on acceptance. `--no-comment` skips the comment. For an Orca executor use `--queue` and omit `--to`. For native executors the default relay opens with the `[relay] superseding` line and uses `--steer --supersede`. Use `--queue` for plain delivery, `--interrupt` to stop the current turn first or `--to SESSION` to pick an executor when there is no owner line. |
 | `ding recover 42 [--dispatch ID]` | Operator on the dispatch host | Previews a verified [Orca follow-up](#recover-a-dispatch-or-hand-it-back) after restart. Pass the exact Dispatch ID to confirm. |
 | `ding release 42` | Operator on the dispatch host | Records [Orca handback](#recover-a-dispatch-or-hand-it-back) after checking the executor, jobs and pending messages. Keeps the ticket open and preserves the session and worktree. |
+| `ding release 42 --manual --reason TEXT` | Operator on the dispatch host | Records a [manual handback](#manual-handback-when-a-worker-report-is-lost) for an inactive Worker after independent verification. |
 | `ding review 57 a1b2c3d pass --body-file review.md` | Reviewer | Posts the review comment and a commit status on the full PR HEAD, using `[merge] review_check`. Use `changes` for a failed review. |
 | `ding review --ticket 42 pass\|changes --body-file verdict.md` | Verifier | Posts a verdict on a run stage of ticket #42 and tells its executor. See [Stage verdicts](#stage-verdicts). |
 | `ding review 57 a1b2c3d pass --ticket 42 --body-file review.md` | Reviewer, in a shared code repo | Posts the PR review as a verdict on ticket #42, whose `PR:` line names the PR, and leaves the PR alone. See [A kitchen in its own repo](#a-kitchen-in-its-own-repo). |

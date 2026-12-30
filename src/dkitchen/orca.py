@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 PREFIX = "orca-bot:"
 CHAT_PREFIX = "orca-chat:"
 HANDBACK_REQUIRED = "Orca executor not released"
+MANUAL_RELEASE = "manual_release"
 _SESSION_ID = "ORCA_AGENT_SESSION_ID"
 _CLI_TIMEOUT = 5
 _EXECUTOR_TIMEOUT = 3
@@ -53,6 +54,17 @@ def in_chat_or_terminal() -> bool:
     return in_orca() or bool(os.environ.get("ORCA_TERMINAL_HANDLE"))
 
 
+class MissingRecord(ValueError):
+    """Orca confirmed absence in the runtime that received this lookup."""
+
+
+_MISSING = {
+    ("orchestration", "worker-show"): "dispatch_not_found",
+    ("agent", "show"): "agent_unknown",
+    ("terminal", "show"): "terminal_handle_stale",
+}
+
+
 def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CLI_TIMEOUT,
               input_text: str | None = None) -> tuple[dict, str]:
     try:
@@ -63,7 +75,7 @@ def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CL
             timeout=timeout, check=True,
         )
     except subprocess.CalledProcessError as exc:
-        if command[0] == "orchestration" and exc.stdout:
+        if exc.stdout and (command[0] == "orchestration" or command[:2] in _MISSING):
             try:
                 failure = json.loads(exc.stdout, object_pairs_hook=_unique_fields)
                 if (command[1] == "worker-start" and failure["_meta"]["runtimeId"] == runtime_id
@@ -71,6 +83,10 @@ def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CL
                     from dkitchen.orca_worker import LaunchError
                     raise LaunchError(failure["result"]) from None
                 error = failure["error"]
+                if (command[:2] in _MISSING and runtime_id and failure["ok"] is False
+                        and failure["_meta"]["runtimeId"] == runtime_id and "result" not in failure
+                        and error["code"] == _MISSING[command[:2]]):
+                    raise MissingRecord(error["code"]) from None
                 if (command[1] == "send" and failure["ok"] is False and failure["_meta"]["runtimeId"] == runtime_id
                         and error["code"] in ("recipient_busy", "recipient_unreachable")
                         and error["data"]["effectsApplied"] is False):
@@ -220,6 +236,13 @@ def _conflicting_chat(binding: dict, thread_id: str) -> bool:
     ) for other in _executor_records())
 
 
+def conflicting_worker(binding: dict) -> bool:
+    return any(other["thread_id"] != binding["thread_id"] and other.get("host") == binding["host"]
+               and (other.get("session_id") == binding["session_id"]
+                    or binding["chat_id"] is not None and other.get("chat_id") == binding["chat_id"])
+               for other in _executor_records())
+
+
 def executor_worktree(cwd: Path, *, shared_main: bool = False, timeout: float = _CLI_TIMEOUT) -> dict:
     """Require the exact local Git worktree, regardless of which tool created it."""
     try:
@@ -311,6 +334,16 @@ def valid_executor_fields(row: dict) -> bool:
     fields = {*EXECUTOR_FIELDS, "released", "pending"}
     if worker:
         fields.update(WORKER_FIELDS)
+        if "manual_release" in row:
+            audit = row["manual_release"]
+            if (not isinstance(audit, dict) or set(audit) != {"reason", "timestamp_ns", "uid", "dispatch_id"}
+                    or not isinstance(audit["reason"], str) or not audit["reason"].strip()
+                    or type(audit["timestamp_ns"]) is not int or audit["timestamp_ns"] <= 0
+                    or type(audit["uid"]) is not int or audit["uid"] < 0
+                    or audit["dispatch_id"] != row["dispatch_id"]
+                    or row.get("released") is not True or row.get("pending") is not False):
+                return False
+            fields.add("manual_release")
         if "previous_dispatches" in row:
             fields.update(RECOVERY_FIELDS)
         if row.get("shared_main") is True:
@@ -325,8 +358,8 @@ def valid_executor_fields(row: dict) -> bool:
             and isinstance(row["released"], bool) and isinstance(row["pending"], bool))
 
 
-def executor_status(repo: str, number: int, thread_id: str, *, deadline: float | None = None) -> ExecutorStatus:
-    """Only the pinned local executor can establish that a released ticket has finished."""
+def executor_status(repo: str, number: int, thread_id: str, *, deadline: float | None = None,
+                    manual: bool = False) -> ExecutorStatus:
     def unknown(reason: str) -> ExecutorStatus:
         return ExecutorStatus(thread_id, "unknown", "Orca executor", "", None, f"Orca executor unknown: {reason}")
 
@@ -343,6 +376,9 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
     if not valid_executor_fields(row):
         return unknown("invalid local binding")
     worker = "dispatch_id" in row
+    manual = manual or "manual_release" in row
+    if manual and (not worker or row["pending"] or not _identifier(row["instance_id"])):
+        return unknown("manual handback requires a claimed Worker")
     session = row["session_id"]
     workspace, _, cwd = row["worktree_id"].partition("::")
     if not workspace or not cwd.startswith("/") or "\0" in cwd or not _identifier(session):
@@ -350,17 +386,21 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
     try:
         if row["host"] != local_host():
             return unknown("binding belongs to another host")
-        if _conflicting_chat(row, thread_id):
+        conflict = conflicting_worker(row) if manual else _conflicting_chat(row, thread_id)
+        if conflict:
             return unknown("conflicting chat bindings")
         remaining = end - time.monotonic()
         if remaining <= 0:
             return unknown("status deadline exceeded")
         missing = worker and worker_worktree_missing(row)
+        runtime = row["runtime_id"]
+        if manual:
+            _, runtime = local_status(timeout=remaining)
         if "instance_id" in row and not missing:
-            _check_worktree(row, timeout=remaining)
+            _check_worktree(dict(row, runtime_id=runtime), timeout=max(0, end - time.monotonic()))
         if worker:
             from dkitchen import orca_worker
-            if missing or "previous_dispatches" in row:
+            if manual or missing or "previous_dispatches" in row:
                 from dkitchen.ding import dispatch_record, same_executor
                 intent = dispatch_record(repo, number)
                 if not intent or intent["phase"] != "claimed" or not same_executor(intent, row):
@@ -368,12 +408,20 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
             if row["cwd"] != cwd:
                 return unknown("worker worktree changed")
             proof = dict(row, worktree_missing=True) if missing else row
-            status = orca_worker.status(proof, deadline=end)
+            if manual:
+                orca_worker.check_inactive(proof, runtime, deadline=end)
+                status = ExecutorStatus(thread_id, MANUAL_RELEASE, row["name"], cwd, None,
+                                        None if row["released"] else HANDBACK_REQUIRED,
+                                        shared_main=row.get("shared_main", False), worktree_missing=missing)
+            else:
+                status = orca_worker.status(proof, deadline=end)
             if missing:
                 worker_worktree_missing(proof)
             return status if _executor_record(path) == row else unknown("binding changed during status check")
         place = _chat_place(row, end)
     except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        if manual:
+            return unknown("cannot confirm an inactive Worker without a successor")
         if worker:
             reason = "cannot verify local Worker, worktree or completion"
             if row["mode"] == "structured" and not row["pending"] and not row["released"]:
@@ -550,8 +598,8 @@ def wait_executor(binding: dict, request_id: str) -> dict:
     return {"request_id": request_id, "state": state, "outcome": outcome}
 
 
-def local_status() -> tuple[dict, str]:
-    status, runtime_id = _metadata("status")
+def local_status(*, timeout: float = _CLI_TIMEOUT) -> tuple[dict, str]:
+    status, runtime_id = _metadata("status", timeout=timeout)
     target, runtime = status.get("target"), status.get("runtime")
     if (not isinstance(target, dict) or target.get("kind") != "local"
             or not isinstance(runtime, dict) or runtime.get("reachable") is not True

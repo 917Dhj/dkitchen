@@ -578,13 +578,14 @@ def live_owners(call, owners: list[str]) -> list[dict]:
 
 
 def executor_checks(repo: str, number: int, threads: list[str], *,
-                    owners: tuple[str, ...] = ()) -> tuple[orca.ExecutorStatus, ...]:
+                    owners: tuple[str, ...] = (), manual_thread: str | None = None) -> tuple[orca.ExecutorStatus, ...]:
     if not threads:
         return ()
     from dkitchen import copies
 
     deadline = time.monotonic() + 3
-    checks = [orca.executor_status(repo, number, thread, deadline=deadline) for thread in threads]
+    checks = [orca.executor_status(repo, number, thread, deadline=deadline, manual=thread == manual_thread)
+              for thread in threads]
     targets = {owner.removeprefix(orca.CHAT_PREFIX) for owner in owners} | set(threads)
     roots = copies.ticket_roots(repo, number, checks)
     try:
@@ -614,7 +615,7 @@ def orca_owner_threads(repo: str, number: int, owners: list[str]) -> list[str]:
 
 
 def inspect_ticket_owners(repo: str, number: int, path: str | None, *,
-                          owners: list[str] | None = None) -> TicketOwnerStatus:
+                          owners: list[str] | None = None, manual_thread: str | None = None) -> TicketOwnerStatus:
     """Inspect a ticket's owners: who is working right now, which Codex owners are idle/unarchived,
     and whether Codex owners could not be fully verified across App Server sockets."""
     if owners is None:
@@ -626,7 +627,13 @@ def inspect_ticket_owners(repo: str, number: int, path: str | None, *,
     codex_unreachable = False
     probe_errors: list[str] = []
     missing_codex: list[str] = []
-    chats = executor_checks(repo, number, marked, owners=tuple(owners))
+    chats = executor_checks(repo, number, marked, owners=tuple(owners), manual_thread=manual_thread)
+    if any(chat.state == orca.MANUAL_RELEASE for chat in chats):
+        row = dispatch_record(repo, number)
+        if (not row or not isinstance(row.get("owners"), list) or marked != [row["thread_id"]]
+                or owners != [*row["owners"], orca.CHAT_PREFIX + row["thread_id"]]
+                or issue_session(number, repo=repo) != orca.CHAT_PREFIX + row["thread_id"]):
+            raise ValueError("Manual release requires the original Worker on the ticket")
     working.extend({"id": orca.CHAT_PREFIX + chat.thread_id, "name": chat.name}
                    for chat in chats if chat.state == "working")
     if codex:
@@ -722,6 +729,8 @@ def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
     for chat in status.orca_owners:
         if chat.blocker:
             raise ValueError(f"Cannot replace executor on {repo}#{number}: {chat.blocker}")
+        if chat.state == orca.MANUAL_RELEASE:
+            raise ValueError("Manual release permits ticket closure only")
     live_by_id = {owner["id"]: owner for owner in status.working}
     for owner in status.idle_codex:
         live_by_id.setdefault(owner["id"], {"id": owner["id"], "name": owner.get("name")})
@@ -3573,6 +3582,8 @@ def show_executor(args, target: str) -> int:
         if (chat.state != "unknown" and (binding := orca._executor_record(orca.executor_path(thread)))
                 and "dispatch_id" in binding):
             result["worker"] = {key: binding[key] for key in ("executor", "mode", "run_id", "task_id", "dispatch_id")}
+            if "manual_release" in binding:
+                result["manual_release"] = binding["manual_release"]
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -3580,7 +3591,11 @@ def show_executor(args, target: str) -> int:
 def outstanding_messages(row: dict) -> set[str]:
     # Worker completion covers the initial spec. Only separate handoffs have delivery IDs.
     outstanding = set() if "dispatch_id" in row else {row["client_message_id"]}
-    with sent_log().open(encoding="utf-8") as events:
+    try:
+        events = run_registry().with_name("sent.jsonl").open(encoding="utf-8")
+    except FileNotFoundError:
+        return outstanding
+    with events:
         for line in events:
             if row["session_id"] not in line:
                 continue
@@ -3624,9 +3639,7 @@ def recover_executor(repo: str, number: int, dispatch: str | None) -> int:
         if (not isinstance(row.get("owners"), list) or owners != [*row["owners"], orca.CHAT_PREFIX + thread]
                 or orca_owner_threads(repo, number, owners) != [thread] or ticket_state(f"{repo}#{number}") != "open"):
             raise ValueError("Recovery requires the original owner on the open ticket")
-        if any(other["thread_id"] != thread and other.get("host") == binding["host"]
-               and (other.get("chat_id") == binding["chat_id"] or other.get("session_id") == binding["session_id"])
-               for other in orca._executor_records()):
+        if orca.conflicting_worker(binding):
             raise ValueError("Conflicting Orca Worker bindings")
         missing = orca.worker_worktree_missing(binding)
         if missing:
@@ -3668,7 +3681,7 @@ def recover_executor(repo: str, number: int, dispatch: str | None) -> int:
         return 0
 
 
-def release_executor(repo: str, number: int) -> int:
+def release_executor(repo: str, number: int, *, manual_reason: str | None = None) -> int:
     """Record explicit operator handback. Keep the dispatch, session and worktree."""
     from dkitchen import copies
 
@@ -3678,13 +3691,21 @@ def release_executor(repo: str, number: int) -> int:
             raise ValueError("No claimed Orca executor for this ticket")
         thread = row["thread_id"]
         path = orca.executor_path(thread)
-        binding = json.loads(path.read_text(encoding="utf-8"))
-        if not same_executor(row, binding):
+        binding = orca._executor_record(path)
+        if not binding or not orca.valid_executor_fields(binding) or not same_executor(row, binding):
             raise ValueError("Orca executor no longer matches this dispatch")
+        manual = manual_reason is not None
+        if manual and (not manual_reason.strip() or "dispatch_id" not in binding
+                       or binding["pending"] or binding["host"] != orca.local_host()):
+            raise ValueError("Manual release requires a local claimed Worker and a reason")
         if binding.get("released") is True:
+            if manual and binding.get("manual_release", {}).get("reason") != manual_reason:
+                raise ValueError("Cannot change a recorded handback")
             print(f"Orca executor already released for {repo}#{number}")
             return 0
-        status = inspect_ticket_owners(repo, number, None)
+        if manual and ticket_state(f"{repo}#{number}") != "open":
+            raise ValueError("Manual release requires an open ticket")
+        status = inspect_ticket_owners(repo, number, None, manual_thread=thread if manual else None)
         if len(status.orca_owners) != 1 or status.orca_owners[0].thread_id != thread:
             raise ValueError("Orca executor no longer matches the ticket")
         chat = status.orca_owners[0]
@@ -3695,14 +3716,18 @@ def release_executor(repo: str, number: int) -> int:
             raise ValueError(f"Cannot release Orca executor: {reason}")
         if outstanding := outstanding_messages(row):
             raise ValueError("Check pending Orca messages with ding delivery ID: " + ", ".join(sorted(outstanding)))
-        current, checked = orca.verified_claim(thread)
-        if current != binding or checked != chat:
+        checked = orca.executor_status(repo, number, thread, manual=manual)
+        if checked != chat or orca._executor_record(path) != binding or dispatch_record(repo, number) != row:
             raise ValueError("Orca executor changed during handback")
         released = dict(binding, released=True)
+        if manual:
+            released["manual_release"] = {"reason": manual_reason, "uid": os.getuid(),
+                                          "timestamp_ns": time.time_ns(), "dispatch_id": binding["dispatch_id"]}
         if checked.worktree_missing:
             released["worktree_missing"] = True
         save_dispatch(path, released)
-        print(f"Released Orca executor for {repo}#{number}. Session and worktree records preserved.")
+        action = "Manually released" if manual else "Released"
+        print(f"{action} Orca executor for {repo}#{number}. Session and worktree records preserved.")
         return 0
 
 
@@ -3991,8 +4016,12 @@ def main(argv=None) -> int:
                                           "the ticket before confirming its Dispatch ID. This keeps the Worker claimed.")
     sub.add_argument("ticket", type=int, metavar="N", help="Ticket number in this kitchen")
     sub.add_argument("--dispatch", metavar="ID", help="Confirm this exact successor. Omit to preview without changes.")
-    sub = commands.add_parser("release", help="Record handback of an idle Orca executor after checking its jobs and messages")
+    sub = commands.add_parser("release", allow_abbrev=False,
+                              help="Record handback of an idle Orca executor after checking its jobs and messages")
     sub.add_argument("ticket", type=int, metavar="N", help="Ticket number in this kitchen")
+    sub.add_argument("--manual", action="store_true",
+                     help="Record independent verification of an inactive Worker when the completion report is lost")
+    sub.add_argument("--reason", help="Required with --manual. Saved in the local executor record.")
     sub = commands.add_parser("claim", help="Post this session's owner line on a ticket and print the next step",
                               description="The executor posts its owner marker with a status block. "
                                           "An Orca Worker must claim from the dispatched worktree.")
@@ -4352,6 +4381,9 @@ def main(argv=None) -> int:
         parser.error("--parent must be a positive issue number")
     if getattr(args, "deps_open", None) is not None and not args.deps_open.strip():
         parser.error("--deps-open requires a nonempty reason")
+    if args.action == "release" and (args.manual != (args.reason is not None)
+                                     or args.manual and not args.reason.strip()):
+        parser.error("release --manual requires a nonempty --reason and vice versa")
     if args.action in {"own", "close", "release"} and args.ticket <= 0:
         parser.error("ticket must be a positive issue number")
     if args.action == "rule":
@@ -4511,7 +4543,7 @@ def main(argv=None) -> int:
         if args.action == "recover":
             return recover_executor(github_repository(), args.ticket, args.dispatch)
         if args.action == "release":
-            return release_executor(github_repository(), args.ticket)
+            return release_executor(github_repository(), args.ticket, manual_reason=args.reason)
         if args.action == "claim":
             return claim_task(args)
         if args.action in {"own", "close"}:

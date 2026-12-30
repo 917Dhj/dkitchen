@@ -688,7 +688,12 @@ def close(args, settings: Config) -> int:
             if owner_status.orca_owners and (reason := _orca_close_blocker(repo, args.ticket, owner_status)):
                 return fail(f"cannot close {ticket}: {reason}")
             for chat in owner_status.orca_owners:
-                if chat.worktree_missing and orca.executor_status(repo, args.ticket, chat.thread_id) != chat:
+                manual = chat.state == orca.MANUAL_RELEASE
+                if manual:
+                    row = ding.dispatch_record(repo, args.ticket)
+                    if not row or ding.outstanding_messages(row):
+                        return fail(f"cannot close {ticket}: unresolved Worker messages")
+                if (manual or chat.worktree_missing) and orca.executor_status(repo, args.ticket, chat.thread_id) != chat:
                     return fail(f"cannot close {ticket}: Orca Worker changed during verification")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         return fail(f"could not verify owners for {ticket}: {exc}")

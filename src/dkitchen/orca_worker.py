@@ -151,7 +151,8 @@ def _check_ownership(binding: dict, shown: dict, owner: dict) -> None:
         _expect(terminal, sessionId=binding["chat_id"])
 
 
-def _check_worker(binding: dict, shown: dict, *, launching: bool = False, successor: dict | None = None) -> None:
+def _check_worker(binding: dict, shown: dict, *, launching: bool = False, successor: dict | None = None,
+                  manual: bool = False) -> None:
     dispatch_id, handle = binding["dispatch_id"], binding["session_id"]
     tree = binding["worktree_id"]
     dispatch, worker = _object(shown, "dispatch"), _object(shown, "worker")
@@ -168,15 +169,16 @@ def _check_worker(binding: dict, shown: dict, *, launching: bool = False, succes
         _expect(options, worktree="path:" + binding["cwd"], agent=_provider(binding))
         _expect(_object(options, "mode"), mode=binding["mode"])
     process = dispatch.get("processIncarnation")
+    observed = observation.get("status") in ("live", "exited") and observation.get("exactWorker") is True
     if ("server" in shown or shown.get("handedOnTo") != followed_by
             or not isinstance(process, str) or not process or (not launching and process != binding.get("process_id"))
             or (binding["mode"] == "structured" and process != f"structured:{binding['chat_id']}")
-            or observation.get("status") not in ("live", "exited") or observation.get("exactWorker") is not True):
+            or not observed and not (manual and observation.get("status") in ("missing", "unverifiable"))):
         raise orca.ExecutorError("Orca worker identity is unavailable")
     owner = successor or binding
     _expect(resource, ownershipState="owned", ownerDispatchId=owner["dispatch_id"], worktreeId=tree,
             terminalHandle=handle, endpointIncarnation=process, endpointId=owner["runtime_id"])
-    if "previous_dispatches" in owner or owner.get("worktree_missing"):
+    if manual or "previous_dispatches" in owner or owner.get("worktree_missing"):
         _check_ownership(binding, shown, owner)
 
 
@@ -185,6 +187,53 @@ def _show(binding: dict, deadline: float, *, launching: bool = False) -> dict:
     shown = _lookup(binding["dispatch_id"], binding["runtime_id"], deadline)
     _check_worker(binding, shown, launching=launching)
     return shown
+
+
+def _check_endpoint_gone(binding: dict, runtime: str, deadline: float) -> None:
+    if binding["mode"] == "structured":
+        if binding["process_id"] != "structured:" + binding["chat_id"]:
+            raise orca.ExecutorError("Orca Chat identity changed")
+        command = ("agent", "show", "orca_session_id:" + binding["chat_id"])
+    else:
+        # A terminal handle from another runtime can be stale while its process still runs.
+        if runtime != binding["runtime_id"]:
+            raise orca.ExecutorError("Cannot verify a missing terminal across an Orca restart")
+        command = ("terminal", "show", "--terminal", binding["session_id"])
+    try:
+        orca._metadata(*command, runtime_id=runtime, timeout=_remaining(deadline))
+    except orca.MissingRecord:
+        return
+    raise orca.ExecutorError("Orca still knows the original Worker endpoint")
+
+
+def check_inactive(binding: dict, runtime: str, *, deadline: float) -> None:
+    """Manual handback can replace a completion report, never a check for live work."""
+    _check_pins(binding)
+    try:
+        shown = _lookup(binding["dispatch_id"], runtime, deadline)
+    except orca.MissingRecord:
+        _check_endpoint_gone(binding, runtime, deadline)
+        return
+    _check_worker(binding, shown, manual=True)
+    dispatch, worker = shown["dispatch"], shown["worker"]
+    projection = _object(shown, "projection")
+    _expect(projection, dispatchId=binding["dispatch_id"], taskId=binding["task_id"], runId=binding["run_id"])
+    outcome = {"completed": "succeeded", "failed": "failed"}.get(dispatch.get("status"))
+    if not outcome:
+        raise orca.ExecutorError("Orca Dispatch is still open")
+    _expect(worker, stage="settled", state=outcome)
+    _expect(projection, outcome=outcome)
+    activity = _object(projection, "stage").get("activity")
+    if activity not in ("done", "unknown"):
+        raise orca.ExecutorError("Orca Worker may still be working")
+    observation = shown["observation"]["status"]
+    if observation == "live":
+        _expect(_object(projection, "stage"), activity="done")
+        _expect(_object(projection, "evidence"), liveStatus="fresh")
+    elif observation != "exited":
+        if shown["observation"].get("addressable") is True:
+            raise orca.ExecutorError("Orca still reports an addressable Worker")
+        _check_endpoint_gone(binding, runtime, deadline)
 
 
 def _active(shown: dict) -> None:
