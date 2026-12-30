@@ -64,6 +64,13 @@ def _check_pins(binding: dict) -> None:
         raise orca.ExecutorError("Invalid Orca worker binding")
 
 
+def _agent_terminal(effects: list[dict]) -> dict:
+    terminals = [e for e in effects if e.get("kind") == "terminal" and e.get("role") == "agent"]
+    if len(terminals) != 1:
+        raise orca.ExecutorError("Expected one Orca worker terminal")
+    return terminals[0]
+
+
 def receipt(binding: dict, result: dict) -> dict:
     """The worker must own a newly created endpoint in the exact reused checkout."""
     launch = _object(result, "launch")
@@ -71,18 +78,18 @@ def receipt(binding: dict, result: dict) -> dict:
     mode = _object(result, "mode").get("mode")
     effects = orca._rows(result, "effects")
     trees = [e for e in effects if e.get("kind") == "worktree"]
-    terminals = [e for e in effects if e.get("kind") == "terminal" and e.get("role") == "agent"]
+    terminal = _agent_terminal(effects)
     inputs = [e for e in effects if e.get("kind") == "dispatch_input"]
     if (result.get("state") != "ready" or result.get("stage") != "input_accepted"
             or result.get("turnStart") != "observed" or result.get("keptOpen") is not True
             or _object(result, "mutation").get("replayed") is not False
             or not all(_object(launch, k).get("agent") == agent for k in ("requested", "effective"))
             or len(trees) != 1 or trees[0].get("id") != binding["worktree_id"] or trees[0].get("action") != "reused"
-            or len(terminals) != 1 or terminals[0].get("action") != "created"
+            or terminal.get("action") != "created"
             or len(inputs) != 1 or inputs[0].get("role") != "agent" or inputs[0].get("state") != "accepted"
-            or inputs[0].get("id") != terminals[0].get("id")):
+            or inputs[0].get("id") != terminal.get("id")):
         raise orca.ExecutorError("Orca did not confirm the requested worker launch")
-    pins = dict(_ids(result), session_id=terminals[0].get("id"), mode=mode, chat_id=terminals[0].get("sessionId"))
+    pins = dict(_ids(result), session_id=terminal.get("id"), mode=mode, chat_id=terminal.get("sessionId"))
     _check_pins(pins)
     return pins
 
@@ -108,27 +115,71 @@ def _expect(row: dict, **fields) -> None:
         raise orca.ExecutorError("Orca worker moved, changed or is unavailable")
 
 
-def _show(binding: dict, deadline: float, *, launching: bool = False) -> dict:
-    _check_pins(binding)
-    dispatch_id, handle = binding["dispatch_id"], binding["session_id"]
-    tree, runtime = binding["worktree_id"], binding["runtime_id"]
+def _lookup(dispatch_id: str, runtime: str, deadline: float) -> dict:
     shown, _ = orca._metadata("orchestration", "worker-show", "--dispatch", dispatch_id, "--full",
                               runtime_id=runtime, timeout=_remaining(deadline))
+    return shown
+
+
+def _check_handoff(binding: dict, shown: dict, owner: dict) -> None:
+    worker, projection = shown["worker"], _object(shown, "projection")
+    options, resource = worker["startOptions"], shown["terminalResource"]
+    agent = _provider(binding)
+    _expect(_object(_object(options, "launch"), "effective"), agent=agent)
+    if projection.get("provider") is not None:
+        _expect(_object(projection, "provider"), id=agent)
+    prior = [entry["dispatch_id"] for entry in owner["previous_dispatches"]]
+    _expect(resource, id=owner["resource_id"], originDispatchId=prior[0], priorOwnerDispatchIds=prior,
+            releaseState="retained", releaseRequestedAt=None, releaseCompletedAt=None, releaseError=None)
+    state = "owned" if binding["dispatch_id"] == owner["dispatch_id"] else "transferred"
+    _expect(_object(projection, "resource"), id=owner["resource_id"], ownerDispatchId=owner["dispatch_id"],
+            state=state, releaseState="retained")
+    if "previous_dispatches" not in binding:
+        return
+    previous = binding["previous_dispatches"][-1]["dispatch_id"]
+    _expect(shown["dispatch"], followUpOf=previous)
+    # Orca addresses the reused structured Chat as a terminal in follow-up start options.
+    _expect(options, worktree="id:" + binding["worktree_id"], terminal=binding["session_id"], agent=None)
+    _expect(_object(options, "mode"), mode="terminal")
+    terminal = _agent_terminal(orca._rows(worker, "effects"))
+    _expect(terminal, action="reused", id=binding["session_id"])
+    if "sessionId" in terminal:
+        _expect(terminal, sessionId=binding["chat_id"])
+
+
+def _check_worker(binding: dict, shown: dict, *, launching: bool = False, successor: dict | None = None) -> None:
+    dispatch_id, handle = binding["dispatch_id"], binding["session_id"]
+    tree = binding["worktree_id"]
     dispatch, worker = _object(shown, "dispatch"), _object(shown, "worker")
     options, observation = _object(worker, "startOptions"), _object(shown, "observation")
+    resource = _object(shown, "terminalResource")
+    followed_by = successor["dispatch_id"] if successor else None
     _expect(dispatch, id=dispatch_id, runId=binding["run_id"], taskId=binding["task_id"], assigneeHandle=handle,
-            hostScope={"kind": "local", "hostId": "local"}, followedBy=None)
-    _expect(worker, dispatchId=dispatch_id, agentTerminalHandle=handle, runtimeEpoch=runtime, worktreeId=tree)
-    _expect(options, resolvedWorktreeId=tree, worktree="path:" + binding["cwd"], agent=_provider(binding))
-    _expect(_object(options, "mode"), mode=binding["mode"])
+            hostScope={"kind": "local", "hostId": "local"}, followedBy=followed_by)
+    _expect(worker, dispatchId=dispatch_id, agentTerminalHandle=handle, runtimeEpoch=binding["runtime_id"], worktreeId=tree)
+    _expect(options, resolvedWorktreeId=tree)
+    if launching or "previous_dispatches" not in binding:
+        if dispatch.get("followUpOf") is not None:
+            raise orca.ExecutorError("Unexpected Orca worker follow-up")
+        _expect(options, worktree="path:" + binding["cwd"], agent=_provider(binding))
+        _expect(_object(options, "mode"), mode=binding["mode"])
     process = dispatch.get("processIncarnation")
-    if ("server" in shown or shown.get("handedOnTo") is not None
+    if ("server" in shown or shown.get("handedOnTo") != followed_by
             or not isinstance(process, str) or not process or (not launching and process != binding.get("process_id"))
             or (binding["mode"] == "structured" and process != f"structured:{binding['chat_id']}")
             or observation.get("status") not in ("live", "exited") or observation.get("exactWorker") is not True):
         raise orca.ExecutorError("Orca worker identity is unavailable")
-    _expect(_object(shown, "terminalResource"), ownershipState="owned", ownerDispatchId=dispatch_id,
-            worktreeId=tree, terminalHandle=handle, endpointIncarnation=process, endpointId=runtime)
+    owner = successor or binding
+    _expect(resource, ownershipState="owned", ownerDispatchId=owner["dispatch_id"], worktreeId=tree,
+            terminalHandle=handle, endpointIncarnation=process, endpointId=owner["runtime_id"])
+    if "previous_dispatches" in owner:
+        _check_handoff(binding, shown, owner)
+
+
+def _show(binding: dict, deadline: float, *, launching: bool = False) -> dict:
+    _check_pins(binding)
+    shown = _lookup(binding["dispatch_id"], binding["runtime_id"], deadline)
+    _check_worker(binding, shown, launching=launching)
     return shown
 
 
@@ -182,7 +233,10 @@ def completion(pins: dict, messages: list[dict]) -> dict:
 
 
 def status(binding: dict, *, deadline: float) -> orca.ExecutorStatus:
-    shown = _show(binding, deadline)
+    return _status(binding, _show(binding, deadline), deadline)
+
+
+def _status(binding: dict, shown: dict, deadline: float) -> orca.ExecutorStatus:
     dispatch, worker = shown["dispatch"], shown["worker"]
     projection = _object(shown, "projection")
     _expect(projection, dispatchId=binding["dispatch_id"], taskId=binding["task_id"], runId=binding["run_id"])
@@ -210,3 +264,35 @@ def status(binding: dict, *, deadline: float) -> orca.ExecutorStatus:
         blocker = "Orca dispatch pending reconciliation"
     return orca.ExecutorStatus(binding["thread_id"], state, binding["name"], binding["cwd"], reply, blocker,
                                shared_main=binding.get("shared_main") is True)
+
+
+def recover(binding: dict, runtime_id: str, *, deadline: float) -> dict:
+    _check_pins(binding)
+    if binding["mode"] != "structured" or not orca._identifier(runtime_id) or runtime_id == binding["runtime_id"]:
+        raise orca.ExecutorError("Expected a structured Worker on a previous Orca runtime")
+    old = _lookup(binding["dispatch_id"], runtime_id, deadline)
+    dispatch = _object(old, "dispatch")
+    _expect(dispatch, status="failed")
+    _expect(_object(old, "worker"), state="failed", stage="settled")
+    _expect(_object(old, "projection"), dispatchId=binding["dispatch_id"], taskId=binding["task_id"],
+            runId=binding["run_id"], outcome="failed")
+    next_id = dispatch.get("followedBy")
+    if not orca._identifier(next_id) or next_id == binding["dispatch_id"]:
+        raise orca.ExecutorError("No Orca worker follow-up")
+    previous = {key: binding[key] for key in orca.ROUTE_FIELDS}
+    resource_id = binding.get("resource_id", _object(old, "terminalResource").get("id"))
+    if not orca._identifier(resource_id):
+        raise orca.ExecutorError("Missing Orca worker terminal resource")
+    candidate = dict(binding, runtime_id=runtime_id, dispatch_id=next_id, resource_id=resource_id,
+                     previous_dispatches=[*binding.get("previous_dispatches", []), previous])
+    _check_worker(binding, old, successor=candidate)
+    shown = _lookup(next_id, runtime_id, deadline)
+    candidate["task_id"] = _object(shown, "dispatch").get("taskId")
+    _check_pins(candidate)
+    _check_worker(candidate, shown)
+    if any(candidate[key] == entry[key] for entry in candidate["previous_dispatches"] for key in orca.ROUTE_FIELDS):
+        raise orca.ExecutorError("Orca worker follow-up repeats a previous route")
+    current = _status(candidate, shown, deadline)
+    if shown["dispatch"]["status"] != "dispatched" and current.state != "done":
+        raise orca.ExecutorError("Orca worker follow-up has not finished its last turn")
+    return candidate
