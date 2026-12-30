@@ -33,7 +33,8 @@ For runs that leave code unchanged, Workers on different tickets can share the m
 ding new --via orca --executor codex --issue 42 --cwd "$WT" --name 'Ablation' --message-file brief.md
 ```
 
-- Keep the Dispatch ID. A Bot delegates directly. A native caller uses a temporary Orca terminal with no extra model. The Worker runs `ding claim` at the checkout root to receive the assignment. Report completion through the Worker protocol.
+- Keep the Dispatch ID. A Bot delegates directly. A native caller uses a temporary Orca terminal with no extra model. The Worker runs `ding claim` at the checkout root to receive the assignment.
+- While waiting for review, approval, a decision, CI or a long-running job, follow the ticket's status rules and end only the turn. Leave the Dispatch open for notifications. Send `worker_done` once the entire assignment succeeds or definitively fails.
 - Address the claimed Worker by ticket. `ding relay 42 --queue --message 'Read the latest ruling'` targets that Dispatch without starting a follow-up. A busy Worker may refuse the handoff. Leave out `--to`, `--steer`, `--supersede` and `--interrupt`.
 - Check an accepted handoff with `ding delivery ID`. For a job, add `--record PATH` with its exit record. A read receipt confirms delivery. Use `ding read '#42'` for the completed Worker's report. Preserve uncertain receipts and avoid resending, rerunning a job or dispatching a second executor.
-- Once the Worker has finished, the operator checks outstanding receipts on the original host and runs `ding release 42` before `ding close 42 --dry-run`. Closing keeps the session and worktree.
+- Check outstanding receipts on the original host. After success, run `ding release 42`. For a verified failure, decide whether to continue in the same Worker Chat first. Use `ding release 42 --failed` only to acknowledge the final failure. Either release leaves the ticket open and preserves the dispatch record. Preview closure separately with `ding close 42 --dry-run`.

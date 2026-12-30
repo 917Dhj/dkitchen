@@ -108,6 +108,10 @@ def test_worker_uses_exact_checkout_authenticates_caller_and_waits_for_handover(
     monkeypatch.setenv("ORCA_TERMINAL_HANDLE", binding["session_id"])
     orca_worker.verify(binding, caller=True)
     assert inspect_worker(binding).state == "working" and "inbox" not in calls
+    # A turn can end while the same Dispatch waits for review.
+    commands["worker-show"]["projection"]["stage"]["activity"] = "done"
+    orca_worker.verify(binding)
+    assert inspect_worker(binding).state == "working" and "inbox" not in calls
     settle(commands)
     with pytest.raises(ValueError):
         orca_worker.verify(binding)

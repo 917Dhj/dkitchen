@@ -6472,7 +6472,7 @@ def orca_close(copies_kitchen, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     yield SimpleNamespace(chat=chat, status=status, panes=panes, scratch=scratch, closed=copies_kitchen.closed)
     assert (scratch / "sentinel").read_text() == "keep"
-    assert registered() == [("example/project#42", str(scratch.resolve()), "dir")]
+    assert ("example/project#42", str(scratch.resolve()), "dir") in registered()
 
 
 @pytest.mark.parametrize("reason", ["unknown", "still working", "not released", "pending dispatch", "running job"])
@@ -6535,6 +6535,78 @@ def test_orca_close_after_release_only_closes_the_issue(orca_close, capsys):
     orca_close.panes.stderr = "no server running on /tmp/tmux"
     assert ding.main(["close", "42", "--comment", "Done."]) == 0
     assert orca_close.closed == [["42", "--repo", "example/project", "--comment", "Done."]]
+
+
+@pytest.fixture
+def orca_copy(orca_close, copies_kitchen, monkeypatch):
+    from dataclasses import replace
+
+    from dkitchen import copies, orca
+
+    tree = copies_kitchen.tmp / "worker's copy $42"
+    git_in(copies_kitchen.main, "worktree", "add", "-q", "--detach", str(tree))
+    tree = tree.resolve()
+    chat = replace(orca_close.chat, cwd=str(tree))
+    orca_close.status.orca_owners = (chat,)
+    row = {"repo": "example/project", "ticket": 42, "thread_id": chat.thread_id, "worktree_id": f"project::{tree}"}
+    ding.save_dispatch(orca.executor_path(chat.thread_id), dict(row, released=True, pending=False))
+    ding.save_dispatch(ding.dispatch_path("example/project", 42), dict(row, phase="claimed"))
+    copies.record("example/project#42", tree, "worktree", chat.thread_id)
+    monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 0))
+    return tree
+
+
+def test_orca_close_only_suggests_cleanup_after_success(orca_copy, orca_close, copies_kitchen, capsys, monkeypatch):
+    import shlex
+
+    from dkitchen import copies, orca
+
+    before = registered()
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert str(orca_copy) in out and "worktree remove" not in out
+    with monkeypatch.context() as patch:
+        patch.setattr(copies, "call", lambda *a: subprocess.CompletedProcess([], 1, "", "failed"))
+        assert ding.main(["close", "42"]) == 1
+        assert "worktree remove" not in capsys.readouterr().out
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    command, = [line for line in out.splitlines() if "worktree remove" in line]
+    assert shlex.split(command) == ["git", "-C", str(copies_kitchen.main.resolve()), "worktree", "remove", str(orca_copy)]
+    assert str(orca_close.scratch) in out and "rm -r" not in out
+    assert orca_copy.exists() and registered() == before and orca.protects_copy(orca_copy)
+
+
+@pytest.mark.parametrize("blocker", ["dirty", "ignored", "shared", "reserved", "in use", "unknown", "held", "missing", "main"])
+def test_orca_close_does_not_suggest_unsafe_cleanup(orca_copy, copies_kitchen, monkeypatch, capsys, blocker):
+    from dkitchen import copies
+
+    if blocker == "dirty":
+        (orca_copy / "unsaved").write_text("keep")
+    elif blocker == "ignored":
+        (copies_kitchen.main / ".git/info/exclude").write_text("ignored-file\n")
+        (orca_copy / "ignored-file").write_text("keep")
+    elif blocker == "shared":
+        copies.record("example/project#43", orca_copy, "worktree", "other")
+    elif blocker == "reserved":
+        ding.save_dispatch(ding.dispatch_path("example/project", 43), {"worktree_id": f"other::{orca_copy}"})
+    elif blocker == "in use":
+        monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([123], 0))
+    elif blocker == "unknown":
+        monkeypatch.setattr(copies, "live_pids_using", lambda path: copies.ProcScan([], 1))
+    elif blocker == "held":
+        retention = copies.RetentionCheck(until_matches=((1, "until: #42"),))
+        monkeypatch.setattr(copies, "_check_retention", lambda *args, **kwargs: retention)
+    elif blocker == "missing":
+        git_in(copies_kitchen.main, "worktree", "remove", str(orca_copy))
+    elif blocker == "main":
+        git_in(copies_kitchen.main, "worktree", "remove", str(orca_copy))
+        git_in(copies_kitchen.main, "init", "-q", str(orca_copy))
+    before = registered()
+    assert ding.main(["close", "42"]) == 0
+    out = capsys.readouterr().out
+    assert str(orca_copy) in out and "worktree remove" not in out
+    assert registered() == before
 
 
 def _codex_close_env(monkeypatch, owners, sockets_map, *, archive_errors=None):
@@ -6899,8 +6971,12 @@ def test_close_removes_worktree_with_only_disposable_caches_and_symlinks(copies_
     assert registered() == []
 
 
-def test_close_emits_manifest_only_for_namespaced_scratch_without_deleting(copies_kitchen, monkeypatch, capsys):
+@pytest.mark.parametrize("transport", ["native", "orca"])
+def test_close_emits_manifest_only_for_namespaced_scratch_without_deleting(
+        copies_kitchen, monkeypatch, capsys, transport, request):
     from dkitchen import copies
+    if transport == "orca":
+        request.getfixturevalue("orca_close")
     scratch_root = copies_kitchen.tmp / "scratch-root"
     ticket_scratch = scratch_root / "example" / "project" / "42"
     (ticket_scratch / "sub").mkdir(parents=True)
