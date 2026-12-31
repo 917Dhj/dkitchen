@@ -405,6 +405,17 @@ def valid_executor_fields(row: dict) -> bool:
     fields = {*EXECUTOR_FIELDS, "released", "pending"}
     if worker:
         fields.update(WORKER_FIELDS)
+        if "lost_jobs" in row:
+            jobs = row["lost_jobs"]
+            if (row.get("released") is not True or row.get("pending") is not False
+                    or not isinstance(jobs, list) or not jobs
+                    or any(not isinstance(job, dict) or set(job) != {"run_id", "timestamp_ns", "reason"}
+                           or not _request_id(job["run_id"]) or type(job["timestamp_ns"]) is not int
+                           or job["timestamp_ns"] <= 0 or not isinstance(job["reason"], str)
+                           or not job["reason"].strip() for job in jobs)
+                    or len({job["run_id"] for job in jobs}) != len(jobs)):
+                return False
+            fields.add("lost_jobs")
         if "failed_receipt" in row:
             if not _identifier(row["failed_receipt"]) or row.get("released") is not True or row.get("pending") is not False:
                 return False
