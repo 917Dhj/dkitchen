@@ -1263,6 +1263,10 @@ A `runs.jsonl` line looks like this:
 
 Keep the Worker Dispatch open until the job finishes. End the turn while waiting. When Orca confirms that a busy turn prevented delivery and nothing was sent, ding retries the wake until the turn ends. The delay grows to 30 seconds between attempts. Each attempt uses the original Dispatch and the same message ID. A changed assignment, unavailable recipient or uncertain result stops retries. The job itself runs once.
 
+Before sending a wake, ding verifies the original Worker. If the identity check times out, a local read fails temporarily, or Orca reports a temporary connection failure during `worktree show` or `orchestration worker-show`, ding repeats the check after 1, 2 and 4 seconds. Each retry checks the current claim against the original assignment. A different runtime ID or changed binding stops the wake immediately. A failure during submission or receipt lookup can leave delivery uncertain and never triggers an automatic resend.
+
+If all four checks fail temporarily, the job record shows `probe_exhausted: true`. If Orca reports a different runtime ID before the wake can be sent, the record shows `runtime_changed: true`. Both preserve the last delivery evidence (`not_sent` or `refused`). The orchestrator’s `ding watch` on the same host reports the reason, ticket, job ID and exit code once per run per watch cursor. This local alert survives a restart and does not advance the GitHub cursor. Check `ding status --issue 42` and the job record before contacting the Worker. Do not rerun the job to deliver a notification.
+
 Use `ding launch` for a Worker’s own job. A foreground `ding run` addressed to the calling Worker makes one attempt because the current turn may be waiting for that command to return.
 
 If the wake is missing, check the job record and run `ding delivery ID --record PATH` for the original notification. An unknown delivery or a job still running blocks handback. If the Worker has already finished, follow the [handback instructions](#recover-a-dispatch-or-hand-it-back).

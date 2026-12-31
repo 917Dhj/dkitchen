@@ -102,8 +102,10 @@ def _request(binding: dict, text: str, client_id: str | None, *, wake: bool) -> 
     # Only a fresh intent before the first permit write proves no handoff was possible.
     try:
         handle = _ready_terminal(binding, root, cwd, thread)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         if wake and client_id:
+            if isinstance(exc, orca.RuntimeChanged):
+                raise orca_mail.WakeUnverified(refused=False, reason="runtime_changed") from None
             raise orca.HandoffNotSent("Cannot prepare the Orca wake terminal") from None
         raise
 
@@ -117,6 +119,10 @@ def _request(binding: dict, text: str, client_id: str | None, *, wake: bool) -> 
             receipt = _receive(root / "receipt.json", 60 if client_id else 160, follow_busy=wake)
         finally:
             ding.save_dispatch(root / "permit.json", {"expired": True})
+    if wake and client_id and len(receipt) == 1:
+        reason, state = next(iter(receipt.items()))
+        if reason in orca.WAKE_ALERTS and state in ("refused", "not_sent"):
+            raise orca_mail.WakeUnverified(refused=state == "refused", reason=reason)
     if client_id and set(receipt) == {"refused"} and receipt["refused"] in orca.HandoffRefused.CODES:
         raise orca.HandoffRefused(receipt["refused"])
     if wake and client_id and set(receipt) == {"not_sent"} and receipt["not_sent"] is True:
@@ -179,7 +185,11 @@ def _run(directory: str) -> None:
             if permit["client_id"] != root.name or binding["thread_id"] != root.parent.name:
                 raise orca.ExecutorError("Wrong wake permit")
             wake_preflight = True
-        if permit["handle"] != handle or orca._check_worktree(binding) != Path.cwd():
+        if permit["handle"] != handle:
+            raise orca.ExecutorError("Wrong coordinator")
+        # send_here checks the live worktree and Worker together after coordinator admission.
+        cwd = Path(binding["cwd"]) if wake_preflight else orca._check_worktree(binding)
+        if cwd != Path.cwd():
             raise orca.ExecutorError("Wrong coordinator")
         runtime = binding["runtime_id"]
         current, _ = orca._metadata("orchestration", "run-current", "--full", runtime_id=runtime)
@@ -218,11 +228,17 @@ def _run(directory: str) -> None:
     except orca.HandoffRefused as exc:
         ding.save_dispatch(root / "receipt.json", {"refused": exc.code})
         return
+    except orca_mail.WakeUnverified as exc:
+        ding.save_dispatch(root / "receipt.json", {exc.reason: "refused" if exc.refused else "not_sent"})
+        return
     except orca.HandoffNotSent:
         ding.save_dispatch(root / "receipt.json", {"not_sent": True})
         return
-    except (ValueError, OSError, KeyError, TypeError):
-        ding.save_dispatch(root / "receipt.json", {"not_sent": True} if wake_preflight else {"result": None})
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        if wake_preflight and isinstance(exc, orca.RuntimeChanged):
+            ding.save_dispatch(root / "receipt.json", {"runtime_changed": "not_sent"})
+        else:
+            ding.save_dispatch(root / "receipt.json", {"not_sent": True} if wake_preflight else {"result": None})
         return
     ding.save_dispatch(root / "receipt.json", {"result": launch})
     try:

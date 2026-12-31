@@ -1,3 +1,5 @@
+import json
+import subprocess
 from uuid import uuid4
 
 import pytest
@@ -184,9 +186,6 @@ def test_invalid_address_refuses_before_any_orca_call(mail, changed):
     ("runtime", False, "unknown", False),
 ])
 def test_only_explicit_refusal_by_the_original_runtime_proves_no_handoff(monkeypatch, runtime, applied, code, confirmed):
-    import json
-    import subprocess
-
     def reject(argv, **kw):
         failure = {"ok": False, "_meta": {"runtimeId": runtime},
                    "error": {"code": code, "data": {"effectsApplied": applied, "hold": "busy"}}}
@@ -200,6 +199,48 @@ def test_only_explicit_refusal_by_the_original_runtime_proves_no_handoff(monkeyp
         assert error.value.code == code
         assert error.value.transient == (code == "recipient_busy")
     assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("command", [("worktree", "show"), ("orchestration", "worker-show")])
+@pytest.mark.parametrize("code, runtime, expected", [
+    ("runtime_unavailable", None, orca.ProbeUnavailable),
+    ("runtime_timeout", "runtime", orca.ProbeUnavailable),
+    ("runtime_connection_failed", None, orca.ProbeUnavailable),
+    ("runtime_disconnected", "runtime", orca.ProbeUnavailable),
+    ("runtime_rpc_queue_overloaded", "runtime", orca.ProbeUnavailable),
+    ("runtime_unavailable", "different", orca.RuntimeChanged),
+    ("runtime_access_denied", "runtime", ValueError),
+    ("runtime_unknown", None, ValueError),
+    ("runtime_timeout", "", ValueError),
+])
+def test_only_known_temporary_identity_failures_allow_another_read(monkeypatch, command, code, runtime, expected):
+    def unavailable(argv, **kw):
+        failure = {"ok": False, "_meta": {"runtimeId": runtime}, "error": {"code": code, "message": "private"}}
+        raise subprocess.CalledProcessError(1, argv, output=json.dumps(failure).encode())
+
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    with pytest.raises(ValueError) as error:
+        orca._metadata(*command, runtime_id="runtime")
+    assert type(error.value) is expected
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("command", [
+    ("orchestration", "send"), ("orchestration", "worker-start"), ("orchestration", "inbox"),
+    ("orchestration", "run-current"), ("terminal", "create"),
+])
+@pytest.mark.parametrize("runtime", [None, "different"])
+def test_nonprobe_failures_never_authorize_retries(monkeypatch, command, runtime):
+    def unavailable(argv, **kw):
+        failure = {"ok": False, "_meta": {"runtimeId": runtime},
+                   "error": {"code": "runtime_unavailable", "data": {"requestSent": False}}}
+        raise subprocess.CalledProcessError(1, argv, output=json.dumps(failure).encode())
+
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    with pytest.raises(ValueError) as error:
+        orca._metadata(*command, runtime_id="runtime")
+    changed_before_permit = runtime and command[1] in ("run-current", "create")
+    assert type(error.value) is (orca.RuntimeChanged if changed_before_permit else ValueError)
 
 
 @pytest.fixture
@@ -291,3 +332,68 @@ def test_foreground_job_cannot_wait_for_its_own_turn_to_end(mail, monkeypatch, s
     monkeypatch.setattr(orca_bridge, "send", refuse)
     with pytest.raises(orca.HandoffRefused):
         orca_mail.send_wake(binding, message, client)
+
+
+@pytest.mark.parametrize("failures", [1, 3, 4])
+def test_busy_wake_retries_only_the_identity_probe(mail, busy, monkeypatch, failures):
+    binding, message, client, _, calls = mail
+    attempts, sleeps = busy
+    attempts.append(orca.HandoffRefused("recipient_busy", hold="busy"))
+    probes = []
+
+    def route(thread):
+        probes.append(thread)
+        assert calls.count("refused") == 1 and "send" not in calls
+        if len(probes) <= failures:
+            raise TimeoutError("temporary read timeout")
+        return binding.copy()
+
+    monkeypatch.setattr(ding, "executor_route", route)
+    if failures == 4:
+        with pytest.raises(orca_mail.WakeUnverified) as error:
+            orca_mail.send_wake(binding, message, client)
+        assert error.value.refused and "send" not in calls
+    else:
+        assert orca_mail.send_wake(binding, message, client)["message_id"] == "msg_1"
+        assert calls.count("send") == 1
+    assert probes == [binding["thread_id"]] * min(4, failures + 1)
+    assert sleeps == [2, 1, 2, 4][:len(probes)]
+
+
+@pytest.mark.parametrize("stop", ["changed", "recovered", "denied", "revoked", "send_timeout", "reset"])
+def test_busy_wake_rechecks_do_not_authorize_a_different_or_uncertain_send(mail, busy, monkeypatch, stop):
+    binding, message, client, _, calls = mail
+    attempts, _ = busy
+    attempts.append(orca.HandoffRefused("recipient_busy", hold="busy"))
+    if stop == "send_timeout":
+        attempts.append(TimeoutError("send outcome unknown"))
+    if stop == "reset":
+        attempts.append(orca.HandoffRefused("recipient_busy", hold="busy"))
+    probes = []
+
+    def route(thread):
+        probes.append(thread)
+        if len(probes) == 1 or (stop == "reset" and len(probes) % 4):
+            raise orca.ProbeUnavailable("transient")
+        if stop == "denied":
+            raise PermissionError(13, "access denied")
+        if stop == "recovered":
+            return dict(binding, dispatch_id="new", runtime_id="new-runtime")
+        return dict(binding, dispatch_id="new") if stop == "changed" else binding.copy()
+
+    monkeypatch.setattr(ding, "executor_route", route)
+    if stop == "reset":
+        assert orca_mail.send_wake(binding, message, client)["message_id"] == "msg_1"
+        assert len(probes) == 8 and calls.count("send") == 1
+        return
+    with pytest.raises(orca.ExecutorError) as error:
+        orca_mail.send_here(binding, message, client, wake=True,
+                            permitted=lambda: not (stop == "revoked" and probes))
+    if stop == "send_timeout":
+        assert type(error.value) is orca.ExecutorError and error.value.request_id == client
+    elif stop == "recovered":
+        assert isinstance(error.value, orca_mail.WakeUnverified)
+        assert error.value.reason == "runtime_changed" and error.value.refused
+    else:
+        assert isinstance(error.value, orca.HandoffRefused)
+    assert len(probes) <= 2 and "send" not in calls

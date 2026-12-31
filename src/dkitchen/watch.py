@@ -3,6 +3,7 @@ Orca Bot watches queue each batch in the role inbox. With --until-ready they exi
 
 Wakes on:
 - executor comments whose status is not "in progress", or whose "waiting on" names a role or the user;
+- (orchestrator) missed Worker wakes after repeated check failures or an Orca runtime change, once per run;
 - idle executors still marked "in progress", after [watch] idle_minutes with no running job;
 - Claude Code executors still marked "in progress" whose `ding inbox --wait` has been gone for
   [watch] executor_listener_minutes, once per executor comment;
@@ -1525,6 +1526,42 @@ def progress_finished(run: dict) -> bool:
     return isinstance(data, dict) and data.get("state") not in (None, "running")
 
 
+def _wake_alerts(repo: str) -> Path:
+    from dkitchen.config import state_root
+    return state_root() / "orca" / "wake-alerts" / quote(repo.lower(), safe="")
+
+
+def record_wake_alert(repo: str, ticket: int, run_id: str, exit_code: int, *, reason: str = "probe_exhausted") -> None:
+    """Index only failed wake checks. An orchestrator may start after the exit or work in another checkout."""
+    from dkitchen import ding
+    ding.save_dispatch(_wake_alerts(repo) / f"{run_id}.json", {"ticket": ticket, "exit_code": exit_code, "reason": reason})
+
+
+def pending_wake_alerts(repo: str, reported: set[str], skip: set[int]) -> dict[str, str]:
+    from dkitchen import orca
+    pending = {}
+    for entry in sorted(_wake_alerts(repo).glob("*.json")):
+        run = entry.stem
+        if run in reported or not orca._request_id(run):
+            continue
+        try:
+            data = json.loads(entry.read_bytes(), object_pairs_hook=orca._unique_fields)
+            number, code = data["ticket"], data["exit_code"]
+            reason = data.get("reason", "probe_exhausted")
+            if type(number) is not int or number <= 0 or type(code) is not int or reason not in orca.WAKE_ALERTS:
+                raise ValueError("Invalid job alert")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            poll_warning(f"Cannot read Orca wake alert {entry}", "Cannot read an Orca wake alert")
+            continue
+        if number not in skip:
+            detail = ("because the Orca runtime changed" if reason == "runtime_changed"
+                      else "after three identity check retries")
+            pending[run] = (f"#{number} Orca job {run} (exit {code}) could not wake the Worker {detail}. "
+                            f"Check ding status --issue {number} and the job record "
+                            "before contacting the Worker. Do not rerun the job to resend the wake.")
+    return pending
+
+
 def live_runs(runs: list[dict], config: Config) -> list[dict]:
     """The runs still running that this kitchen started; another project's job on the same host is not its own."""
     from dkitchen import ding
@@ -2084,6 +2121,27 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
     codes = f" and its code repo{'s' if len(external) > 1 else ''} {', '.join(external)}" if external else ""
     print(f"Watching {repo}{codes}: {detail}{also}", file=sys.stderr)
 
+    def report_wake_alerts() -> int | None:
+        if role is not None:
+            return None
+        reported = set(state.get("wake_alerts_reported", []))
+        alerts = pending_wake_alerts(repo, reported, skip)
+        if not alerts:
+            return None
+        # A local wake must not advance the GitHub cursor, even while the API is unavailable.
+        with commit_lock():
+            if moved():
+                return moved_exit
+            state["wake_alerts_reported"] = sorted(reported | alerts.keys())
+            if bot:
+                bot.commit(path, state, list(alerts.values()))
+            else:
+                for line in alerts.values():
+                    print(line, flush=True)
+                _replace(path, state, durable=True)
+                return 0
+        return 0 if bot.notify_ready() else None
+
     def nap(seconds: float) -> int | None:
         """Sleep until the next poll or return the watch exit code on an inbox wake."""
         if background:
@@ -2175,6 +2233,8 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
             return moved_exit
         if bot and bot.notify_ready():
             return 0
+        if (exit_code := report_wake_alerts()) is not None:
+            return exit_code
         polled = now()
         RECENT.get().clear()
 
@@ -2269,6 +2329,8 @@ def watch_until_wake(args, config: Config, own: tuple[str, Callable[[], list[dic
                 if (exit_code := nap(chunk)) is not None:
                     return exit_code
                 remaining -= chunk
+                if remaining > 0 and (exit_code := report_wake_alerts()) is not None:
+                    return exit_code
                 if remaining > 0 and (message := moved()):
                     print(f"{message}; this watch exits without advancing its state")
                     return moved_exit

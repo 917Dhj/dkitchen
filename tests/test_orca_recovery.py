@@ -1,3 +1,4 @@
+import errno
 import json
 import subprocess
 import time
@@ -184,6 +185,121 @@ def worker_done(f, *, successor, outcome=None):
             "payload": json.dumps({"dispatchId": dispatch["id"], "taskId": dispatch["taskId"],
                                    "outcome": outcome or ("succeeded" if successor else "failed")}),
             "body": "Verified result." if successor else "Paused before restart.", "read": 1}
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("fault", ["worktree", "worker", "verify", "metadata_io", "binding_io", "deadline"])
+def test_transient_worker_probe_preserves_unknown_status_and_can_be_rechecked(recovered_worker, monkeypatch, fault):
+    f = recovered_worker
+    original = f.address.read_bytes()
+    run, read = subprocess.run, Path.read_bytes
+    lookups = 0
+
+    def unavailable(argv, **kwargs):
+        nonlocal lookups
+        if argv[1:3] == ["orchestration", "worker-show"]:
+            lookups += 1
+            if fault == "metadata_io":
+                raise OSError(errno.EIO, "sensitive details")
+            if fault == "worker" or (fault == "verify" and lookups == 2):
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output="sensitive details")
+        if fault == "worktree" and argv[1:3] == ["worktree", "show"]:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output="sensitive details")
+        return run(argv, **kwargs)
+
+    def unreadable(path):
+        if path == f.address:
+            raise OSError(errno.EIO, "sensitive details")
+        return read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", unavailable)
+        if fault == "binding_io":
+            patch.setattr(Path, "read_bytes", unreadable)
+        if fault == "deadline":
+            patch.setattr(orca, "_EXECUTOR_TIMEOUT", 0)
+        if fault != "verify":
+            assert orca.executor_status(f.repo, f.ticket, f.thread).state == "unknown"
+        with pytest.raises(orca.ProbeUnavailable) as exc:
+            ding.executor_route(f.thread)
+        assert "sensitive" not in str(exc.value)
+    assert ding.executor_route(f.thread) == json.loads(original)
+    assert f.address.read_bytes() == original and f.sends == ["dispatch:ctx_old"]
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("change", ["reassigned", "conflicting", "denied"])
+def test_wake_rechecks_local_claim_even_if_the_old_worker_is_still_live(recovered_worker, monkeypatch, change):
+    from dkitchen import orca_mail
+
+    f = recovered_worker
+    binding = ding.executor_route(f.thread)
+    other = orca.executor_path(str(uuid4()))
+    read, verify = Path.read_bytes, orca.verify_executor
+    delays = []
+
+    def check(row):
+        if not delays:
+            raise orca.ProbeUnavailable("timed out")
+        verify(row)
+
+    def pause(delay):
+        delays.append(delay)
+        if change == "reassigned":
+            f.intent.write_text(json.dumps(dict(json.loads(f.intent.read_bytes()), dispatch_id="ctx_other")))
+        else:
+            other.write_text(json.dumps(dict(binding, thread_id=other.stem, ticket=43)))
+
+    def read_binding(path):
+        if path == other and change == "denied":
+            raise PermissionError(errno.EACCES, "access denied")
+        if path == other and len(delays) == 1:
+            raise OSError(errno.EIO, "temporary failure")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_binding)
+    monkeypatch.setattr(orca, "verify_executor", check)
+    monkeypatch.setattr(orca_mail, "sleep", pause)
+    with pytest.raises(orca.HandoffNotSent) as exc:
+        orca_mail.send_wake(binding, "wake", str(uuid4()))
+    assert not isinstance(exc.value, orca_mail.WakeUnverified)
+    assert delays == ([1, 2] if change == "conflicting" else [1])
+    assert f.sends == ["dispatch:ctx_old"]
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("fault", ["moved", "settled", "missing", "released", "malformed", "denied", "bad_output"])
+def test_unverified_route_is_not_a_transient_probe_failure(recovered_worker, monkeypatch, fault):
+    f = recovered_worker
+    if fault == "moved":
+        f.old["dispatch"]["id"] = "other"
+    elif fault == "settled":
+        settle_worker(f)
+        f.messages.append(worker_done(f, successor=True))
+    elif fault == "missing":
+        f.address.unlink()
+    elif fault == "released":
+        f.address.write_text(json.dumps(dict(json.loads(f.address.read_bytes()), released=True)))
+    elif fault == "malformed":
+        f.address.write_text("{")
+    elif fault == "denied":
+        def denied(*args, **kwargs):
+            raise PermissionError(errno.EACCES, "denied")
+        monkeypatch.setattr(subprocess, "run", denied)
+    elif fault == "bad_output":
+        monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, b"{"))
+    with pytest.raises(orca.ExecutorError) as exc:
+        ding.executor_route(f.thread)
+    assert not isinstance(exc.value, orca.ProbeUnavailable)
+
+
+def test_send_timeout_is_not_a_probe_failure(monkeypatch):
+    def timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(ValueError) as exc:
+        orca._metadata("orchestration", "send", runtime_id="epoch_old", input_text="Wake")
+    assert not isinstance(exc.value, orca.ProbeUnavailable)
 
 
 def test_recover_previews_and_rebinds_the_same_live_executor(recovered_worker, capsys):
@@ -783,9 +899,79 @@ def fail_worker(f):
 
 
 @pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
-@pytest.mark.parametrize("case", ["busy", "refused", "settled", "write_error"])
+@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize("query", ["worktree", "worker-show"])
+@pytest.mark.parametrize("fault,failures", [
+    ("timeout", 1), ("timeout", 3), ("timeout", 4),
+    ("unavailable", 1), ("unavailable", 4), ("restart", 1),
+])
+def test_exited_job_rechecks_the_original_worker_before_waking(
+        recovered_worker, monkeypatch, busy, query, fault, failures):
+    from dkitchen import orca_mail, watch
+
+    f = recovered_worker
+    record = f.cwd / "job.jsonl"
+    run = subprocess.run
+    jobs, attempts, delayed, faults = [], [], [], []
+    probe = ["orca", "worktree", "show"] if query == "worktree" else ["orca", "orchestration", "worker-show"]
+
+    def exit_job(*args, **kwargs):
+        jobs.append(True)
+        return 7, None
+
+    def cli(argv, **kwargs):
+        if argv[:3] == ["orca", "orchestration", "send"]:
+            attempts.append(argv[argv.index("--thread-id") + 1])
+            if busy and len(attempts) == 1:
+                data = {"ok": False, "_meta": {"runtimeId": f.runtime},
+                        "error": {"code": "recipient_busy", "data": {"effectsApplied": False, "hold": "busy"}}}
+                raise subprocess.CalledProcessError(1, argv, output=json.dumps(data).encode())
+        if jobs and (not busy or attempts) and argv[:3] == probe and len(faults) < failures:
+            faults.append(True)
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output="private probe details")
+            data = {"ok": False, "_meta": {"runtimeId": None},
+                    "error": {"code": "runtime_unavailable", "data": {"requestSent": False}}}
+            raise subprocess.CalledProcessError(1, argv, output=json.dumps(data).encode())
+        if fault == "restart" and faults and argv[:3] == probe:
+            f.runtime = "epoch_new"
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(ding, "task_exit_code", exit_job)
+    monkeypatch.setattr(orca_mail, "sleep", delayed.append)
+    monkeypatch.setattr(subprocess, "run", cli)
+    assert ding.main(["run", f.thread, "--record", str(record), "--message", "private job", "--", "task"]) == 7
+    exited, *_, wake = map(json.loads, record.read_bytes().splitlines())
+    delivered = failures < 4 and fault != "restart"
+    assert len(jobs) == 1 and len(faults) == failures
+    assert delayed == ([2] if busy else []) + [1, 2, 4][:failures]
+    assert attempts == [exited["client_message_id"]] * (int(busy) + int(delivered))
+    alerts = watch.pending_wake_alerts(f.repo, set(), set())
+    if delivered:
+        assert wake["wait_state"] == "done" and not alerts
+    else:
+        if fault == "restart":
+            assert wake["runtime_changed"] is True and "probe_exhausted" not in wake
+            assert "runtime changed" in alerts[exited["run_id"]]
+        else:
+            assert wake["probe_exhausted"] is True and "runtime_changed" not in wake
+        assert wake["wait_state"] == ("refused" if busy else "not_sent")
+        assert list(alerts) == [exited["run_id"]]
+        assert "exit 7" in alerts[exited["run_id"]] and "private" not in str(alerts)
+        assert ding.check_delivery(wake["client_message_id"], record, None)["state"] == wake["wait_state"]
+        assert ding.main(["release", "42"]) == 1
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    assert ding.main(["release", "42"]) == 0
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("case", [
+    "busy", "refused", "settled", "write_error", "send_unavailable", "send_restart", "inbox_restart",
+])
 def test_job_wake_records_the_last_provable_outcome(recovered_worker, case, monkeypatch, capsys):
-    from dkitchen import orca_mail
+    from dkitchen import orca_mail, watch
 
     f = recovered_worker
     record = f.cwd / "job.jsonl"
@@ -801,12 +987,18 @@ def test_job_wake_records_the_last_provable_outcome(recovered_worker, case, monk
     def submit(argv, **kwargs):
         if argv[:3] == ["orca", "orchestration", "send"]:
             attempts.append(argv[argv.index("--thread-id") + 1])
+            if case == "send_unavailable":
+                data = {"ok": False, "_meta": {"runtimeId": None}, "error": {"code": "runtime_unavailable"}}
+                raise subprocess.CalledProcessError(1, argv, output=json.dumps(data).encode())
             if len(attempts) == 1 and case in ("busy", "refused"):
                 code = "recipient_busy" if case == "busy" else "recipient_unreachable"
                 data = {"ok": False, "_meta": {"runtimeId": f.runtime},
                         "error": {"code": code, "data": {"effectsApplied": False, "hold": "busy"}}}
                 raise subprocess.CalledProcessError(1, argv, output=json.dumps(data).encode())
-        return run(argv, **kwargs)
+        result = run(argv, **kwargs)
+        if attempts and case == f"{argv[2]}_restart":
+            result.stdout = json.dumps(dict(json.loads(result.stdout), _meta={"runtimeId": "epoch_new"})).encode()
+        return result
 
     def save(path, row):
         if case == "write_error" and row["event"] == "orca_request":
@@ -823,8 +1015,9 @@ def test_job_wake_records_the_last_provable_outcome(recovered_worker, case, monk
     assert wake["client_message_id"] == exited["client_message_id"]
     assert attempts == [wake["client_message_id"]] * {"busy": 2, "settled": 0}.get(case, 1)
     assert bool(delays) == (case == "busy")
-    expected = {"busy": "done", "refused": "refused", "settled": "not_sent", "write_error": "unknown"}
-    assert wake["wait_state"] == expected[case]
+    expected = {"busy": "done", "refused": "refused", "settled": "not_sent"}
+    assert wake["wait_state"] == expected.get(case, "unknown")
+    assert not watch.pending_wake_alerts(f.repo, set(), set())
     if case == "refused":
         assert wake["refusal_code"] == "recipient_unreachable"
     if case in ("refused", "settled"):
@@ -833,7 +1026,7 @@ def test_job_wake_records_the_last_provable_outcome(recovered_worker, case, monk
         settle_worker(f)
         f.messages.append(worker_done(f, successor=True))
     capsys.readouterr()
-    assert ding.main(["release", "42"]) == (1 if case == "write_error" else 0)
+    assert ding.main(["release", "42"]) == (0 if case in expected else 1)
     output = capsys.readouterr().out
     assert ("exit 7" in output) == (case in ("settled", "refused"))
 
@@ -947,6 +1140,7 @@ def test_recovery_requires_matching_previous_wake_evidence(recovered_worker, cas
     "unknown", "other_ticket", "old_dispatch", "wrong_recipient", "wrong_client", "unproven",
     "after_send", "duplicate", "conflict", "trailing_request", "no_exit", "running", "failed_unknown",
     "unsupported_code", "contradiction", "effects", "native_success", "other_success", "truncated",
+    "probe_unknown", "probe_no_refusal", "probe_malformed", "runtime_unknown", "both_probes",
 ])
 def test_one_unverified_job_blocks_handback_despite_other_missed_wakes(recovered_worker, case):
     f = recovered_worker
@@ -976,6 +1170,16 @@ def test_one_unverified_job_blocks_handback_despite_other_missed_wakes(recovered
     elif case == "after_send":
         del wake["wait_state"]
         wake["error"] = "Orca worker moved, changed or is unavailable"
+    elif case == "probe_unknown":
+        wake.update(probe_exhausted=True, wait_state="unknown")
+    elif case == "probe_no_refusal":
+        wake.update(probe_exhausted=True)
+    elif case == "probe_malformed":
+        wake.update(probe_exhausted=1, refusal_code="recipient_busy")
+    elif case == "runtime_unknown":
+        wake.update(runtime_changed=True, wait_state="unknown")
+    elif case == "both_probes":
+        wake.update(runtime_changed=True, probe_exhausted=True, refusal_code="recipient_busy")
     elif case == "unsupported_code":
         wake["refusal_code"] = "unknown"
     elif case == "contradiction":

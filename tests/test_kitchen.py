@@ -5655,6 +5655,10 @@ class Stop(Exception):
     pass
 
 
+def stop_at_remote_poll(*args, **kwargs):
+    raise Stop
+
+
 def stop_sleeping(seconds):
     raise Stop
 
@@ -5863,6 +5867,42 @@ def test_the_watch_reports_each_job_once_and_not_again_after_a_restart(jobs, mon
         ding.main(arguments)
     assert "no progress" not in capsys.readouterr().out
     assert len(jobs.asks) == 1
+
+
+def test_wake_alerts_reach_only_the_local_orchestrator_once_per_run(tmp_path, monkeypatch, capsys):
+    from uuid import uuid4
+
+    cfg = settings(tmp_path, CHINESE)
+    monkeypatch.setattr(config, "load", lambda: cfg)
+    monkeypatch.setattr(watch, "collect", stop_at_remote_poll)
+    state = watch.default_state(cfg.repo)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    cursor = {"since": "2026-11-01T12:00:00Z", "labels_since": "2026-11-01T12:01:00Z",
+              "seen": {"previous": "2026-11-01T12:00:00Z"}}
+    state.write_text(json.dumps(cursor))
+    run, other, skipped = (str(uuid4()) for _ in range(3))
+    watch.record_wake_alert(cfg.repo, 42, run, 7)
+    watch.record_wake_alert("other/project", 42, other, 7)
+    watch.record_wake_alert(cfg.repo, 43, skipped, 0)
+    with pytest.raises(Stop):
+        ding.main(["watch", "--for", cfg.roles.designer])
+    args = ["watch", "--skip-issue", "43"]
+    with state.with_suffix(".lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert ding.main(args) == 3
+    assert ding.main(args) == 0
+    out = capsys.readouterr().out
+    assert all(text in out for text in ("#42", "Orca", "exit 7", "ding status"))
+    assert out.count(run) == 1 and other not in out and skipped not in out
+    assert cursor.items() <= json.loads(state.read_text()).items()
+    with pytest.raises(Stop):
+        ding.main([*args, "--for", cfg.roles.orchestrator])
+    another = str(uuid4())
+    watch.record_wake_alert(cfg.repo, 42, another, 0, reason="runtime_changed")
+    assert ding.main(["watch"]) == 0
+    out = capsys.readouterr().out
+    assert skipped in out and another in out and run not in out and other not in out
+    assert "runtime changed" in out
 
 
 def test_a_role_watch_never_checks_jobs(jobs, monkeypatch):
@@ -9219,6 +9259,43 @@ def test_orca_home_watch_and_inbox_from_unrelated_directory(orca_home_kitchen, m
     assert json.loads(capsys.readouterr().out) == {"state": "acknowledged", "batch_id": batch}
     assert orca.delivery(owner.repo, "first")["state"] == "acknowledged"
     assert orca.delivery(owner.repo, "second")["state"] == "queued"
+
+
+def test_orca_home_recovers_one_wake_alert_after_a_lost_ack(orca_cli_identity, tmp_path, monkeypatch, capsys):
+    from uuid import uuid4
+
+    from dkitchen import orca
+
+    root = tmp_path / "kitchen"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    cfg = settings(root, CHINESE)
+    monkeypatch.chdir(root)
+    assert ding.main(["role", "take", cfg.roles.orchestrator, "--via", "orca-bot", "--bot", "fixture-bot"]) == 0
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(watch, "collect", stop_at_remote_poll)
+    run = str(uuid4())
+    watch.record_wake_alert(cfg.repo, 42, run, 7, reason="runtime_changed")
+    enqueue = orca.enqueue
+
+    def crash(event):
+        enqueue(event)
+        raise OSError("lost inbox confirmation")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(orca, "enqueue", crash)
+        assert ding.main(["watch"]) == 1
+    capsys.readouterr()
+    assert ding.main(["watch"]) == 0
+    notice = capsys.readouterr()
+    assert notice.out == "ORCA_INBOX_READY\n" and run not in notice.err
+    assert ding.main(["inbox"]) == 0
+    batch = json.loads(capsys.readouterr().out)
+    message, = batch["messages"]
+    assert message["sender"] == "ding watch" and run in message["text"]
+    assert "runtime changed" in message["text"] and "three" not in message["text"]
+    assert ding.main(["inbox", "--ack", batch["batch_id"]]) == 0
+    with pytest.raises(Stop):
+        ding.main(["watch"])
 
 
 def test_orca_home_same_holder_take_upgrades_a_legacy_record(orca_home_kitchen, monkeypatch, capsys):

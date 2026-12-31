@@ -10,6 +10,56 @@ from dkitchen import orca
 _SUBJECT = "dkitchen"
 
 
+class WakeUnverified(orca.HandoffNotSent):
+    """Read-only checks failed before any delivery, possibly following a confirmed refusal."""
+
+    def __init__(self, *, refused: bool, reason: str = "probe_exhausted"):
+        if reason not in orca.WAKE_ALERTS:
+            raise ValueError("Unknown Orca wake failure")
+        self.reason = reason
+        self.refused = refused
+        detail = ("Orca runtime changed during verification" if reason == "runtime_changed"
+                  else "Could not verify the Orca Worker after three retries")
+        super().__init__(f"{detail}. No wake was delivered.")
+
+    def notification(self) -> dict:
+        result = {"outcome": "failed", "error": str(self), self.reason: True}
+        if self.refused:
+            return dict(result, wait_state="refused", refusal_code="recipient_busy")
+        return dict(result, wait_state="not_sent")
+
+
+def probe_wake(binding: dict, *, preflight: bool = False, refused: bool = False,
+               permitted: Callable[[], bool] | None = None) -> None:
+    """After any delay re-read the claim, even if the original Dispatch still looks live."""
+    from dkitchen import ding
+
+    for attempt, delay in enumerate((1, 2, 4, None)):
+        try:
+            if preflight and attempt == 0:
+                orca.verify_executor(binding)
+            else:
+                current = ding.executor_route(binding["thread_id"])
+                if current["runtime_id"] != binding["runtime_id"]:
+                    raise orca.RuntimeChanged()
+                if current != binding:
+                    raise orca.ExecutorError("Orca executor changed during job")
+            return
+        except orca.RuntimeChanged:
+            raise WakeUnverified(refused=refused, reason="runtime_changed") from None
+        except orca.ProbeUnavailable:
+            pass
+        except OSError as exc:
+            if not orca.transient_io(exc):
+                raise
+        if permitted is not None and not permitted():
+            raise orca.HandoffNotSent("Orca wake permit revoked")
+        if delay is None:
+            break
+        sleep(delay)
+    raise WakeUnverified(refused=refused)
+
+
 def _check(binding: dict, client_id: str) -> None:
     if (not orca._request_id(client_id) or binding.get("host") != orca.local_host()
             or not all(orca._identifier(binding.get(key)) for key in
@@ -44,12 +94,20 @@ def _handoff(binding: dict, client_id: str) -> dict | None:
     return message
 
 
-def _preflight(binding: dict, client_id: str, *, here: bool) -> None:
+def _preflight(binding: dict, client_id: str, *, here: bool, wake: bool,
+               permitted: Callable[[], bool] | None = None) -> None:
     try:
         _check(binding, client_id)
         if binding.get("released") or binding.get("pending") or (here and not _sender(binding)):
             raise orca.ExecutorError("Orca handoff requires a separate sender and a live worker")
-        orca.verify_executor(binding)
+        if wake:
+            probe_wake(binding, preflight=True, permitted=permitted)
+            if here and not _sender(binding):
+                raise orca.ExecutorError("Orca wake sender changed")
+        else:
+            orca.verify_executor(binding)
+    except WakeUnverified:
+        raise
     except orca.ExecutorError as exc:
         raise orca.HandoffNotSent(str(exc)) from None
     except (OSError, ValueError, RecursionError):
@@ -57,8 +115,6 @@ def _preflight(binding: dict, client_id: str, *, here: bool) -> None:
 
 
 def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitted: Callable[[], bool] | None) -> None:
-    from dkitchen import ding
-
     # Queueing can start a new Dispatch if the original settles between verify and send.
     delay = 2
     while True:
@@ -74,9 +130,12 @@ def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitte
                 raise
             try:
                 sleep(delay)
-                same = _sender(binding) and ding.executor_route(binding["thread_id"]) == binding
+                probe_wake(binding, refused=True, permitted=permitted)
+                same = _sender(binding)
                 if permitted is not None:
                     same = same and permitted()
+            except WakeUnverified:
+                raise
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 same = False
             if not same:
@@ -86,7 +145,7 @@ def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitte
 
 def send_here(binding: dict, message: str, client_id: str, *, wake: bool = False,
               permitted: Callable[[], bool] | None = None) -> dict:
-    _preflight(binding, client_id, here=True)
+    _preflight(binding, client_id, here=True, wake=wake, permitted=permitted)
     if wake and permitted is not None and not permitted():
         raise orca.HandoffNotSent("Orca wake sender is no longer waiting")
     try:
@@ -94,7 +153,7 @@ def send_here(binding: dict, message: str, client_id: str, *, wake: bool = False
         row = _handoff(binding, client_id)
         if row and row.get("body") == message:
             return {"request_id": client_id, "message_id": row["id"]}
-    except orca.HandoffRefused:
+    except (orca.HandoffRefused, WakeUnverified):
         raise
     except (OSError, ValueError, RecursionError):
         pass
@@ -113,7 +172,7 @@ def send(binding: dict, message: str, client_id: str, *, wake: bool = False) -> 
         return send_here(binding, message, client_id, wake=wake)
     from dkitchen import orca_bridge
 
-    _preflight(binding, client_id, here=False)
+    _preflight(binding, client_id, here=False, wake=wake)
     try:
         receipt = orca_bridge.send(binding, message, client_id, wake=wake)
         if (isinstance(receipt, dict) and receipt.get("request_id") == client_id
