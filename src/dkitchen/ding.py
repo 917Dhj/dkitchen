@@ -624,11 +624,11 @@ def executor_checks(repo: str, number: int, threads: list[str], *,
 
 
 def _inspect_executors(repo: str, number: int, threads: list[str], owners: tuple[str, ...],
-                       accepting: frozenset[str] = frozenset()
+                       accepting: frozenset[str] = frozenset(), native_decisions: dict | None = None
                        ) -> tuple[tuple[orca.ExecutorStatus, ...], tuple[MissedWake, ...], tuple[tuple[str, int], ...]]:
     if not threads:
         return (), (), ()
-    from dkitchen import copies
+    from dkitchen import copies, native_jobs
 
     deadline = time.monotonic() + 3
     checks = [orca.executor_status(repo, number, thread, deadline=deadline) for thread in threads]
@@ -639,15 +639,30 @@ def _inspect_executors(repo: str, number: int, threads: list[str], owners: tuple
     except (OSError, ValueError) as exc:
         raise ValueError("Cannot verify Orca executor jobs") from exc
     missed, restored, blockers = [], [], []
+    ticket = f"{repo}#{number}"
     for run in runs:
-        if (run["thread_id"].removeprefix(orca.CHAT_PREFIX) not in targets
+        owner = run["thread_id"].removeprefix(orca.CHAT_PREFIX)
+        pinned = run.get("ticket")
+        matches = pinned.lower() == ticket.lower() if pinned else owner in targets
+        if (not matches
                 and not any(Path(run["cwd"]).resolve().is_relative_to(root) for root in roots)):
             continue
         result = _run_result(run, strict=True)
-        if result.missed and result.missed.covered_by(repo, number, checks):
+        # A shared directory protects live processes, not a different ticket's wake.
+        if pinned and not matches and result.state in {"notify_failed", "notify_unknown"}:
+            continue
+        if (result.state in native_jobs.UNRESOLVED and len(checks) == 1
+                and not checks[0].blocker and checks[0].state in ("done", "failed")
+                and native_jobs.belongs_to(run, ticket, owners)):
+            if native_decisions is None:
+                native_decisions = native_jobs.decisions(repo, number, threads[0])
+            if native_jobs.acknowledged(run, result.state, native_decisions):
+                continue
+            blockers.append(native_jobs.blocker(run, number, result.state))
+        elif result.missed and result.missed.covered_by(repo, number, checks):
             missed.append(result.missed)
         elif result.state == "lost" and run.get("run_id"):
-            if run["run_id"] in accepting or _acknowledged_loss(run, checks):
+            if run["thread_id"] in threads and (run["run_id"] in accepting or _acknowledged_loss(run, checks)):
                 continue
             detail = f"ticket job lost {run['run_id']} (record: {run['record']})"
             if run["thread_id"] in threads:
@@ -685,7 +700,8 @@ def orca_owner_threads(repo: str, number: int, owners: list[str]) -> list[str]:
 
 
 def inspect_ticket_owners(repo: str, number: int, path: str | None, *,
-                          owners: list[str] | None = None, accepting: frozenset[str] = frozenset()) -> TicketOwnerStatus:
+                          owners: list[str] | None = None, accepting: frozenset[str] = frozenset(),
+                          native_decisions: dict | None = None) -> TicketOwnerStatus:
     """Inspect a ticket's owners: who is working right now, which Codex owners are idle/unarchived,
     and whether Codex owners could not be fully verified across App Server sockets."""
     if owners is None:
@@ -697,7 +713,7 @@ def inspect_ticket_owners(repo: str, number: int, path: str | None, *,
     codex_unreachable = False
     probe_errors: list[CodexProbeFailure] = []
     missing_codex: list[str] = []
-    chats, missed, restored = _inspect_executors(repo, number, marked, tuple(owners), accepting)
+    chats, missed, restored = _inspect_executors(repo, number, marked, tuple(owners), accepting, native_decisions)
     working.extend({"id": orca.CHAT_PREFIX + chat.thread_id, "name": chat.name}
                    for chat in chats if chat.state == "working")
     if codex:
@@ -1153,7 +1169,7 @@ def _write_job_event(record: Path, event: dict, receipt: Path | None) -> None:
         append_jsonl(record, event)
         return
     append_jsonl(receipt, event)
-    # The caller may have cleaned its scratch directory while the wrapper was waking the Worker.
+    # The caller may have cleaned its scratch directory while the wrapper was sending the wake.
     try:
         if record.exists():
             append_jsonl(record, event)
@@ -1163,7 +1179,8 @@ def _write_job_event(record: Path, event: dict, receipt: Path | None) -> None:
 
 @contextmanager
 def registered_run(thread_id: str, record: Path, progress: Path | None = None,
-                   expect_hours: float | None = None, *, worker_receipt: bool = False) -> Iterator[str]:
+                   expect_hours: float | None = None, *, worker_receipt: bool = False,
+                   native_client: str | None = None, ticket: str | None = None) -> Iterator[str]:
     registry = run_registry()
     registry.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     registry.parent.chmod(0o700)
@@ -1185,6 +1202,8 @@ def registered_run(thread_id: str, record: Path, progress: Path | None = None,
                 "record": str(record.resolve()), "pid": os.getpid(),
                 "started_ns": time.time_ns(), "cwd": str(Path.cwd()),
                 **({"worker_receipt": True} if worker_receipt else {}),
+                **({"native_receipt": True, "client_message_id": native_client} if native_client else {}),
+                **({"ticket": ticket} if ticket else {}),
                 **({"progress": str(progress.resolve())} if progress is not None else {}),
                 **({"expect_hours": expect_hours} if expect_hours is not None else {}),
             })
@@ -1212,13 +1231,17 @@ def registered_runs(*, strict: bool = False) -> list[dict]:
     runs = []
     for number, line in enumerate(lines, 1):
         try:
-            run = json.loads(line)
+            run = json.loads(line, object_pairs_hook=orca._unique_fields)
             if (not isinstance(run, dict) or run.get("event") != "run_start"
                     or any(not isinstance(run.get(key), str) for key in ("run_id", "thread_id", "record", "cwd"))
                     or str(UUID(run["run_id"])) != run["run_id"]
                     or run_target(run["thread_id"]) != run["thread_id"]
                     or not Path(run["record"]).is_absolute() or not Path(run["cwd"]).is_absolute()
                     or "worker_receipt" in run and run["worker_receipt"] is not True
+                    or "native_receipt" in run and (run["native_receipt"] is not True or "worker_receipt" in run
+                                                    or not orca._request_id(run.get("client_message_id")))
+                    or "ticket" in run and (not run.get("native_receipt") or not isinstance(run["ticket"], str)
+                                            or not re.fullmatch(rf"{ISSUE_REPOSITORY}#[1-9][0-9]*", run["ticket"]))
                     or type(run.get("pid")) is not int or run["pid"] <= 0
                     or type(run.get("started_ns")) is not int or run["started_ns"] <= 0
                     or "progress" in run and (not isinstance(run["progress"], str)
@@ -1323,7 +1346,7 @@ def _worker_read(events: list[dict]) -> bool:
 
 def _job_events(run: dict, path: Path, strict: bool, *, private: bool = False) -> list[dict]:
     if private and path.is_symlink():
-        raise ValueError("unexpected link in Worker job receipts")
+        raise ValueError("unexpected link in private job receipts")
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -1345,17 +1368,19 @@ def _job_events(run: dict, path: Path, strict: bool, *, private: bool = False) -
             raise ValueError("invalid record event")
         if event.get("run_id") != run["run_id"]:
             if private:
-                raise ValueError("saved Worker receipt belongs to another job")
+                raise ValueError("saved receipt belongs to another job")
             continue
         if event.get("thread_id") != run["thread_id"]:
             raise ValueError("record thread_id does not match run")
+        if run.get("native_receipt") and event.get("client_message_id") != run["client_message_id"]:
+            raise ValueError("record client_message_id does not match run")
         events.append(event)
     return events
 
 
 def _job_evidence(run: dict, strict: bool) -> tuple[list[dict], bool]:
     events = _job_events(run, Path(run["record"]), strict)
-    if not run.get("worker_receipt"):
+    if not run.get("worker_receipt") and not run.get("native_receipt"):
         return events, False
     saved = _job_events(run, worker_job_record(run["run_id"]), strict, private=True)
     if not events:
@@ -1366,10 +1391,10 @@ def _job_evidence(run: dict, strict: bool) -> tuple[list[dict], bool]:
     saved_events = iter(saved)
     if all(event in saved_events for event in events):
         return saved, True
-    if (saved[0] == events[0] and _worker_read(saved) and _worker_read(events)
+    if (run.get("worker_receipt") and saved[0] == events[0] and _worker_read(saved) and _worker_read(events)
             and saved[-1].get("message_id") == events[-1].get("message_id")):
         return saved, False
-    raise ValueError("conflicting Worker job receipts")
+    raise ValueError("conflicting job receipts")
 
 
 def run_state(run: dict, *, strict: bool = False) -> str:
@@ -1415,18 +1440,24 @@ def _run_result(run: dict, *, strict: bool) -> RunResult:
                 return RunResult("notify_failed", _missed_wake(run, events))
             return RunResult("notify_unknown")
         if notification is not None:
+            if (strict and run.get("native_receipt") and notification["outcome"] == "inbox_queued"
+                    and inbox.is_target(run["thread_id"]) and any(
+                        item.get("id") == run["client_message_id"] for item in inbox.pending(run["thread_id"]))):
+                return RunResult("notify_unknown")
             # no_listener: the wake waits in the Claude Code session's inbox, but nothing was there to read it.
             if (notification["outcome"] == "accepted" and notification.get("orca_binding")
                     and notification.get("wait_state") == "done"
                     and notification.get("wait_outcome") == "success"):
                 return RunResult(f"exited({task_exit['exit_code']})")
-            if notification["outcome"] in {"unknown", "queued", "accepted"}:
+            if (notification["outcome"] in {"unknown", "queued", "accepted"}
+                    or strict and run.get("native_receipt") and notification["outcome"] == "queued_behind_active"):
                 return RunResult("notify_unknown")
             if notification["outcome"] in {"queue_failed", "failed", "no_listener"}:
                 return RunResult("notify_failed")
         elif strict or not alive:
             return RunResult("notify_unknown")
-        return RunResult(f"exited({task_exit['exit_code']})")
+        return RunResult(f"exited({task_exit['exit_code']})",
+                         restored_exit=task_exit["exit_code"] if restored else None)
     except (OSError, ValueError, UnicodeError) as exc:
         print(f"ding: run evidence unavailable ({run['record']}): {exc}", file=sys.stderr)
         return RunResult("unknown")
@@ -3070,6 +3101,9 @@ def executor_result(receipt: dict, record: Path) -> dict:
     return {**result, "message_id": receipt.get("message_id")}
 
 
+_PENDING_CODEX_WAKE = ("queued", "queued_behind_active", "accepted", "unknown")
+
+
 def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
     """Look up a delivery without resending or loading the thread."""
     receipt = {}
@@ -3089,11 +3123,13 @@ def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
             if (event.get("client_message_id") == client_id
                     and event.get("event") in {"send_intent", "send_result", "task_exit", "notification", "orca_request"}):
                 receipt.update(event)
-    if not receipt and record != run_registry().with_name("sent.jsonl"):
-        # The scratch path printed at launch can be missing or reused for another job.
+    incomplete = receipt.get("run_id") and not receipt.get("orca_binding") and "message" not in receipt
+    if (not receipt or incomplete) and record != run_registry().with_name("sent.jsonl"):
+        # The scratch path printed at launch can be missing, incomplete or reused for another job.
         target = str(record.resolve())
         for run in registered_runs(strict=True):
-            if run["record"] == target and run.get("worker_receipt"):
+            native = run.get("native_receipt") and run["client_message_id"] == client_id
+            if run["record"] == target and (run.get("worker_receipt") or native):
                 saved = worker_job_record(run["run_id"])
                 events = _job_events(run, saved, strict=True, private=True)
                 if saved != record and events and events[0].get("client_message_id") == client_id:
@@ -3130,15 +3166,76 @@ def check_delivery(client_id: str, record: Path, explicit: str | None) -> dict:
     message = receipt.get("message")
     if not isinstance(thread_id, str) or not thread_id or not isinstance(message, str):
         raise ValueError("Incomplete message receipt")
+    job = bool(receipt.get("run_id") and "role" not in receipt and "delivery_thread_id" not in receipt
+               and receipt.get("outcome", "unknown") in _PENDING_CODEX_WAKE)
+    result = native_delivery_state(thread_id, client_id, message, explicit, verify_queue=job)
+    if job and result["state"] == "completed":
+        _confirm_native_wake(receipt, record, result["turn_id"])
+    return result
+
+
+def native_delivery_state(thread_id: str, client_id: str | None, message: str | None, explicit: str | None,
+                          *, verify_queue: bool = True) -> dict:
+    """A turn alone cannot clear a job if the same wake is still queued."""
     path = socket_for_thread(thread_id, explicit)
     with app_server(path) as call:
+        if message is None:
+            # A lost legacy job has no client ID. Require the whole queue to be empty.
+            queued = any(not client_id or item.get("clientUserMessageId") == client_id
+                         for item in queue_items(call, thread_id))
+            return {"state": "queued" if queued else "unknown"}
         turn = started_message(call, thread_id, client_id, message)
+        if (verify_queue or not turn) and message_queued(call, thread_id, client_id, message):
+            return {"state": "queued"}
         if turn:
             state = "in_progress" if turn["status"] == "inProgress" else turn["status"]
             return {"state": state, "turn_id": turn["id"]}
-        if message_queued(call, thread_id, client_id, message):
-            return {"state": "queued"}
     return {"state": "unknown"}
+
+
+def _confirm_native_wake(receipt: dict, record: Path, turn_id: str) -> None:
+    """Append evidence to the registered job only after verifying the original exit under lock."""
+    run_id = receipt["run_id"]
+    matches = [run for run in registered_runs(strict=True) if run["run_id"] == run_id]
+    if not matches:
+        return  # A standalone delivery log has no local job to reconcile.
+    run = matches[0]
+    caller = Path(run["record"])
+    saved = worker_job_record(run_id) if run.get("native_receipt") else None
+    if (len(matches) != 1 or run.get("worker_receipt") or run["thread_id"] != receipt["thread_id"]
+            or run.get("client_message_id", receipt["client_message_id"]) != receipt["client_message_id"]
+            or record.resolve() not in (caller, saved)):
+        raise ValueError("Delivery does not match the registered native job")
+    with writer(run_registry().parent / "run-locks" / f"{run_id}.lock"), ExitStack() as locks:
+        events, restored = _job_evidence(run, strict=True)
+        if not restored and caller.is_file():
+            locks.enter_context(writer(caller))
+        if saved and saved.is_file() and saved.stat().st_size:
+            locks.enter_context(writer(saved))
+        else:
+            saved = None
+        if (not events or _job_evidence(run, strict=True) != (events, restored)
+                or events[0]["event"] != "task_exit" or type(events[0].get("exit_code")) is not int
+                or events[0]["exit_code"] != receipt.get("exit_code") or events[0].get("message") != receipt["message"]
+                or any(event.get("client_message_id") != receipt["client_message_id"]
+                       or "orca_binding" in event or "role" in event or "delivery_thread_id" in event
+                       for event in events)):
+            raise ValueError("Native job changed during delivery lookup")
+        last = events[-1]
+        if (last["event"] == "notification" and last.get("outcome") == "started"
+                and last.get("turn_id") == turn_id and last.get("turn_status") == "completed"):
+            return  # Proof was saved privately, but the caller copy missed the append.
+        if len(events) > 2 or (len(events) == 2 and (
+                last["event"] != "notification" or last.get("outcome") not in _PENDING_CODEX_WAKE)):
+            raise ValueError("Native job has a different delivery receipt")
+        proof = {"event": "notification", "run_id": run_id, "thread_id": run["thread_id"],
+                 "client_message_id": receipt["client_message_id"], "outcome": "started",
+                 "turn_id": turn_id, "turn_status": "completed", "timestamp_ns": time.time_ns(), "error": None}
+        if restored:
+            # The caller path may now belong to an unrelated job.
+            append_jsonl(saved, proof)
+        else:
+            _write_job_event(caller, proof, saved)
 
 
 def supersede_queued(thread_id: str, path: str, sent: dict[str, str]) -> list[dict]:
@@ -3360,7 +3457,7 @@ def wake_socket(thread_id: str, explicit: str | None, hint: str | None) -> str:
 
 
 def run_task(args, command: list[str]) -> int:
-    from dkitchen import orca_mail, watch
+    from dkitchen import native_jobs, orca_mail, watch
 
     binding = getattr(args, "orca_binding", None)
     if binding and "dispatch_id" in binding:
@@ -3373,17 +3470,26 @@ def run_task(args, command: list[str]) -> int:
     record = Path(args.record)
     progress = Path(args.progress) if getattr(args, "progress", None) else None
     expect = getattr(args, "expect_hours", None)
+    native = not binding and not getattr(args, "bound_role", None) and not getattr(args, "watch_log", None)
+    if getattr(args, "native_pin", None) and not native:
+        raise ValueError("Native job target changed before launch")
+    native_client = str(uuid4()) if native else None
     with writer(record), ExitStack() as running:
         # Handback must see the registered job or complete before this final check.
         with ExitStack() as starting:
+            ticket = None
+            if native:
+                ticket = native_jobs.register_ticket(args.thread_id, getattr(args, "native_ticket", None),
+                                                     getattr(args, "native_pin", None), starting)
             if binding:
                 starting.enter_context(dispatch_lock(binding["repo"], binding["ticket"]))
                 if executor_route(args.thread_id) != binding:
                     raise ValueError("Orca executor changed before job registration")
             worker = bool(binding and "dispatch_id" in binding)
             run_id = running.enter_context(registered_run(args.thread_id, record, progress, expect,
-                                                          worker_receipt=worker))
-            receipt = worker_job_record(run_id) if worker else None
+                                                          worker_receipt=worker, native_client=native_client,
+                                                          ticket=ticket))
+            receipt = worker_job_record(run_id) if worker or native else None
             if receipt:
                 running.enter_context(writer(receipt))
         child_env = os.environ.copy()
@@ -3396,7 +3502,7 @@ def run_task(args, command: list[str]) -> int:
             status = "batch ready" if code == 0 else f"failed (exit {code})"
             args.message = ("ding watch stopped after role handoff" if code == watch.ROLE_MOVED else
                             f"ding watch {status}. Read {watch_log} and handle the batch or failure before rearming.")
-        client_id = str(uuid4())
+        client_id = native_client or str(uuid4())
         _write_job_event(record, {
             "event": "task_exit", "run_id": run_id, "thread_id": args.thread_id,
             **({"orca_binding": binding} if binding else {}),
@@ -3674,6 +3780,9 @@ def launch_task(args, command: list[str], *, watch_key: list[str | None] | None 
              "--record", str(record)]
     if binding:
         inner.extend(["--orca-pin", route_pin(binding)])
+    elif not watch_key:
+        from dkitchen import native_jobs
+        inner.extend(["--native-pin", native_jobs.launch_pin(thread_id)])
     if getattr(args, "progress", None):
         inner += ["--progress", str(Path(args.progress).resolve())]
     if getattr(args, "expect_hours", None) is not None:
@@ -4001,23 +4110,28 @@ def _check_lost_jobs(thread: str, expected: frozenset[str], locks: ExitStack) ->
         run_id = job["run_id"]
         if job["thread_id"] != thread:
             raise ValueError(f"Job {run_id} is not a lost job of this Worker")
-        lock = run_registry().parent / "run-locks" / f"{run_id}.lock"
-        if not lock.is_file() or lock.is_symlink():
-            raise ValueError(f"Cannot verify the lock for job {run_id}")
-        locks.enter_context(writer(lock))
+        lock_stopped_job(job, locks)
         events, _ = _job_evidence(job, strict=True)
         if events:
             raise ValueError(f"Job {run_id} has a record. Only lost jobs can be acknowledged")
-        pid = job["pid"]
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            continue
-        # A reused PID is harmless when the new process is demonstrably not a ding wrapper.
-        cmdline = Path(f"/proc/{pid}/cmdline")
-        argv = [os.fsdecode(arg) for arg in cmdline.read_bytes().split(b"\0") if arg] if cmdline.is_file() else []
-        if not argv or is_run_wrapper(argv) or process_command(argv)[0] == "dkitchen.ding":
-            raise ValueError(f"Cannot confirm the wrapper for job {run_id} has stopped (PID {pid})")
+
+
+def lock_stopped_job(job: dict, locks: ExitStack) -> None:
+    run_id = job["run_id"]
+    lock = run_registry().parent / "run-locks" / f"{run_id}.lock"
+    if not lock.is_file() or lock.is_symlink():
+        raise ValueError(f"Cannot verify the lock for job {run_id}")
+    locks.enter_context(writer(lock))
+    pid = job["pid"]
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    # A reused PID is harmless when the new process is demonstrably not a ding wrapper.
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    argv = [os.fsdecode(arg) for arg in cmdline.read_bytes().split(b"\0") if arg] if cmdline.is_file() else []
+    if not argv or is_run_wrapper(argv) or process_command(argv)[0] == "dkitchen.ding":
+        raise ValueError(f"Cannot confirm the wrapper for job {run_id} has stopped (PID {pid})")
 
 
 def _report_lost_jobs(binding: dict) -> None:
@@ -4027,14 +4141,15 @@ def _report_lost_jobs(binding: dict) -> None:
 
 
 def release_executor(repo: str, number: int, *, failed: bool = False,
-                     lost_jobs: tuple[str, ...] = (), reason: str | None = None) -> int:
+                     lost_jobs: tuple[str, ...] = (), ack_jobs: tuple[str, ...] = (), reason: str | None = None) -> int:
     """Record explicit operator handback. Keep the dispatch, session and worktree."""
-    from dkitchen import copies
+    from dkitchen import copies, native_jobs
 
     requested = frozenset(lost_jobs)
-    if (len(requested) != len(lost_jobs) or any(not orca._request_id(job) for job in requested)
-            or bool(requested) != (reason is not None) or reason is not None and not reason.strip()):
-        raise ValueError("Use --lost-job RUN_ID once per lost job with a nonempty --reason")
+    named = lost_jobs + ack_jobs
+    if (len(set(named)) != len(named) or not all(map(orca._request_id, named))
+            or bool(named) != (reason is not None) or reason is not None and not reason.strip()):
+        raise ValueError("Use --lost-job or --ack-job once per run with a nonempty --reason")
     with dispatch_lock(repo, number), ExitStack() as locks:
         row = dispatch_record(repo, number)
         if not row or row["phase"] != "claimed" or not row.get("thread_id"):
@@ -4046,23 +4161,32 @@ def release_executor(repo: str, number: int, *, failed: bool = False,
             raise ValueError("Orca executor no longer matches this dispatch")
         if requested and "dispatch_id" not in binding:
             raise ValueError("--lost-job requires an Orca Worker")
+        if ack_jobs and ("dispatch_id" not in binding or not binding["released"] or binding["pending"]):
+            raise ValueError("--ack-job requires a released Orca Worker")
         previous = binding.get("lost_jobs", [])
         if binding["released"]:
+            if ack_jobs and "failed_receipt" in binding:
+                failed = True
             if failed != ("failed_receipt" in binding):
                 raise ValueError("Release outcome differs from the recorded handback")
             if any(job["run_id"] in requested and job["reason"] != reason for job in previous):
                 raise ValueError("Lost job acknowledgements differ from the recorded handback")
             requested = requested.difference(job["run_id"] for job in previous)
-            if not requested:
+            if not requested and not ack_jobs:
                 _report_lost_jobs(binding)
                 print(f"Orca executor already released for {repo}#{number}")
                 return 0
-        status = inspect_ticket_owners(repo, number, None, accepting=requested)
+        if ack_jobs:
+            owners = ticket_owners(repo, number)
+            jobs, runs = native_jobs.propose(repo, number, thread, owners, ack_jobs, reason)
+            status = inspect_ticket_owners(repo, number, None, owners=owners, accepting=requested, native_decisions=jobs)
+        else:
+            status = inspect_ticket_owners(repo, number, None, accepting=requested)
         if len(status.orca_owners) != 1 or status.orca_owners[0].thread_id != thread:
             raise ValueError("Orca executor no longer matches the ticket")
         chat = status.orca_owners[0]
         expected = None if binding["released"] else orca.HANDBACK_REQUIRED
-        if chat.blocker != expected or (requested and chat.state not in ("done", "failed")):
+        if chat.blocker != expected or ((requested or ack_jobs) and chat.state not in ("done", "failed")):
             raise ValueError(chat.blocker or "Orca executor changed during handback")
         if chat.state == "failed" and not failed:
             raise ValueError(f"Worker failed. To acknowledge failure, run ding release {number} --failed")
@@ -4073,6 +4197,8 @@ def release_executor(repo: str, number: int, *, failed: bool = False,
             raise ValueError(f"Cannot release Orca executor: {blocker}")
         if outstanding := outstanding_messages(row):
             raise ValueError("Check pending Orca messages with ding delivery ID: " + ", ".join(sorted(outstanding)))
+        if ack_jobs:
+            native_jobs.verify_stopped(runs, jobs, locks)
         if binding["released"]:
             # A legacy record may have been cleaned after release but before closure.
             checked = orca.executor_status(repo, number, thread, probe=True)
@@ -4091,7 +4217,12 @@ def release_executor(repo: str, number: int, *, failed: bool = False,
             released["failed_receipt"] = checked.failed_receipt
         if checked.worktree_missing:
             released["worktree_missing"] = True
-        save_dispatch(path, released)
+        if not binding["released"] or requested:
+            save_dispatch(path, released)
+        if ack_jobs:
+            native_jobs.save(repo, number, thread, jobs, ack_jobs)
+            if not requested:
+                return 0
         _report_lost_jobs(released)
         for run_id, code in status.restored_jobs:
             print(f"Job {run_id}: exit {code}. Receipt: {worker_job_record(run_id)}")
@@ -4216,7 +4347,7 @@ def claim_task(args) -> int:
 
 
 def claim_native(args, settings, repo: str, number: int, kind: str, session_id: str) -> int:
-    from dkitchen import copies
+    from dkitchen import copies, native_jobs
     me = session_id if kind == "codex" else inbox.target(session_id, kind)
     owners = native_ticket_owners(repo, number, args.socket, replace=args.replace)
     others = [owner for owner in owners if owner["id"] != me]
@@ -4229,6 +4360,7 @@ def claim_native(args, settings, repo: str, number: int, kind: str, session_id: 
     body = (f"{status_block(settings)}\n\n" + (f"{override}\n\n" if override else "")
             + f"{label} owner: {session_id}\n\n{label} session: {session_id}\n")
     url = post_owner(repo, number, body)
+    native_jobs.note_claim(me, repo, number)
     if kind in inbox.PREFIXES:
         inbox.note_claim(session_id, kind=kind, ticket=f"{repo}#{number}", cwd=os.getcwd())
     copies.register_worktree(f"{repo}#{number}", Path.cwd(), session_id)
@@ -4375,6 +4507,7 @@ def main(argv=None) -> int:
             sub.add_argument("--watch-log", help=argparse.SUPPRESS)
             sub.add_argument("--launch-socket", help=argparse.SUPPRESS)
             sub.add_argument("--orca-pin", help=argparse.SUPPRESS)
+            sub.add_argument("--native-pin", help=argparse.SUPPRESS)
         if action in {"run", "launch"}:
             sub.add_argument("--record", required=action == "run", help="Append-only local exit/notification JSONL")
             sub.add_argument("--progress", help="The task's progress.json (progress-v1), shown by `ding board`")
@@ -4393,7 +4526,9 @@ def main(argv=None) -> int:
     sub.add_argument("--failed", action="store_true", help="Acknowledge a verified failed Worker without claiming success")
     sub.add_argument("--lost-job", action="append", default=[], metavar="RUN_ID",
                      help="Acknowledge one missing Worker job record. Repeat for each lost job")
-    sub.add_argument("--reason", help="Explain the independent evidence for the named lost jobs")
+    sub.add_argument("--ack-job", action="append", default=[], metavar="RUN_ID",
+                     help="Acknowledge a stopped native successor job after Worker handback. Repeat for each job")
+    sub.add_argument("--reason", help="Explain the independent evidence for the named jobs")
     sub = commands.add_parser("claim", help="Post this session's owner line on a ticket and print the next step",
                               description="The executor posts its owner marker with a status block. "
                                           "An Orca Worker must claim from the dispatched worktree.")
@@ -4918,7 +5053,7 @@ def main(argv=None) -> int:
             return recover_executor(github_repository(), args.ticket, args.dispatch)
         if args.action == "release":
             return release_executor(github_repository(), args.ticket, failed=args.failed,
-                                    lost_jobs=tuple(args.lost_job), reason=args.reason)
+                                    lost_jobs=tuple(args.lost_job), ack_jobs=tuple(args.ack_job), reason=args.reason)
         if args.action == "claim":
             return claim_task(args)
         if args.action in {"own", "close"}:
@@ -4986,14 +5121,17 @@ def main(argv=None) -> int:
                 print(json.dumps(roles.bot_status(args.bound_role.binding, **args.bound_role.route)))
                 return 0
         else:
-            target = args.thread_id
-            args.thread_id = resolve_target(target, args.issue, args.socket)
+            target, issue = args.thread_id, args.issue
+            if args.action == "run":
+                target, issue = normalize_target(target, issue), None
+            args.thread_id = resolve_target(target, issue, args.socket)
             if is_orca_executor(args.thread_id):
-                normalized = normalize_target(target, args.issue)
                 if args.action != "run":
-                    return show_executor(args, normalized)
-                args.orca_binding = executor_route(args.thread_id, normalized)
+                    return show_executor(args, normalize_target(target, issue))
+                args.orca_binding = executor_route(args.thread_id, target)
                 args.thread_id = args.orca_binding["thread_id"]
+            elif args.action == "run" and re.fullmatch(rf"{ISSUE_REPOSITORY}#[1-9][0-9]*", target or ""):
+                args.native_ticket = target
         if args.action == "run":
             return run_task(args, command)
         if inbox.is_target(args.thread_id):

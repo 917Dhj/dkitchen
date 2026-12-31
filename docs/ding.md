@@ -297,6 +297,25 @@ ding close 42 --dry-run
 
 Only jobs of this Worker qualify. Each wrapper must have stopped, its lock must be free, and all normal Worker completion, owner, tmux and pending-message checks still apply. The binding keeps each ID, timestamp and reason with the exit code unknown. Repeat the command with additional IDs if records disappear after handback. Keep `--failed` for a verified failed Worker. A corrupt record or uncertain delivery still blocks handback. Never edit the records to force a release.
 
+### Native jobs after Worker handback
+
+After a native Codex, Claude Code or agy session takes over, both `ding close` and another takeover check the successor's jobs. The Worker stays released. Use `--lost-job` only for the original Worker's missing records.
+
+`ding claim` records the native session's latest ticket on this host. `ding launch` and direct `ding run` jobs save that ticket at startup, even in a different working directory. A later claim leaves existing jobs on their original ticket. To target a specific ticket with `ding run`, use the issue address, for example `ding run 'OWNER/REPO#42' ...`. If the claim changes before the tmux wrapper starts, check the ticket before launching again.
+
+1. Run `ding close 42 --dry-run` to see the blocking run IDs. A private receipt preserves the exit code and wake if the scratch record disappears.
+2. For an uncertain Codex wake, run `ding delivery "$client_message_id" --record "$original_path"`. A confirmed completed turn clears the delivery check once the wake leaves the queue. For Claude Code or agy, let the session read its inbox. A notification queued for a live listener clears when read. A missed wake with `no_listener` still needs review.
+3. If `lost`, `notify_failed` or `notify_unknown` remains, independently check the stopped job, its logs and the result on the ticket. Name every unresolved native run with `--ack-job` and a reason covering them all.
+
+```bash
+ding release 42 --ack-job "$run_id" --reason "Checked the exit log and verified the output on the ticket"
+ding close 42 --dry-run
+```
+
+The acknowledgement records the ticket, owner, run ID, wake state, exit code (or `unknown`), time and reason separately from the Worker binding. Repeating it with the same evidence and reason is safe. If an original Worker record also disappeared after handback, include its own `--lost-job "$worker_run_id"` in the same command.
+
+Running jobs, busy owners, pending wakes, unverifiable receipts and uncertain Worker deliveries still block the operation. A shared directory alone cannot authorize an acknowledgement. For a pre-upgrade job without a ticket, ding requires both a native owner from the ticket history and a copy registered exclusively to this ticket. If a lost job also lacks a message ID, its owner's queue must be empty.
+
 ### If the linked worktree was removed too early
 
 On the dispatch host, run `ding status --issue 42` from the kitchen. If Orca restarted and assigned a new Dispatch, [preview and confirm the follow-up](#recover-a-dispatch-or-hand-it-back) first. With the worktree gone, this can only recover a completed Worker for handback.
@@ -504,7 +523,7 @@ For a Worker, `ding delivery` checks the recorded Run and recipient for a matchi
 - Only `state: done` with `outcome: success` confirms a successful turn. Check the ticket for the actual result of the assignment.
 - If the receipt remains uncertain, check the original Chat, ticket and record before acting. A ruling or verdict may already be posted.
 
-For native Codex, the command reads the local receipt and, when needed, the thread history and queue. It never resumes a thread, updates a receipt, or sends a message. Use `--socket PATH` to select an App Server.
+For native Codex, the command checks the local receipt and, when needed, the thread history and queue. For a registered job with an uncertain wake, it appends proof only when the original client ID and text match a completed turn and the wake is no longer queued. It never resumes a thread or sends a message. Use `--socket PATH` to select an App Server.
 
 The native Codex result includes `state` and, for a matching turn, `turn_id`. Turn states are `in_progress`, `completed`, `interrupted`, or `failed`. A completed turn can still leave work outstanding. Other results are `queued` (still in the queue), `superseded` (confirmed deletion), `failed` without a turn ID (delivery failed), and `unknown` (insufficient evidence). Check before resending. Exit code 0 means the query succeeded.
 
@@ -641,7 +660,7 @@ It never reruns the job. The wrapped job and everything it starts see `DING_RUN_
 | `exited(CODE)` | The job exited with `CODE`, and the wake-up started, was queued behind active work, or is still being sent. |
 | `notify_failed` | The job exited and the notification failed or had no inbox listener. |
 | `notify_unknown` | The job exited without a conclusive wake-up receipt. For an Orca executor this includes a handoff awaiting a read receipt. Check `ding delivery ID --record PATH`. |
-| `lost` | The wrapper lock is free and the exit record is missing. Check [missing Worker job records](#missing-worker-job-records). |
+| `lost` | The wrapper lock is free and exit evidence is missing. Check [Worker records](#missing-worker-job-records) or [native jobs after handback](#native-jobs-after-worker-handback). |
 | `unknown` | The record could not be read. `board` prints a warning. |
 
 ## Kitchen commands
@@ -1252,7 +1271,9 @@ Everything lives under `${XDG_STATE_HOME:-~/.local/state}/ding/`, readable only 
 | --- | --- |
 | `sent.jsonl` | Every `send`: what was sent, to whom, and the result |
 | `runs.jsonl` | One `run_start` line per wrapped job, used by `board` to find jobs |
-| `run-receipts/<run_id>.jsonl` | Private Orca Worker job events including exit code, wake message, delivery attempts and confirmed reads. Keep these through ticket closure. |
+| `run-receipts/<run_id>.jsonl` | Private Worker and native job events including exit code, wake message and delivery evidence. Keep these through ticket closure. |
+| `native-claims/<session digest>.json` | Latest local native claim for choosing the ticket at job startup |
+| `native-acknowledgements/<ticket digest>.json` | Operator decisions for stopped native jobs after Worker handback |
 | `launch-records/<id>.jsonl` | Default record for each `launch`: optional `preflight`, then `task_exit` and `notification` events |
 | `launch-records/<id>.message.txt` | The wake-up message for that launch |
 | `launch-records/<name>-<id>.log` | Everything the launch's pane showed; deleted after `[launch] keep_days` |
