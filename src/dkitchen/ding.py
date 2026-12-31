@@ -754,6 +754,16 @@ def live_ticket_owners(repo: str, number: int, path: str | None) -> list[dict]:
     for chat in status.orca_owners:
         if chat.blocker:
             raise ValueError(f"Cannot replace executor on {repo}#{number}: {chat.blocker}")
+        # A retained Worker binding can still prove completion after its intent was lost.
+        binding = orca._executor_record(orca.executor_path(chat.thread_id))
+        if not binding:
+            raise ValueError("Missing Orca executor binding")
+        if "dispatch_id" in binding:
+            row = dispatch_record(repo, number)
+            if not row or row["phase"] != "claimed" or not same_executor(row, binding):
+                raise ValueError("Cannot confirm the original Orca Worker dispatch")
+            if not orca.valid_executor_fields(binding) or not binding["released"] or binding["pending"]:
+                raise ValueError(f"Orca Worker handback is not confirmed. Check ding status --issue {number}")
     live_by_id = {owner["id"]: owner for owner in status.working}
     for owner in status.idle_codex:
         live_by_id.setdefault(owner["id"], {"id": owner["id"], "name": owner.get("name")})
@@ -2435,7 +2445,8 @@ def _dispatch_with_current_route(original: dict, address: dict) -> dict:
     return effective
 
 
-def guard_dispatch(repo: str, number: int) -> None:
+def guard_dispatch(repo: str, number: int) -> dict | None:
+    """Return the checked dispatch, including the current route after recovery."""
     row = dispatch_record(repo, number)
     if row and row["phase"] != "claimed":
         raise ValueError(f"Orca dispatch {row['phase']} for {repo}#{number}. Verify the existing intent before proceeding")
@@ -2445,6 +2456,18 @@ def guard_dispatch(repo: str, number: int) -> None:
         binding = orca._executor_record(orca.executor_path(row["thread_id"]))
         if not binding or not same_executor(row, binding):
             raise ValueError("Orca Worker does not match the claimed dispatch")
+    return row
+
+
+def native_ticket_owners(repo: str, number: int, path: str | None, *, replace: bool) -> list[dict]:
+    """Check native dispatch and claim independently under the ticket lock."""
+    row = guard_dispatch(repo, number)
+    if row and "executor" in row:
+        if not row.get("dispatch_id"):
+            raise ValueError("Unconfirmed Orca Worker dispatch. Check the existing intent")
+        if not replace:
+            raise ValueError("Use --replace to take over from a released Orca Worker")
+    return live_ticket_owners(repo, number, path)
 
 
 def resolve_dispatch(args, settings) -> None:
@@ -2623,8 +2646,7 @@ def new_task(args) -> int:
             return dispatch_orca(args, cwd, message)
         if args.issue is not None:
             stage = "owner check"
-            guard_dispatch(args.repo, args.issue)
-            owners = live_ticket_owners(args.repo, args.issue, args.socket)
+            owners = native_ticket_owners(args.repo, args.issue, args.socket, replace=getattr(args, "replace", False))
             if owners and not getattr(args, "replace", False):
                 named = ", ".join(f"{owner['id']} ({owner.get('name') or 'unnamed'})" for owner in owners)
                 raise ValueError(f"#{args.issue} already has an executor that is still working: {named}. "
@@ -3993,7 +4015,8 @@ def claim_task(args) -> int:
         if row and "executor" in row:
             if not row.get("dispatch_id") or not row.get("thread_id"):
                 raise ValueError("Unconfirmed Orca Worker dispatch. Check the existing intent")
-            return claim_orca(args, settings, repo, number, row["thread_id"])
+            if args.orca_worker or chat or not args.replace:
+                return claim_orca(args, settings, repo, number, row["thread_id"])
         if orca.current_worker():
             raise ValueError("An Orca Worker can claim only its dispatched ticket")
         if caller is None or caller[0] not in {"codex", "claude", "agy"}:
@@ -4003,7 +4026,6 @@ def claim_task(args) -> int:
         kind, session_id = caller
         if chat:
             return claim_orca(args, settings, repo, number, session_id)
-        guard_dispatch(repo, number)
         if kind == "codex" and is_orca_executor(session_id):
             raise ValueError("Orca executors must claim inside their dispatched Chat")
         return claim_native(args, settings, repo, number, kind, session_id)
@@ -4012,7 +4034,8 @@ def claim_task(args) -> int:
 def claim_native(args, settings, repo: str, number: int, kind: str, session_id: str) -> int:
     from dkitchen import copies
     me = session_id if kind == "codex" else inbox.target(session_id, kind)
-    others = [owner for owner in live_ticket_owners(repo, number, args.socket) if owner["id"] != me]
+    owners = native_ticket_owners(repo, number, args.socket, replace=args.replace)
+    others = [owner for owner in owners if owner["id"] != me]
     if others and not args.replace:
         named = ", ".join(f"{owner['id']} ({owner.get('name') or 'unnamed'})" for owner in others)
         raise ValueError(f"{repo}#{number} already has an executor that is still working: {named}; "
