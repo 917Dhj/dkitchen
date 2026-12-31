@@ -2,7 +2,7 @@ from uuid import uuid4
 
 import pytest
 
-from dkitchen import orca, orca_bridge, orca_mail, orca_worker
+from dkitchen import ding, orca, orca_bridge, orca_mail, orca_worker
 
 
 @pytest.fixture
@@ -11,7 +11,7 @@ def mail(monkeypatch, tmp_path):
     binding = {
         "host": orca.local_host(), "runtime_id": "runtime", "run_id": "run_1", "dispatch_id": "ctx_1",
         "session_id": "structworker_1", "chat_id": "chat_1", "cwd": str(tmp_path),
-        "pending": False, "released": False,
+        "pending": False, "released": False, "thread_id": str(uuid4()),
     }
     message = "--secret 'with quotes'\n第二行"
     row = {"run_id": "run_1", "to_handle": "structworker_1", "id": "msg_1", "type": "handoff",
@@ -77,7 +77,8 @@ def test_senderless_and_self_wakes_use_a_separate_terminal(mail, monkeypatch, se
         monkeypatch.setenv("ORCA_TERMINAL_HANDLE", binding["session_id"])
     receipt = {"request_id": client, "message_id": "msg_1"}
 
-    def bridge(*args):
+    def bridge(*args, wake):
+        assert not wake
         assert args == (binding, message, client)
         calls.append("bridge")
         return receipt
@@ -177,6 +178,7 @@ def test_invalid_address_refuses_before_any_orca_call(mail, changed):
     ("runtime", False, "recipient_unreachable", True),
     ("elsewhere", False, "recipient_busy", False),
     ("runtime", True, "recipient_busy", False),
+    ("runtime", 0, "recipient_busy", False),
     ("runtime", False, "unknown", False),
 ])
 def test_only_explicit_refusal_by_the_original_runtime_proves_no_handoff(monkeypatch, runtime, applied, code, confirmed):
@@ -185,11 +187,100 @@ def test_only_explicit_refusal_by_the_original_runtime_proves_no_handoff(monkeyp
 
     def reject(argv, **kw):
         failure = {"ok": False, "_meta": {"runtimeId": runtime},
-                   "error": {"code": code, "data": {"effectsApplied": applied}}}
+                   "error": {"code": code, "data": {"effectsApplied": applied, "hold": "busy"}}}
         raise subprocess.CalledProcessError(1, argv, output=json.dumps(failure).encode())
 
     monkeypatch.setattr(subprocess, "run", reject)
     with pytest.raises(ValueError) as error:
         orca._metadata("orchestration", "send", runtime_id="runtime", input_text="private")
     assert isinstance(error.value, orca.HandoffRefused) == confirmed
+    if confirmed:
+        assert error.value.code == code
+        assert error.value.transient == (code == "recipient_busy")
     assert "private" not in str(error.value)
+
+
+@pytest.fixture
+def busy(mail, monkeypatch):
+    binding, _, _, _, calls = mail
+    metadata = orca._metadata
+    attempts = []
+    sleeps = []
+
+    def send(*args, **kwargs):
+        if args[1] == "send" and attempts:
+            calls.append("refused")
+            raise attempts.pop(0)
+        return metadata(*args, **kwargs)
+
+    def route(thread):
+        assert thread == binding["thread_id"]
+        calls.append("route")
+        return binding.copy()
+
+    monkeypatch.setattr(orca_mail, "monotonic", lambda: sum(sleeps))
+    monkeypatch.setattr(orca_mail, "sleep", sleeps.append)
+    monkeypatch.setattr(orca, "_metadata", send)
+    monkeypatch.setattr(ding, "executor_route", route)
+    return attempts, sleeps
+
+
+def test_job_wake_waits_for_a_busy_turn_and_reuses_the_same_immediate_handoff(mail, busy):
+    binding, message, client, _, calls = mail
+    attempts, sleeps = busy
+    attempts.extend(orca.HandoffRefused("recipient_busy", hold="busy") for _ in range(7))
+    assert orca_mail.send_wake(binding, message, client) == {"request_id": client, "message_id": "msg_1"}
+    assert calls == ["worktree", "verify", *(["refused", "route"] * 7), "send", "inbox"]
+    assert 60 < sum(sleeps) < 300
+
+
+@pytest.mark.parametrize("wake,code,hold", [
+    (False, "recipient_busy", "busy"), (True, "recipient_unreachable", "busy"),
+    (True, "recipient_busy", "behind-prompt"), (True, "recipient_busy", "detached"),
+    (True, "recipient_busy", None),
+])
+def test_nontransient_refusals_and_regular_messages_never_retry(mail, busy, wake, code, hold):
+    binding, message, client, _, calls = mail
+    attempts, sleeps = busy
+    attempts.append(orca.HandoffRefused(code, hold=hold))
+    with pytest.raises(orca.HandoffRefused) as error:
+        (orca_mail.send_wake if wake else orca_mail.send)(binding, message, client)
+    assert error.value.code == code and not sleeps
+    assert calls == ["worktree", "verify", "refused"]
+
+
+@pytest.mark.parametrize("stop", ["changed", "settled", "deadline", "late", "timeout", "unreadable"])
+def test_busy_wake_keeps_only_the_last_provable_outcome(mail, busy, monkeypatch, stop):
+    binding, message, client, rows, calls = mail
+    attempts, sleeps = busy
+    attempts.append(orca.HandoffRefused("recipient_busy", hold="busy"))
+    if stop == "changed":
+        monkeypatch.setattr(ding, "executor_route", lambda thread: dict(binding, dispatch_id="new"))
+    elif stop == "settled":
+        def settled(thread):
+            raise orca.ExecutorError("settled")
+        monkeypatch.setattr(ding, "executor_route", settled)
+    elif stop == "deadline":
+        attempts.extend(orca.HandoffRefused("recipient_busy", hold="busy") for _ in range(50))
+    elif stop == "late":
+        def slow_route(thread):
+            sleeps.append(orca_mail.WAKE_RETRY_SECONDS - sum(sleeps))
+            return binding.copy()
+        monkeypatch.setattr(ding, "executor_route", slow_route)
+    elif stop == "timeout":
+        attempts.append(ValueError(message))
+    else:
+        rows.clear()
+    with pytest.raises(orca.ExecutorError) as error:
+        orca_mail.send_wake(binding, message, client)
+    assert message not in str(error.value)
+    if stop in ("timeout", "unreadable"):
+        assert type(error.value) is orca.ExecutorError and error.value.request_id == client
+        assert len(sleeps) == 1
+    else:
+        assert isinstance(error.value, orca.HandoffRefused) and error.value.code == "recipient_busy"
+        assert "send" not in calls and 0 < sum(sleeps) <= 300
+        if stop == "deadline":
+            assert 270 <= sum(sleeps)
+        else:
+            assert calls.count("refused") == 1

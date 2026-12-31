@@ -38,8 +38,9 @@ def test_outside_launch_returns_before_worker_finishes_and_never_replays(bridge,
     fake.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -IB fake.py \"$@\"\n")
     fake.chmod(0o700)
     (cwd / "fake.py").write_text('''
-import json, sys, time
+import json, os, sys, time
 from pathlib import Path
+assert os.environ["XDG_STATE_HOME"] == os.environ["EXPECTED_STATE_HOME"]
 args = sys.argv[1:]
 assert "--from" not in args
 assert args[args.index("--environment")+1] == "local" and "--json" in args
@@ -85,7 +86,8 @@ print(json.dumps({"ok": True, "result": result, "_meta": {"runtimeId": "local-ru
         assert args[args.index("--worktree") + 1] == f"path:{cwd}"
         command = args[args.index("--command") + 1]
         assert "untrusted" not in command and "do not copy" not in command
-        env = {"PATH": str(tmp_path), "ORCA_TERMINAL_HANDLE": terminal["handle"], "PYTHONPATH": str(cwd)}
+        env = {"PATH": str(tmp_path), "ORCA_TERMINAL_HANDLE": terminal["handle"], "PYTHONPATH": str(cwd),
+               "EXPECTED_STATE_HOME": str(state_root().parent.resolve())}
         processes.append(subprocess.Popen(["/bin/sh", "-c", command], env=env, cwd=cwd))
         return {"terminal": terminal}, runtime_id
 
@@ -186,7 +188,8 @@ def test_bridge_handoff_uses_fresh_terminal_once_for_each_client_id(bridge, monk
         assert args[:2] == ("orchestration", "run-current")
         return {"run": None}, runtime_id
 
-    def send_here(row, text, client_id):
+    def send_here(row, text, client_id, *, wake, permitted):
+        assert not wake
         sent.append((row, text, client_id))
         return {"message_id": "msg_a", "request_id": client_id}
 
@@ -202,6 +205,154 @@ def test_bridge_handoff_uses_fresh_terminal_once_for_each_client_id(bridge, monk
             with pytest.raises(ValueError, match="already"):
                 orca_bridge.send(binding, "private handoff", client)
     assert len(sent) == len(children) == 2
+
+
+@pytest.mark.parametrize("outcome", [
+    "delivered", "unreachable", "revoked", "lost", "preflight", "expired", "moved", "bound", "self",
+])
+def test_job_wake_reuses_one_bridge_terminal_and_propagates_the_receipt(bridge, monkeypatch, outcome):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dkitchen import ding, orca_mail, orca_worker
+
+    binding, root, terminal = bridge
+    binding.update(dispatch_id="ctx_worker", run_id="run_a", session_id="term_worker")
+    if outcome == "self":
+        terminal["handle"] = binding["session_id"]
+    preflight = outcome in {"preflight", "expired", "moved", "bound", "self"}
+    client, message = str(uuid4()), "private wake"
+    monkeypatch.chdir(binding["cwd"])
+    monkeypatch.delenv("ORCA_AGENT_SESSION_ID", raising=False)
+    monkeypatch.delenv("ORCA_TERMINAL_HANDLE", raising=False)
+    children, sent, sleeps = [], [], []
+
+    def worktree(row):
+        if outcome == "moved" and children:
+            raise orca.ExecutorError("checkout changed")
+        return Path.cwd()
+
+    monkeypatch.setattr(orca, "_check_worktree", worktree)
+    monkeypatch.setattr(ding, "executor_route", lambda thread: binding.copy())
+    receive = orca_bridge._receive
+
+    def bounded_receive(path, seconds):
+        if path.name == "receipt.json":
+            assert seconds > orca_mail.WAKE_RETRY_SECONDS
+        result = receive(path, min(seconds, 3))
+        if path.name == "permit.json" and outcome == "expired":
+            result["expires"] = 0
+        return result
+
+    def verify(row, **kw):
+        if children and outcome == "preflight":
+            raise orca.ExecutorError("settled")
+
+    def pause(seconds):
+        sleeps.append(seconds)
+        if outcome == "revoked":
+            ding.save_dispatch(root / client / "permit.json", {"expired": True})
+
+    def metadata(*args, runtime_id, **kw):
+        if args[:2] == ("terminal", "create"):
+            monkeypatch.setenv("ORCA_TERMINAL_HANDLE", terminal["handle"])
+            command = shlex.split(args[args.index("--command") + 1])
+            children.append(pool.submit(orca_bridge._run, command[-1]))
+            return {"terminal": terminal}, runtime_id
+        if args[1] == "run-current":
+            return {"run": {"id": "old"} if outcome == "bound" else None}, runtime_id
+        if args[1] == "send":
+            assert args[args.index("--delivery") + 1] == "immediate"
+            assert args[args.index("--thread-id") + 1] == client
+            assert args[args.index("--to") + 1] == "dispatch:ctx_worker"
+            assert kw["input_text"] == message
+            sent.append(args)
+            if len(sent) == 1:
+                raise orca.HandoffRefused("recipient_busy", hold="busy")
+            if outcome == "unreachable":
+                raise orca.HandoffRefused("recipient_unreachable")
+            if outcome == "lost":
+                raise ValueError(message)
+            return {}, runtime_id
+        assert args[1] == "inbox"
+        return {"messages": [{"thread_id": client, "id": "msg_1", "run_id": "run_a",
+                              "type": "handoff", "subject": "dkitchen", "body": message,
+                              "to_handle": "term_worker", "read": 0}]}, runtime_id
+
+    monkeypatch.setattr(orca_worker, "verify", verify)
+    monkeypatch.setattr(orca_bridge, "_receive", bounded_receive)
+    monkeypatch.setattr(orca, "_metadata", metadata)
+    monkeypatch.setattr(orca_mail, "sleep", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if outcome == "delivered":
+            assert orca_mail.send_wake(binding, message, client) == {"request_id": client, "message_id": "msg_1"}
+        else:
+            with pytest.raises(orca.ExecutorError) as error:
+                orca_mail.send_wake(binding, message, client)
+            if preflight:
+                assert isinstance(error.value, orca.HandoffNotSent)
+            elif outcome == "lost":
+                assert type(error.value) is orca.ExecutorError and error.value.request_id == client
+            else:
+                assert isinstance(error.value, orca.HandoffRefused)
+                assert error.value.code == ("recipient_busy" if outcome == "revoked" else "recipient_unreachable")
+        assert len(children) == 1
+        children[0].result(timeout=1)
+    assert len(sleeps) == (0 if preflight else 1)
+    assert len(sent) == (0 if preflight else 1 if outcome == "revoked" else 2)
+    with pytest.raises(FileExistsError):
+        orca_bridge._run(str(root / client))
+    for path in ("permit.json", "receipt.json"):
+        assert message not in (root / client / path).read_text()
+
+
+@pytest.mark.parametrize("fault", ["create", "ready", "identity", "permit", "receipt"])
+def test_only_a_fresh_wake_before_the_permit_write_can_prove_no_send(bridge, monkeypatch, fault):
+    from dkitchen import ding
+
+    binding, root, terminal = bridge
+    client = str(uuid4())
+    directory = root / client
+    save = ding.save_dispatch
+
+    def create(*args, runtime_id, **kw):
+        assert args[:2] == ("terminal", "create")
+        if fault == "create":
+            raise ValueError("lost create reply")
+        return {"terminal": terminal}, runtime_id
+
+    def receive(path, seconds):
+        if path.name == "ready.json" and fault != "ready":
+            return {"handle": terminal["handle"], "cwd": "/" if fault == "identity" else binding["cwd"]}
+        raise orca.ExecutorError("timeout")
+
+    def write(path, data):
+        save(path, data)
+        if fault == "permit":
+            raise OSError("unconfirmed permit write")
+
+    monkeypatch.setattr(orca, "_metadata", create)
+    monkeypatch.setattr(orca_bridge, "_receive", receive)
+    monkeypatch.setattr(ding, "save_dispatch", write)
+    with pytest.raises(orca.ExecutorError) as error:
+        orca_bridge.send(binding, "private wake", client, wake=True)
+    issued = fault in {"permit", "receipt"}
+    assert type(error.value) is (orca.ExecutorError if issued else orca.HandoffNotSent)
+    assert (directory / "permit.json").exists() == issued
+    save(directory / "receipt.json", {"not_sent": True})
+    with pytest.raises(orca.ExecutorError, match="already") as replay:
+        orca_bridge.send(binding, "private wake", client, wake=True)
+    assert type(replay.value) is orca.ExecutorError
+
+
+def test_late_bridge_refusal_cannot_prove_a_handoff_failed(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps({"refused": "recipient_busy"}))
+    clock = iter([0, 0, 2])
+    monkeypatch.setattr(orca_bridge, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(orca.ExecutorError, match="timed out"):
+        orca_bridge._receive(path, 1)
 
 
 def test_bridge_waits_across_timeouts_but_stops_on_a_different_run(monkeypatch):

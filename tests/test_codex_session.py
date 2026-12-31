@@ -5291,6 +5291,7 @@ def orca_dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(orca_worker, "status", lambda row, **kw: orca.ExecutorStatus(
         f.thread, "working", "test", str(cwd), None, "still working"))
     monkeypatch.setattr(orca_mail, "send", send)
+    monkeypatch.setattr(orca_mail, "send_wake", send)
     monkeypatch.setattr(orca_mail, "wait", wait)
     return f
 
@@ -5732,7 +5733,7 @@ def test_orca_worker_refusal_and_unknown_handoff_have_distinct_release_effects(o
     assert len(f.sends) == 1 and not ding.outstanding_messages(f.intent())
 
 
-def test_orca_claimed_worker_launch_routes_back_to_dispatch(orca_dispatch, monkeypatch):
+def test_orca_claimed_worker_launch_routes_back_to_dispatch(orca_dispatch, monkeypatch, capsys):
     f = orca_dispatch
     f.mode = "terminal"
     f.argv[4] = "agy"
@@ -5750,6 +5751,7 @@ def test_orca_claimed_worker_launch_routes_back_to_dispatch(orca_dispatch, monke
     monkeypatch.setattr(ding.shutil, "which", lambda *_: "/bin/tmux")
     monkeypatch.setattr(ding, "prune_launch_logs", lambda *args: None)
     assert ding.main(["launch", "job", "--", "example"]) == 0
+    assert "keep this Worker dispatch open" in capsys.readouterr().err
     assert len(calls) == 1
     command = calls[0][-1]
     assert "unset ORCA_AGENT_SESSION_ID ORCA_TERMINAL_HANDLE" in command

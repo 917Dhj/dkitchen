@@ -1,5 +1,6 @@
 import json
 import subprocess
+import time
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -653,7 +654,7 @@ def test_missing_checkout_keeps_message_and_job_checks(recovered_worker, monkeyp
     run = {"thread_id": f.thread, "cwd": str(f.cwd)}
     with monkeypatch.context() as patch:
         patch.setattr(ding, "registered_runs", lambda **kw: [run])
-        patch.setattr(ding, "run_state", lambda *args, **kw: "lost")
+        patch.setattr(ding, "_run_result", lambda *args, **kw: ding.RunResult("lost"))
         assert ding.main(["release", "42"]) == 1
     assert ding.main(["release", "42"]) == 0
     assert f.sends == ["dispatch:ctx_old"]
@@ -779,6 +780,196 @@ def fail_worker(f):
     f.new["worker"].update(state="failed", stage="settled")
     f.new["projection"].update(outcome="failed", stage={"activity": "done"})
     f.messages.append(worker_done(f, successor=True, outcome="failed"))
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("case", ["busy", "refused", "settled", "write_error"])
+def test_job_wake_records_the_last_provable_outcome(recovered_worker, case, monkeypatch, capsys):
+    from dkitchen import orca_mail
+
+    f = recovered_worker
+    record = f.cwd / "job.jsonl"
+    attempts, delays = [], []
+    run, append = subprocess.run, ding.append_jsonl
+
+    def exit_job(*args, **kwargs):
+        if case == "settled":
+            settle_worker(f)
+            f.messages.append(worker_done(f, successor=True))
+        return 7, None
+
+    def submit(argv, **kwargs):
+        if argv[:3] == ["orca", "orchestration", "send"]:
+            attempts.append(argv[argv.index("--thread-id") + 1])
+            if len(attempts) == 1 and case in ("busy", "refused"):
+                code = "recipient_busy" if case == "busy" else "recipient_unreachable"
+                data = {"ok": False, "_meta": {"runtimeId": f.runtime},
+                        "error": {"code": code, "data": {"effectsApplied": False, "hold": "busy"}}}
+                raise subprocess.CalledProcessError(1, argv, output=json.dumps(data).encode())
+        return run(argv, **kwargs)
+
+    def save(path, row):
+        if case == "write_error" and row["event"] == "orca_request":
+            raise OSError("lost local request receipt")
+        append(path, row)
+
+    monkeypatch.setattr(subprocess, "run", submit)
+    monkeypatch.setattr(orca_mail, "sleep", delays.append)
+    monkeypatch.setattr(ding, "task_exit_code", exit_job)
+    monkeypatch.setattr(ding, "append_jsonl", save)
+    assert ding.main(["run", f.thread, "--record", str(record), "--message", "Job exited", "--", "task"]) == 7
+    exited, *_, wake = map(json.loads, record.read_bytes().splitlines())
+    assert exited["exit_code"] == 7 and exited["orca_binding"] == wake["orca_binding"]
+    assert wake["client_message_id"] == exited["client_message_id"]
+    assert attempts == [wake["client_message_id"]] * {"busy": 2, "settled": 0}.get(case, 1)
+    assert bool(delays) == (case == "busy")
+    expected = {"busy": "done", "refused": "refused", "settled": "not_sent", "write_error": "unknown"}
+    assert wake["wait_state"] == expected[case]
+    if case == "refused":
+        assert wake["refusal_code"] == "recipient_unreachable"
+    if case in ("refused", "settled"):
+        assert ding.check_delivery(wake["client_message_id"], record, None)["state"] == expected[case]
+    if case != "settled":
+        settle_worker(f)
+        f.messages.append(worker_done(f, successor=True))
+    capsys.readouterr()
+    assert ding.main(["release", "42"]) == (1 if case == "write_error" else 0)
+    output = capsys.readouterr().out
+    assert ("exit 7" in output) == (case in ("settled", "refused"))
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("case", ["duplicate_read", "conflicting_read", "legacy_write_error"])
+def test_only_consistent_job_reads_reconcile_a_delivery(recovered_worker, case, monkeypatch):
+    f = recovered_worker
+    record = f.cwd / "job.jsonl"
+    monkeypatch.setattr(ding, "task_exit_code", lambda *args, **kwargs: (0, None))
+    assert ding.main(["run", f.thread, "--record", str(record), "--message", "Job exited", "--", "task"]) == 0
+    exited, request, read = map(json.loads, record.read_bytes().splitlines())
+    if case == "legacy_write_error":
+        # Older writers recorded a failed notification when saving orca_request failed after sending.
+        record.write_text(json.dumps(exited) + "\n")
+        ding.append_jsonl(record, {k: exited[k] for k in ("run_id", "thread_id", "client_message_id", "orca_binding")}
+                          | {"event": "notification", "outcome": "failed", "error": "write failed"})
+    else:
+        record.write_text(json.dumps(exited) + "\n" + json.dumps(request) + "\n")
+    client = exited["client_message_id"]
+    assert ding.check_delivery(client, record, None)["state"] == "done"
+    if case != "legacy_write_error":
+        if case == "conflicting_read":
+            read["message_id"] = "msg_other"
+        ding.append_jsonl(record, read)
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    assert ding.main(["release", "42"]) == (1 if case == "conflicting_read" else 0)
+
+
+def missed_wake(f, code=0, *, refused=True):
+    """The original job format pinned the Worker on task_exit before checking the wake route."""
+    record = f.cwd / f"{uuid4()}.jsonl"
+    binding = json.loads(f.address.read_bytes())
+    with ding.registered_run(f.thread, record) as run_id:
+        ids = {"run_id": run_id, "thread_id": f.thread, "client_message_id": str(uuid4())}
+        ding.append_jsonl(record, dict(ids, event="task_exit", orca_binding=binding, exit_code=code,
+                                      message="Job finished", error=None, timestamp_ns=time.time_ns()))
+        wake = dict(ids, event="notification", outcome="failed", timestamp_ns=time.time_ns())
+        if refused:
+            wake.update(orca_binding=binding, wait_state="refused",
+                        error="Orca refused the handoff. Nothing was delivered.")
+        else:
+            wake["error"] = "Orca worker moved, changed or is unavailable"
+        ding.append_jsonl(record, wake)
+    return record
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+def test_release_lists_exited_jobs_with_missed_wakes_after_worker_done(recovered_worker, capsys):
+    f = recovered_worker
+    codes = [0, 255, 0, 0, 0]
+    records = [missed_wake(f, code, refused=i < 4) for i, code in enumerate(codes)]
+    original = [record.read_bytes() for record in records]
+    settle_worker(f)
+    assert ding.main(["release", "42"]) == 1
+    f.messages.append(worker_done(f, successor=True))
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+    capsys.readouterr()
+    assert ding.main(["release", "42"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    for run, code in zip(ding.registered_runs(), codes, strict=True):
+        assert any(run["run_id"] in line and f"exit {code}" in line for line in lines)
+    assert ding.main(["close", "42", "--dry-run"]) == 0
+    assert [record.read_bytes() for record in records] == original
+    assert f.sends == ["dispatch:ctx_old"]
+    f.messages.pop()
+    assert ding.main(["close", "42", "--dry-run"]) == 1
+
+
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("case", [
+    "unknown", "other_ticket", "old_dispatch", "wrong_recipient", "wrong_client", "unproven",
+    "after_send", "duplicate", "conflict", "trailing_request", "no_exit", "running", "failed_worker",
+    "unsupported_code", "contradiction", "effects", "native_success", "other_success", "truncated",
+])
+def test_one_unverified_job_blocks_handback_despite_other_missed_wakes(recovered_worker, case):
+    f = recovered_worker
+    original = f.address.read_bytes()
+    missed_wake(f)
+    if case == "running":
+        settle_worker(f)
+        f.messages.append(worker_done(f, successor=True))
+        with ding.registered_run(f.thread, f.cwd / "live.jsonl"):
+            assert ding.main(["release", "42"]) == 1
+        assert f.address.read_bytes() == original
+        return
+    record = missed_wake(f, refused=case != "unproven")
+    exited, wake = map(json.loads, record.read_bytes().splitlines())
+    events = [exited, wake]
+    if case == "unknown":
+        wake.update(outcome="unknown", wait_state="unknown", error="Unconfirmed")
+    elif case in {"other_ticket", "old_dispatch"}:
+        for event in events:
+            event["orca_binding"].update({"ticket": 43} if case == "other_ticket" else {"dispatch_id": "stale"})
+    elif case == "wrong_recipient":
+        wake["orca_binding"]["session_id"] = "another_worker"
+    elif case == "wrong_client":
+        wake["client_message_id"] = str(uuid4())
+    elif case == "unproven":
+        wake["error"] = "Delivery failed"
+    elif case == "after_send":
+        del wake["wait_state"]
+        wake["error"] = "Orca worker moved, changed or is unavailable"
+    elif case == "unsupported_code":
+        wake["refusal_code"] = "unknown"
+    elif case == "contradiction":
+        wake.update(wait_state="not_sent", refusal_code="recipient_busy")
+    elif case == "effects":
+        wake["effectsApplied"] = True
+    elif case == "native_success":
+        events.append(dict(wake, outcome="started"))
+    elif case == "other_success":
+        events.append(dict(wake, outcome="accepted", wait_state="done", wait_outcome="success",
+                           request_id=wake["client_message_id"], client_message_id=str(uuid4()), message_id="msg_other"))
+    elif case == "duplicate":
+        events.append(wake)
+    elif case == "conflict":
+        events.insert(1, dict(wake, outcome="unknown", wait_state="unknown"))
+    elif case == "trailing_request":
+        events.append(dict(wake, event="orca_request", outcome="accepted", wait_state="unknown",
+                           request_id=wake["client_message_id"], message_id="msg_job", error=None))
+    elif case == "no_exit":
+        events.pop(0)
+    record.write_text("".join(json.dumps(event) + "\n" for event in events))
+    if case == "truncated":
+        with record.open("a") as out:
+            out.write('{"event":')
+    if case == "failed_worker":
+        fail_worker(f)
+        assert ding.main(["release", "42", "--failed"]) == 1
+    else:
+        settle_worker(f)
+        f.messages.append(worker_done(f, successor=True))
+        assert ding.main(["release", "42"]) == 1
+    assert f.address.read_bytes() == original
 
 
 @pytest.mark.parametrize("recovered_worker", [{"restart": False}, {"main": True}], indirect=True)
