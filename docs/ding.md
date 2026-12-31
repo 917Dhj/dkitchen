@@ -274,11 +274,28 @@ Confirmation updates the local address and keeps the original launch receipt and
 - If launch is unconfirmed, inspect the local record and the existing Orca Run. Use `orca orchestration worker-show --dispatch ID --environment local --full --json` when the Dispatch ID is known. Preserve the record. The dispatch record blocks a second launch for that ticket.
 - If a claim was interrupted, check the owner marker. The same Worker can repeat `ding claim` to verify a posted claim without posting twice. A missing marker needs manual reconciliation.
 - If a handoff lacks confirmation, check [`ding delivery`](#check-a-message-with-ding-delivery) with the client message ID. Never repeat a job to recover a notification.
-- If status shows `failed`, decide whether to continue in the same Worker Chat before handing back. For a follow-up, preview and confirm the chain first. To acknowledge the final failure, run `ding release 42 --failed`. This requires a matching failed Dispatch, settled Worker, projection and unique failed `worker_done`, plus the usual job and delivery checks. It records the receipt ID locally and leaves the ticket open. The status stays `failed`. No successful reply is available through `ding read`, and the original dispatch record still prevents a second launch on that ticket.
+- If status shows `failed`, decide whether to continue in the same Worker Chat before handing back. For a follow-up, preview and confirm the chain first. To acknowledge the final failure, run `ding release 42 --failed`. This requires a matching failed Dispatch, settled Worker, projection and unique failed `worker_done`, plus the usual job and delivery checks. It records the receipt ID locally and leaves the ticket open. The status stays `failed`. No successful reply is available through `ding read`, and the original dispatch record still prevents a second Orca dispatch on that ticket.
 - After success, run `ding release 42` on the dispatch host. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
 
 Both forms of release require a verified final `worker_done` and no running jobs or uncertain deliveries. Check pending IDs with `ding delivery`. If Orca refused a wake or ding can prove it never submitted one, release lists the exited job and its exit code. This includes earlier Dispatches in the same verified `ding recover` history. Review any nonzero exits. Release makes the binding read-only and preserves the original job records.
 - To keep future dispatches native, set `via = "native"` under `[executor]` or pass `--via native` for one ticket. Keep using the original host and state for existing Workers and older Codex Chat bindings through handback.
+
+After handback, a native executor can take the ticket with `ding new --issue 42 --via native --replace --cwd PATH --name NAME --message TEXT`. The new session runs the supplied `ding claim OWNER/REPO#42 --replace` command. Both steps verify the original Worker, the handback and the job records. The new owner receives ticket messages. The original Worker stays read-only and its dispatch history remains available for closure checks.
+
+During handback and closure, ding can skip a Codex socket that refuses the WebSocket handshake with HTTP 401 or 403 only when every Codex owner was found elsewhere and every observed state was `idle` or `notLoaded`. Check the skipped endpoints printed on stderr. Their own session states remain unverified. An active or missing owner, a timeout or a protocol error still blocks the operation.
+
+### Missing Worker job records
+
+Worker jobs keep a private [receipt](#when-a-wake-up-does-not-arrive) in the dispatch host's ding state. You can still use `--record` in a scratch directory. If that copy disappears, handback reports the saved exit code. For a pending delivery, use the original record path with `ding delivery ID --record PATH` even after cleanup.
+
+If neither copy has exit evidence, `ding release` lists the lost run IDs and record paths. Verify the results, launch logs and stopped processes independently. Name each lost job explicitly with a reason that covers them all.
+
+```bash
+ding release 42 --lost-job "$first_run_id" --lost-job "$second_run_id" --reason "Verified both outputs against the launch logs"
+ding close 42 --dry-run
+```
+
+Only jobs of this Worker qualify. Each wrapper must have stopped, its lock must be free, and all normal Worker completion, owner, tmux and pending-message checks still apply. The binding keeps each ID, timestamp and reason with the exit code unknown. Repeat the command with additional IDs if records disappear after handback. Keep `--failed` for a verified failed Worker. A corrupt record or uncertain delivery still blocks handback. Never edit the records to force a release.
 
 ### If the linked worktree was removed too early
 
@@ -624,7 +641,7 @@ It never reruns the job. The wrapped job and everything it starts see `DING_RUN_
 | `exited(CODE)` | The job exited with `CODE`, and the wake-up started, was queued behind active work, or is still being sent. |
 | `notify_failed` | The job exited and the notification failed or had no inbox listener. |
 | `notify_unknown` | The job exited without a conclusive wake-up receipt. For an Orca executor this includes a handoff awaiting a read receipt. Check `ding delivery ID --record PATH`. |
-| `lost` | The wrapper died before the job exited, for example after a reboot or `kill -9`. |
+| `lost` | The wrapper lock is free and the exit record is missing. Check [missing Worker job records](#missing-worker-job-records). |
 | `unknown` | The record could not be read. `board` prints a warning. |
 
 ## Kitchen commands
@@ -1235,6 +1252,7 @@ Everything lives under `${XDG_STATE_HOME:-~/.local/state}/ding/`, readable only 
 | --- | --- |
 | `sent.jsonl` | Every `send`: what was sent, to whom, and the result |
 | `runs.jsonl` | One `run_start` line per wrapped job, used by `board` to find jobs |
+| `run-receipts/<run_id>.jsonl` | Private Orca Worker job events including exit code, wake message, delivery attempts and confirmed reads. Keep these through ticket closure. |
 | `launch-records/<id>.jsonl` | Default record for each `launch`: optional `preflight`, then `task_exit` and `notification` events |
 | `launch-records/<id>.message.txt` | The wake-up message for that launch |
 | `launch-records/<name>-<id>.log` | Everything the launch's pane showed; deleted after `[launch] keep_days` |
@@ -1259,7 +1277,27 @@ A `runs.jsonl` line looks like this:
 {"event":"run_start","run_id":"…","thread_id":"…","record":"/abs/exit.jsonl","pid":1234,"started_ns":1791799200000000000,"cwd":"/abs/launch/dir"}
 ```
 
+### Before upgrading ding
+
+Let jobs started by `ding launch` or `ding run` finish before replacing the installation. Each Worker wrapper loads its wake and alert code before starting the command. A running older wrapper or a separate Orca bridge process can still see different installed versions. Run this on the dispatch host under the same account to list held run locks, including wrappers still sending their final notification.
+
+```bash
+python3 - <<'PYTHON'
+import fcntl, os
+from pathlib import Path
+state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+for lock in (state / "ding/run-locks").glob("*.lock"):
+    with lock.open() as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(lock.stem)
+PYTHON
+```
+
 ## When a wake-up does not arrive
+
+Unexpected wake errors leave a notification event and a traceback in the wrapper log. The wrapper returns the job's exit code. A proven refusal or failure before submission can be reconciled on handback. Once submission may have started, check delivery before taking further action.
 
 Keep the Worker Dispatch open until the job finishes. End the turn while waiting. When Orca confirms that a busy turn prevented delivery and nothing was sent, ding retries the wake until the turn ends. The delay grows to 30 seconds between attempts. Each attempt uses the original Dispatch and the same message ID. A changed assignment, unavailable recipient or uncertain result stops retries. The job itself runs once.
 
