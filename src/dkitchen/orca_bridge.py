@@ -102,8 +102,10 @@ def _request(binding: dict, text: str, client_id: str | None, *, wake: bool) -> 
     # Only a fresh intent before the first permit write proves no handoff was possible.
     try:
         handle = _ready_terminal(binding, root, cwd, thread)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         if wake and client_id:
+            if isinstance(exc, orca.RuntimeChanged):
+                raise orca_mail.WakeUnverified(refused=False, reason="runtime_changed") from None
             raise orca.HandoffNotSent("Cannot prepare the Orca wake terminal") from None
         raise
 
@@ -117,8 +119,10 @@ def _request(binding: dict, text: str, client_id: str | None, *, wake: bool) -> 
             receipt = _receive(root / "receipt.json", 60 if client_id else 160, follow_busy=wake)
         finally:
             ding.save_dispatch(root / "permit.json", {"expired": True})
-    if wake and client_id and set(receipt) == {"probe_exhausted"} and receipt["probe_exhausted"] in ("refused", "not_sent"):
-        raise orca_mail.WakeUnverified(refused=receipt["probe_exhausted"] == "refused")
+    if wake and client_id and len(receipt) == 1:
+        reason, state = next(iter(receipt.items()))
+        if reason in orca.WAKE_ALERTS and state in ("refused", "not_sent"):
+            raise orca_mail.WakeUnverified(refused=state == "refused", reason=reason)
     if client_id and set(receipt) == {"refused"} and receipt["refused"] in orca.HandoffRefused.CODES:
         raise orca.HandoffRefused(receipt["refused"])
     if wake and client_id and set(receipt) == {"not_sent"} and receipt["not_sent"] is True:
@@ -225,13 +229,16 @@ def _run(directory: str) -> None:
         ding.save_dispatch(root / "receipt.json", {"refused": exc.code})
         return
     except orca_mail.WakeUnverified as exc:
-        ding.save_dispatch(root / "receipt.json", {"probe_exhausted": "refused" if exc.refused else "not_sent"})
+        ding.save_dispatch(root / "receipt.json", {exc.reason: "refused" if exc.refused else "not_sent"})
         return
     except orca.HandoffNotSent:
         ding.save_dispatch(root / "receipt.json", {"not_sent": True})
         return
-    except (ValueError, OSError, KeyError, TypeError):
-        ding.save_dispatch(root / "receipt.json", {"not_sent": True} if wake_preflight else {"result": None})
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        if wake_preflight and isinstance(exc, orca.RuntimeChanged):
+            ding.save_dispatch(root / "receipt.json", {"runtime_changed": "not_sent"})
+        else:
+            ding.save_dispatch(root / "receipt.json", {"not_sent": True} if wake_preflight else {"result": None})
         return
     ding.save_dispatch(root / "receipt.json", {"result": launch})
     try:

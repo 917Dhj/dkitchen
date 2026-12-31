@@ -211,6 +211,7 @@ def test_bridge_handoff_uses_fresh_terminal_once_for_each_client_id(bridge, monk
     "delivered", "long_turn", "unreachable", "revoked", "lost", "preflight",
     "expired", "moved", "bound", "self", "revoked_at_verify",
     "probe_recovered", "probe_exhausted", "preflight_exhausted", "preflight_recovered",
+    "probe_restart", "preflight_restart", "admission_restart", "send_restart",
 ])
 def test_job_wake_reuses_one_bridge_terminal_and_propagates_the_receipt(bridge, monkeypatch, outcome):
     from concurrent.futures import ThreadPoolExecutor
@@ -221,7 +222,7 @@ def test_job_wake_reuses_one_bridge_terminal_and_propagates_the_receipt(bridge, 
     binding.update(dispatch_id="ctx_worker", run_id="run_a", session_id="term_worker")
     if outcome == "self":
         terminal["handle"] = binding["session_id"]
-    preflight = outcome in {"preflight", "expired", "moved", "bound", "self", "revoked_at_verify"}
+    preflight = outcome in {"preflight", "expired", "moved", "bound", "self", "revoked_at_verify", "admission_restart"}
     client, message = str(uuid4()), "private wake"
     monkeypatch.chdir(binding["cwd"])
     monkeypatch.delenv("ORCA_AGENT_SESSION_ID", raising=False)
@@ -237,6 +238,11 @@ def test_job_wake_reuses_one_bridge_terminal_and_propagates_the_receipt(bridge, 
     checks = []
 
     def transient(stage):
+        if outcome == stage + "_restart":
+            checks.append(stage)
+            if len(checks) == 1:
+                raise orca.ProbeUnavailable("private details")
+            raise orca.RuntimeChanged()
         if outcome.startswith(stage + "_") and outcome.endswith(("exhausted", "recovered")):
             checks.append(stage)
             if len(checks) <= 3 or outcome.endswith("exhausted"):
@@ -277,6 +283,8 @@ def test_job_wake_reuses_one_bridge_terminal_and_propagates_the_receipt(bridge, 
             children.append(pool.submit(orca_bridge._run, command[-1]))
             return {"terminal": terminal}, runtime_id
         if args[1] == "run-current":
+            if outcome == "admission_restart":
+                raise orca.RuntimeChanged()
             return {"run": {"id": "old"} if outcome == "bound" else None}, runtime_id
         if args[1] == "send":
             assert args[args.index("--delivery") + 1] == "immediate"
@@ -290,6 +298,8 @@ def test_job_wake_reuses_one_bridge_terminal_and_propagates_the_receipt(bridge, 
                 raise orca.HandoffRefused("recipient_unreachable")
             if outcome == "lost":
                 raise ValueError(message)
+            if outcome == "send_restart":
+                raise orca.RuntimeChanged()
             return {}, runtime_id
         assert args[1] == "inbox"
         return {"messages": [{"thread_id": client, "id": "msg_1", "run_id": "run_a",
@@ -306,19 +316,27 @@ def test_job_wake_reuses_one_bridge_terminal_and_propagates_the_receipt(bridge, 
         else:
             with pytest.raises(orca.ExecutorError) as error:
                 orca_mail.send_wake(binding, message, client)
-            if outcome.endswith("exhausted"):
+            if outcome in ("probe_restart", "preflight_restart", "admission_restart"):
+                assert isinstance(error.value, orca_mail.WakeUnverified)
+                assert error.value.reason == "runtime_changed"
+                assert error.value.refused == (outcome == "probe_restart")
+            elif outcome.endswith("exhausted"):
                 assert isinstance(error.value, orca_mail.WakeUnverified)
                 assert error.value.refused == (outcome == "probe_exhausted")
             elif preflight:
                 assert isinstance(error.value, orca.HandoffNotSent)
-            elif outcome == "lost":
+            elif outcome in ("lost", "send_restart"):
                 assert type(error.value) is orca.ExecutorError and error.value.request_id == client
             else:
                 assert isinstance(error.value, orca.HandoffRefused)
                 assert error.value.code == ("recipient_busy" if outcome == "revoked" else "recipient_unreachable")
         assert len(children) == 1
         children[0].result(timeout=1)
-    if checks:
+    if checks and outcome.endswith("_restart"):
+        assert len(checks) == 2
+        assert len(sent) == int(outcome == "probe_restart")
+        assert sleeps == ([2, 1] if sent else [1])
+    elif checks:
         assert len(checks) == 4
         assert len(sent) == {"probe_exhausted": 1, "preflight_exhausted": 0}.get(outcome, 2)
         if checks[0] == "probe":
@@ -336,9 +354,9 @@ def test_job_wake_reuses_one_bridge_terminal_and_propagates_the_receipt(bridge, 
         assert message not in (root / client / path).read_text()
 
 
-@pytest.mark.parametrize("fault", ["create", "ready", "identity", "permit", "receipt"])
+@pytest.mark.parametrize("fault", ["create", "restart", "ready", "identity", "permit", "receipt", "mixed"])
 def test_only_a_fresh_wake_before_the_permit_write_can_prove_no_send(bridge, monkeypatch, fault):
-    from dkitchen import ding
+    from dkitchen import ding, orca_mail
 
     binding, root, terminal = bridge
     client = str(uuid4())
@@ -349,11 +367,15 @@ def test_only_a_fresh_wake_before_the_permit_write_can_prove_no_send(bridge, mon
         assert args[:2] == ("terminal", "create")
         if fault == "create":
             raise ValueError("lost create reply")
+        if fault == "restart":
+            raise orca.RuntimeChanged()
         return {"terminal": terminal}, runtime_id
 
     def receive(path, seconds, *, follow_busy=False):
         if path.name == "ready.json" and fault != "ready":
             return {"handle": terminal["handle"], "cwd": "/" if fault == "identity" else binding["cwd"]}
+        if fault == "mixed":
+            return {"runtime_changed": "not_sent", "result": None}
         raise orca.ExecutorError("timeout")
 
     def write(path, data):
@@ -366,8 +388,12 @@ def test_only_a_fresh_wake_before_the_permit_write_can_prove_no_send(bridge, mon
     monkeypatch.setattr(ding, "save_dispatch", write)
     with pytest.raises(orca.ExecutorError) as error:
         orca_bridge.send(binding, "private wake", client, wake=True)
-    issued = fault in {"permit", "receipt"}
-    assert type(error.value) is (orca.ExecutorError if issued else orca.HandoffNotSent)
+    issued = fault in {"permit", "receipt", "mixed"}
+    if fault == "restart":
+        assert isinstance(error.value, orca_mail.WakeUnverified)
+        assert error.value.reason == "runtime_changed" and not error.value.refused
+    else:
+        assert type(error.value) is (orca.ExecutorError if issued else orca.HandoffNotSent)
     assert (directory / "permit.json").exists() == issued
     save(directory / "receipt.json", {"not_sent": True})
     with pytest.raises(orca.ExecutorError, match="already") as replay:

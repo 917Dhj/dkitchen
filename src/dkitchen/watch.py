@@ -3,7 +3,7 @@ Orca Bot watches queue each batch in the role inbox. With --until-ready they exi
 
 Wakes on:
 - executor comments whose status is not "in progress", or whose "waiting on" names a role or the user;
-- (orchestrator) exited Orca jobs whose Worker identity checks exhausted their retries, once per run;
+- (orchestrator) missed Worker wakes after repeated check failures or an Orca runtime change, once per run;
 - idle executors still marked "in progress", after [watch] idle_minutes with no running job;
 - Claude Code executors still marked "in progress" whose `ding inbox --wait` has been gone for
   [watch] executor_listener_minutes, once per executor comment;
@@ -1531,10 +1531,10 @@ def _wake_alerts(repo: str) -> Path:
     return state_root() / "orca" / "wake-alerts" / quote(repo.lower(), safe="")
 
 
-def record_wake_alert(repo: str, ticket: int, run_id: str, exit_code: int) -> None:
+def record_wake_alert(repo: str, ticket: int, run_id: str, exit_code: int, *, reason: str = "probe_exhausted") -> None:
     """Index only failed wake checks. An orchestrator may start after the exit or work in another checkout."""
     from dkitchen import ding
-    ding.save_dispatch(_wake_alerts(repo) / f"{run_id}.json", {"ticket": ticket, "exit_code": exit_code})
+    ding.save_dispatch(_wake_alerts(repo) / f"{run_id}.json", {"ticket": ticket, "exit_code": exit_code, "reason": reason})
 
 
 def pending_wake_alerts(repo: str, reported: set[str], skip: set[int]) -> dict[str, str]:
@@ -1547,14 +1547,17 @@ def pending_wake_alerts(repo: str, reported: set[str], skip: set[int]) -> dict[s
         try:
             data = json.loads(entry.read_bytes(), object_pairs_hook=orca._unique_fields)
             number, code = data["ticket"], data["exit_code"]
-            if type(number) is not int or number <= 0 or type(code) is not int:
+            reason = data.get("reason", "probe_exhausted")
+            if type(number) is not int or number <= 0 or type(code) is not int or reason not in orca.WAKE_ALERTS:
                 raise ValueError("Invalid job alert")
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             poll_warning(f"Cannot read Orca wake alert {entry}", "Cannot read an Orca wake alert")
             continue
         if number not in skip:
-            pending[run] = (f"#{number} Orca job {run} (exit {code}) could not wake the Worker after three "
-                            f"identity check retries. Check ding status --issue {number} and the job record "
+            detail = ("because the Orca runtime changed" if reason == "runtime_changed"
+                      else "after three identity check retries")
+            pending[run] = (f"#{number} Orca job {run} (exit {code}) could not wake the Worker {detail}. "
+                            f"Check ding status --issue {number} and the job record "
                             "before contacting the Worker. Do not rerun the job to resend the wake.")
     return pending
 

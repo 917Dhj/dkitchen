@@ -17,9 +17,15 @@ from uuid import UUID, uuid4
 PREFIX = "orca-bot:"
 CHAT_PREFIX = "orca-chat:"
 HANDBACK_REQUIRED = "Orca executor not released"
+WAKE_ALERTS = frozenset({"probe_exhausted", "runtime_changed"})
 _SESSION_ID = "ORCA_AGENT_SESSION_ID"
 _CLI_TIMEOUT = 5
 _EXECUTOR_TIMEOUT = 3
+_PROBE_COMMANDS = (("worktree", "show"), ("orchestration", "worker-show"))
+_TRANSIENT_PROBE_CODES = (
+    "runtime_unavailable", "runtime_timeout", "runtime_disconnected",
+    "runtime_connection_failed", "runtime_rpc_queue_overloaded",
+)
 RECOVERY_FIELDS = ("previous_dispatches", "resource_id")
 ROUTE_FIELDS = ("runtime_id", "task_id", "dispatch_id")
 WORKER_FIELDS = ("executor", "cwd", "name", "run_id", "task_id", "dispatch_id", "mode", "chat_id",
@@ -54,6 +60,37 @@ def in_chat_or_terminal() -> bool:
     return in_orca() or bool(os.environ.get("ORCA_TERMINAL_HANDLE"))
 
 
+def _command_error(action: tuple[str, ...], output: bytes | None, runtime_id: str | None) -> ValueError:
+    """Only a structured failure can establish a retryable read or a refused write."""
+    unknown = ValueError("Local Orca command failed")
+    if not output:
+        return unknown
+    try:
+        failure = json.loads(output, object_pairs_hook=_unique_fields)
+        reported = failure["_meta"]["runtimeId"]
+        if (action == ("orchestration", "worker-start") and reported == runtime_id
+                and isinstance(failure.get("result"), dict)):
+            from dkitchen.orca_worker import LaunchError
+            return LaunchError(failure["result"])
+        error = failure["error"]
+        if failure["ok"] is not False or "result" in failure or not isinstance(error["code"], str):
+            return unknown
+        if (action == ("orchestration", "send") and runtime_id and reported == runtime_id
+                and error["code"] in HandoffRefused.CODES and error["data"]["effectsApplied"] is False):
+            return HandoffRefused(error["code"], hold=error["data"].get("hold"))
+        if action in _PROBE_COMMANDS or action in (("terminal", "create"), ("orchestration", "run-current")):
+            if reported is not None:
+                if not _identifier(reported):
+                    return unknown
+                if runtime_id is not None and reported != runtime_id:
+                    return RuntimeChanged()
+            if action in _PROBE_COMMANDS and error["code"] in _TRANSIENT_PROBE_CODES:
+                return ProbeUnavailable("Local Orca identity check unavailable")
+    except (KeyError, TypeError, ValueError, RecursionError):
+        pass
+    return unknown
+
+
 def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CLI_TIMEOUT,
               input_text: str | None = None) -> tuple[dict, str]:
     try:
@@ -64,25 +101,10 @@ def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CL
             timeout=timeout, check=True,
         )
     except subprocess.CalledProcessError as exc:
-        if command[0] == "orchestration" and exc.stdout:
-            try:
-                failure = json.loads(exc.stdout, object_pairs_hook=_unique_fields)
-                if (command[1] == "worker-start" and failure["_meta"]["runtimeId"] == runtime_id
-                        and isinstance(failure.get("result"), dict)):
-                    from dkitchen.orca_worker import LaunchError
-                    raise LaunchError(failure["result"]) from None
-                error = failure["error"]
-                if (command[1] == "send" and failure["ok"] is False and runtime_id
-                        and failure["_meta"]["runtimeId"] == runtime_id and "result" not in failure
-                        and error["code"] in HandoffRefused.CODES
-                        and error["data"]["effectsApplied"] is False):
-                    raise HandoffRefused(error["code"], hold=error["data"].get("hold")) from None
-            except (KeyError, TypeError, json.JSONDecodeError, RecursionError):
-                pass
-        raise ValueError("Local Orca command failed") from None
+        raise _command_error(command[:2], exc.stdout, runtime_id) from None
     except (OSError, subprocess.SubprocessError) as exc:
         # A timeout on a mutating command can hide a successful submission.
-        if (command[:2] in (("worktree", "show"), ("orchestration", "worker-show"))
+        if (command[:2] in _PROBE_COMMANDS
                 and (isinstance(exc, subprocess.TimeoutExpired) or isinstance(exc, OSError) and transient_io(exc))):
             raise ProbeUnavailable("Local Orca identity check unavailable") from None
         raise ValueError("Local Orca CLI is unavailable") from None
@@ -98,7 +120,7 @@ def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CL
     if not isinstance(result, dict) or not isinstance(reported_id, str) or not reported_id:
         raise ValueError("Orca CLI returned incompatible metadata")
     if runtime_id is not None and reported_id != runtime_id:
-        raise ValueError("Orca runtime changed during verification")
+        raise RuntimeChanged()
     return result, reported_id
 
 
@@ -133,7 +155,14 @@ class ExecutorError(ValueError):
 
 
 class ProbeUnavailable(ExecutorError):
-    """A read-only Worker check timed out or encountered a transient I/O error."""
+    """A read-only Worker check encountered a temporary transport or I/O error."""
+
+
+class RuntimeChanged(ExecutorError):
+    """Orca reported a different runtime from the one that owns the Dispatch."""
+
+    def __init__(self):
+        super().__init__("Orca runtime changed during verification")
 
 
 def transient_io(exc: OSError) -> bool:
@@ -270,12 +299,14 @@ def conflicting_worker(binding: dict, *, probe: bool = False) -> bool:
                for other in _executor_records(probe=probe))
 
 
-def executor_worktree(cwd: Path, *, shared_main: bool = False, timeout: float = _CLI_TIMEOUT) -> dict:
+def executor_worktree(cwd: Path, *, shared_main: bool = False, timeout: float = _CLI_TIMEOUT,
+                      runtime_id: str | None = None) -> dict:
     """Require the exact local Git worktree, regardless of which tool created it."""
     try:
         path = str(cwd.resolve(strict=True))
-        result, runtime = _metadata("worktree", "show", "--worktree", f"path:{path}", timeout=timeout)
-    except ProbeUnavailable:
+        result, runtime = _metadata("worktree", "show", "--worktree", f"path:{path}",
+                                    timeout=timeout, runtime_id=runtime_id)
+    except (ProbeUnavailable, RuntimeChanged):
         raise
     except (OSError, ValueError, RecursionError) as exc:
         if isinstance(exc, OSError) and transient_io(exc):
@@ -295,7 +326,7 @@ def executor_worktree(cwd: Path, *, shared_main: bool = False, timeout: float = 
     return pins
 
 
-def _worktree_runtime(binding: dict, *, timeout: float = _CLI_TIMEOUT) -> str:
+def _worktree_runtime(binding: dict, *, timeout: float = _CLI_TIMEOUT, require_current: bool = True) -> str:
     if binding.get("worktree_missing"):
         raise ExecutorError("A Worker recovered without its worktree is read-only")
     tree = binding.get("worktree_id")
@@ -303,16 +334,18 @@ def _worktree_runtime(binding: dict, *, timeout: float = _CLI_TIMEOUT) -> str:
             or not tree.partition("::")[2].startswith("/") or not _identifier(binding.get("instance_id"))):
         raise ExecutorError("Invalid local Orca executor worktree binding")
     path = Path(tree.partition("::")[2])
-    current = executor_worktree(path, shared_main=binding.get("shared_main", False), timeout=timeout)
+    current = executor_worktree(path, shared_main=binding.get("shared_main", False), timeout=timeout,
+                               runtime_id=binding["runtime_id"] if require_current else None)
     runtime = current.pop("runtime_id")
+    if require_current and runtime != binding["runtime_id"]:
+        raise RuntimeChanged()
     if any(binding.get(key) != value for key, value in current.items()):
         raise ExecutorError("Orca executor worktree changed")
     return runtime
 
 
 def _check_worktree(binding: dict, *, timeout: float = _CLI_TIMEOUT) -> Path:
-    if _worktree_runtime(binding, timeout=timeout) != binding["runtime_id"]:
-        raise ExecutorError("Orca executor runtime changed")
+    _worktree_runtime(binding, timeout=timeout)
     return Path(binding["worktree_id"].partition("::")[2])
 
 
@@ -391,7 +424,7 @@ def valid_executor_fields(row: dict) -> bool:
 
 
 def executor_status(repo: str, number: int, thread_id: str, *, deadline: float | None = None,
-                    probe: bool = False) -> ExecutorStatus:
+                    probe: bool = False, require_current: bool = False) -> ExecutorStatus:
     """Only the pinned local executor can establish that a released ticket has finished."""
     def unknown(reason: str) -> ExecutorStatus:
         return ExecutorStatus(thread_id, "unknown", "Orca executor", "", None, f"Orca executor unknown: {reason}")
@@ -428,8 +461,10 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
             missing = worker_worktree_missing(row)
             if missing:
                 _, runtime = local_status(timeout=remaining)
+                if require_current and runtime != row["runtime_id"]:
+                    raise RuntimeChanged()
             else:
-                runtime = _worktree_runtime(row, timeout=remaining)
+                runtime = _worktree_runtime(row, timeout=remaining, require_current=require_current)
             if missing or runtime != row["runtime_id"] or "previous_dispatches" in row:
                 from dkitchen.ding import dispatch_record, same_executor
                 if conflicting_worker(row, probe=probe):
@@ -449,6 +484,8 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
         place = _chat_place(row, end)
     except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
         if worker:
+            if require_current and isinstance(exc, RuntimeChanged):
+                raise
             if probe and (isinstance(exc, ProbeUnavailable) or isinstance(exc, OSError) and transient_io(exc)):
                 raise ProbeUnavailable("Cannot read the Orca Worker identity") from None
             reason = "cannot verify local Worker, worktree or completion"
@@ -534,19 +571,20 @@ def current_worker() -> dict | None:
     return matches[0] if matches else None
 
 
-def verified_claim(thread_id: str) -> tuple[dict, ExecutorStatus]:
+def verified_claim(thread_id: str, *, require_current: bool = False) -> tuple[dict, ExecutorStatus]:
     path = executor_path(thread_id)
     row = _executor_record(path, probe=True)
     if (row and _identifier(row.get("instance_id")) and row.get("released") is False
             and row.get("pending") is False):
-        status = executor_status(row["repo"], row["ticket"], thread_id, probe=True)
+        status = executor_status(row["repo"], row["ticket"], thread_id, probe=True, require_current=require_current)
         if status.state != "unknown" and _executor_record(path, probe=True) == row:
             return row, status
     raise ExecutorError("Orca executor is read-only: missing, changed, pending or released binding")
 
 
 def executor_address(thread_id: str) -> dict:
-    row, status = verified_claim(thread_id)
+    # A newer runtime can prove completion for handback, but cannot receive the old Worker's mail.
+    row, status = verified_claim(thread_id, require_current=True)
     if status.state == "failed":
         raise ExecutorError("Failed Orca Worker is read-only. Check ding status before handback")
     if status.worktree_missing:

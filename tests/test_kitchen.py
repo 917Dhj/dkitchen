@@ -5898,10 +5898,11 @@ def test_wake_alerts_reach_only_the_local_orchestrator_once_per_run(tmp_path, mo
     with pytest.raises(Stop):
         ding.main([*args, "--for", cfg.roles.orchestrator])
     another = str(uuid4())
-    watch.record_wake_alert(cfg.repo, 42, another, 0)
+    watch.record_wake_alert(cfg.repo, 42, another, 0, reason="runtime_changed")
     assert ding.main(["watch"]) == 0
     out = capsys.readouterr().out
     assert skipped in out and another in out and run not in out and other not in out
+    assert "runtime changed" in out
 
 
 def test_a_role_watch_never_checks_jobs(jobs, monkeypatch):
@@ -9273,7 +9274,7 @@ def test_orca_home_recovers_one_wake_alert_after_a_lost_ack(orca_cli_identity, t
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(watch, "collect", stop_at_remote_poll)
     run = str(uuid4())
-    watch.record_wake_alert(cfg.repo, 42, run, 7)
+    watch.record_wake_alert(cfg.repo, 42, run, 7, reason="runtime_changed")
     enqueue = orca.enqueue
 
     def crash(event):
@@ -9291,6 +9292,7 @@ def test_orca_home_recovers_one_wake_alert_after_a_lost_ack(orca_cli_identity, t
     batch = json.loads(capsys.readouterr().out)
     message, = batch["messages"]
     assert message["sender"] == "ding watch" and run in message["text"]
+    assert "runtime changed" in message["text"] and "three" not in message["text"]
     assert ding.main(["inbox", "--ack", batch["batch_id"]]) == 0
     with pytest.raises(Stop):
         ding.main(["watch"])

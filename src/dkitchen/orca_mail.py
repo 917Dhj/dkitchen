@@ -13,12 +13,17 @@ _SUBJECT = "dkitchen"
 class WakeUnverified(orca.HandoffNotSent):
     """Read-only checks failed before any delivery, possibly following a confirmed refusal."""
 
-    def __init__(self, *, refused: bool):
+    def __init__(self, *, refused: bool, reason: str = "probe_exhausted"):
+        if reason not in orca.WAKE_ALERTS:
+            raise ValueError("Unknown Orca wake failure")
+        self.reason = reason
         self.refused = refused
-        super().__init__("Could not verify the Orca Worker after three retries. No wake was delivered.")
+        detail = ("Orca runtime changed during verification" if reason == "runtime_changed"
+                  else "Could not verify the Orca Worker after three retries")
+        super().__init__(f"{detail}. No wake was delivered.")
 
     def notification(self) -> dict:
-        result = {"outcome": "failed", "error": str(self), "probe_exhausted": True}
+        result = {"outcome": "failed", "error": str(self), self.reason: True}
         if self.refused:
             return dict(result, wait_state="refused", refusal_code="recipient_busy")
         return dict(result, wait_state="not_sent")
@@ -33,9 +38,15 @@ def probe_wake(binding: dict, *, preflight: bool = False, refused: bool = False,
         try:
             if preflight and attempt == 0:
                 orca.verify_executor(binding)
-            elif ding.executor_route(binding["thread_id"]) != binding:
-                raise orca.ExecutorError("Orca executor changed during job")
+            else:
+                current = ding.executor_route(binding["thread_id"])
+                if current["runtime_id"] != binding["runtime_id"]:
+                    raise orca.RuntimeChanged()
+                if current != binding:
+                    raise orca.ExecutorError("Orca executor changed during job")
             return
+        except orca.RuntimeChanged:
+            raise WakeUnverified(refused=refused, reason="runtime_changed") from None
         except orca.ProbeUnavailable:
             pass
         except OSError as exc:

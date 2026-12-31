@@ -1196,12 +1196,12 @@ def _missed_wake(run: dict, events: list[dict]) -> MissedWake | None:
             or binding["pending"] or binding["released"] or binding["thread_id"] != run["thread_id"]
             or not orca._request_id(client) or wake.get("client_message_id") != client
             or exited.keys() - common - {"exit_code", "message"}
-            or wake.keys() - common - {"outcome", "wait_state", "refusal_code", "probe_exhausted"}):
+            or wake.keys() - common - {"outcome", "wait_state", "refusal_code"} - orca.WAKE_ALERTS):
         return None
     reason = wake.get("wait_state")
-    if "probe_exhausted" in wake and (wake["probe_exhausted"] is not True or
-                                      (reason, wake.get("refusal_code")) not in (
-                                          ("refused", "recipient_busy"), ("not_sent", None))):
+    alerts = wake.keys() & orca.WAKE_ALERTS
+    if alerts and (len(alerts) != 1 or wake[next(iter(alerts))] is not True
+                   or (reason, wake.get("refusal_code")) not in (("refused", "recipient_busy"), ("not_sent", None))):
         return None
     if "refusal_code" in wake and (reason != "refused" or wake["refusal_code"] not in orca.HandoffRefused.CODES):
         return None
@@ -3309,10 +3309,10 @@ def run_task(args, command: list[str]) -> int:
             print(f"ding: notification record failed ({record}): {exc}", file=sys.stderr)
             return code
         finally:
-            if notification.get("probe_exhausted") is True:
+            if alert := notification.keys() & orca.WAKE_ALERTS:
                 from dkitchen import watch
                 try:
-                    watch.record_wake_alert(binding["repo"], binding["ticket"], run_id, code)
+                    watch.record_wake_alert(binding["repo"], binding["ticket"], run_id, code, reason=alert.pop())
                 except OSError as exc:
                     print(f"ding: could not record Worker wake alert for {run_id}: {exc}", file=sys.stderr)
         warning = "; do not blindly resend" if notification["outcome"] in {"queued", "unknown"} else ""
