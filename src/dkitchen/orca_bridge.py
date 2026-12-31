@@ -108,6 +108,10 @@ def _request(binding: dict, text: str, client_id: str | None, *, wake: bool) -> 
                 raise orca_mail.WakeUnverified(refused=False, reason="runtime_changed") from None
             raise orca.HandoffNotSent("Cannot prepare the Orca wake terminal") from None
         raise
+    except Exception as exc:
+        if not wake or not client_id:
+            raise
+        raise orca.HandoffNotSent(orca_mail.report_wake_error(exc)) from None
 
     # Keep the original admission deadline. A separate lock dies with the waiting process.
     with ding.writer(root / "sender.lock") if wake else nullcontext():

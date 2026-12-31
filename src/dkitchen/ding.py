@@ -3268,9 +3268,12 @@ def wake_socket(thread_id: str, explicit: str | None, hint: str | None) -> str:
 
 
 def run_task(args, command: list[str]) -> int:
-    from dkitchen import orca_mail
+    from dkitchen import orca_mail, watch
 
     binding = getattr(args, "orca_binding", None)
+    if binding and "dispatch_id" in binding:
+        # A pipx upgrade during the job must not mix new wake code with this wrapper's modules.
+        from dkitchen import orca_bridge  # noqa: F401
     if is_orca_executor(args.thread_id) and not binding:
         raise ValueError("Missing verified Orca executor for this job")
     if getattr(args, "orca_pin", None) and (not binding or args.orca_pin != route_pin(binding)):
@@ -3290,7 +3293,6 @@ def run_task(args, command: list[str]) -> int:
         child_env["DING_RUN_ID"] = run_id
         watch_log = getattr(args, "watch_log", None)
         if watch_log:
-            from dkitchen import watch
             command = [sys.executable, str(Path(__file__).resolve()), "watch", "--watch-worker", *command]
         code, error = task_exit_code(command, env=child_env)
         if watch_log:
@@ -3344,6 +3346,9 @@ def run_task(args, command: list[str]) -> int:
             notification.update(exc.notification())
         except (OSError, ValueError, KeyboardInterrupt) as exc:
             notification["error"] = str(exc) or type(exc).__name__
+        except Exception as exc:  # noqa: BLE001 - the wrapper must preserve the job's exit and wake receipt
+            # Keep the last provable state. A submission might already have reached the Worker.
+            notification["error"] = orca_mail.report_wake_error(exc)
         notification["timestamp_ns"] = time.time_ns()
         try:
             append_jsonl(record, notification)
@@ -3352,11 +3357,12 @@ def run_task(args, command: list[str]) -> int:
             return code
         finally:
             if alert := notification.keys() & orca.WAKE_ALERTS:
-                from dkitchen import watch
                 try:
                     watch.record_wake_alert(binding["repo"], binding["ticket"], run_id, code, reason=alert.pop())
                 except OSError as exc:
                     print(f"ding: could not record Worker wake alert for {run_id}: {exc}", file=sys.stderr)
+                except Exception as exc:  # noqa: BLE001 - alert failures must not replace the job exit
+                    orca_mail.report_wake_error(exc)
         warning = "; do not blindly resend" if notification["outcome"] in {"queued", "unknown"} else ""
         detail = f"; {notification['error']}" if notification["error"] else ""
         print(f"ding: {notification['outcome']}{warning}{detail}; id: {client_id}; record: {record}", file=sys.stderr)

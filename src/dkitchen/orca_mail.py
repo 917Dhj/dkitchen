@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 import os
+import traceback
 from collections.abc import Callable
 from time import sleep
 
 from dkitchen import orca
 
 _SUBJECT = "dkitchen"
+
+
+def report_wake_error(exc: Exception) -> str:
+    """Keep the traceback local to the wrapper and the diagnostic on the job record."""
+    traceback.print_exception(exc)
+    return f"{type(exc).__name__}: {exc}"
 
 
 class WakeUnverified(orca.HandoffNotSent):
@@ -112,6 +119,10 @@ def _preflight(binding: dict, client_id: str, *, here: bool, wake: bool,
         raise orca.HandoffNotSent(str(exc)) from None
     except (OSError, ValueError, RecursionError):
         raise orca.HandoffNotSent("Cannot verify the Orca handoff target") from None
+    except Exception as exc:
+        if not wake:
+            raise
+        raise orca.HandoffNotSent(report_wake_error(exc)) from None
 
 
 def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitted: Callable[[], bool] | None) -> None:
@@ -137,6 +148,9 @@ def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitte
             except WakeUnverified:
                 raise
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                same = False
+            except Exception as error:  # noqa: BLE001 - preserve the confirmed refusal during rechecks
+                report_wake_error(error)
                 same = False
             if not same:
                 raise
