@@ -117,6 +117,8 @@ def _request(binding: dict, text: str, client_id: str | None, *, wake: bool) -> 
             receipt = _receive(root / "receipt.json", 60 if client_id else 160, follow_busy=wake)
         finally:
             ding.save_dispatch(root / "permit.json", {"expired": True})
+    if wake and client_id and set(receipt) == {"probe_exhausted"} and receipt["probe_exhausted"] in ("refused", "not_sent"):
+        raise orca_mail.WakeUnverified(refused=receipt["probe_exhausted"] == "refused")
     if client_id and set(receipt) == {"refused"} and receipt["refused"] in orca.HandoffRefused.CODES:
         raise orca.HandoffRefused(receipt["refused"])
     if wake and client_id and set(receipt) == {"not_sent"} and receipt["not_sent"] is True:
@@ -179,7 +181,11 @@ def _run(directory: str) -> None:
             if permit["client_id"] != root.name or binding["thread_id"] != root.parent.name:
                 raise orca.ExecutorError("Wrong wake permit")
             wake_preflight = True
-        if permit["handle"] != handle or orca._check_worktree(binding) != Path.cwd():
+        if permit["handle"] != handle:
+            raise orca.ExecutorError("Wrong coordinator")
+        # send_here checks the live worktree and Worker together after coordinator admission.
+        cwd = Path(binding["cwd"]) if wake_preflight else orca._check_worktree(binding)
+        if cwd != Path.cwd():
             raise orca.ExecutorError("Wrong coordinator")
         runtime = binding["runtime_id"]
         current, _ = orca._metadata("orchestration", "run-current", "--full", runtime_id=runtime)
@@ -217,6 +223,9 @@ def _run(directory: str) -> None:
         return
     except orca.HandoffRefused as exc:
         ding.save_dispatch(root / "receipt.json", {"refused": exc.code})
+        return
+    except orca_mail.WakeUnverified as exc:
+        ding.save_dispatch(root / "receipt.json", {"probe_exhausted": "refused" if exc.refused else "not_sent"})
         return
     except orca.HandoffNotSent:
         ding.save_dispatch(root / "receipt.json", {"not_sent": True})

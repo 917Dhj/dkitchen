@@ -40,7 +40,7 @@ def _object(row: dict, field: str) -> dict:
 def _remaining(deadline: float) -> float:
     left = deadline - time.monotonic()
     if left <= 0:
-        raise orca.ExecutorError("Orca worker verification timed out")
+        raise orca.ProbeUnavailable("Orca worker verification timed out")
     return left
 
 

@@ -1263,6 +1263,10 @@ A `runs.jsonl` line looks like this:
 
 Keep the Worker Dispatch open until the job finishes. End the turn while waiting. When Orca confirms that a busy turn prevented delivery and nothing was sent, ding retries the wake until the turn ends. The delay grows to 30 seconds between attempts. Each attempt uses the original Dispatch and the same message ID. A changed assignment, unavailable recipient or uncertain result stops retries. The job itself runs once.
 
+Before a wake can be sent, ding must verify the original Worker. If an identity check times out or a local read fails temporarily, ding retries the check after 1, 2 and 4 seconds. No message goes out during these checks. A changed binding stops the wake immediately. A timeout during submission leaves delivery uncertain and never triggers an automatic resend.
+
+If all four checks fail, the exit record shows `probe_exhausted: true` and keeps the original delivery evidence (`not_sent` or `refused`). On the same host, the orchestrator’s `ding watch` reports the ticket, job ID and exit code once per run per watch cursor. This local alert survives a restart and does not advance the GitHub cursor. Check `ding status --issue 42` and the job record before contacting the Worker. Do not rerun the job to deliver a notification.
+
 Use `ding launch` for a Worker’s own job. A foreground `ding run` addressed to the calling Worker makes one attempt because the current turn may be waiting for that command to return.
 
 If the wake is missing, check the job record and run `ding delivery ID --record PATH` for the original notification. An unknown delivery or a job still running blocks handback. If the Worker has already finished, follow the [handback instructions](#recover-a-dispatch-or-hand-it-back).

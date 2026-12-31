@@ -1,6 +1,7 @@
 """Identity and local delivery for Orca Bot roles and ticket executors."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -79,7 +80,11 @@ def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CL
             except (KeyError, TypeError, json.JSONDecodeError, RecursionError):
                 pass
         raise ValueError("Local Orca command failed") from None
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        # A timeout on a mutating command can hide a successful submission.
+        if (command[:2] in (("worktree", "show"), ("orchestration", "worker-show"))
+                and (isinstance(exc, subprocess.TimeoutExpired) or isinstance(exc, OSError) and transient_io(exc))):
+            raise ProbeUnavailable("Local Orca identity check unavailable") from None
         raise ValueError("Local Orca CLI is unavailable") from None
     try:
         response = json.loads(process.stdout, object_pairs_hook=_unique_fields)
@@ -127,6 +132,16 @@ class ExecutorError(ValueError):
         self.message_id = message_id
 
 
+class ProbeUnavailable(ExecutorError):
+    """A read-only Worker check timed out or encountered a transient I/O error."""
+
+
+def transient_io(exc: OSError) -> bool:
+    return isinstance(exc, (TimeoutError, InterruptedError, BlockingIOError, ConnectionError)) or exc.errno in (
+        errno.EAGAIN, errno.EBUSY, errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.EMFILE, errno.ENFILE,
+    )
+
+
 class HandoffNotSent(ExecutorError):
     """A preflight check failed before submitting the handoff."""
 
@@ -162,14 +177,18 @@ def _unique_fields(pairs: list[tuple]) -> dict:
     return fields
 
 
-def _executor_record(path: Path) -> dict | None:
+def _executor_record(path: Path, *, probe: bool = False) -> dict | None:
     from dkitchen.ding import ISSUE_REPOSITORY
 
     try:
         if path != executor_path(path.stem) or path.is_symlink() or not path.is_file():
             return None
         record = json.loads(path.read_bytes(), object_pairs_hook=_unique_fields)
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError) as exc:
+        if probe and isinstance(exc, OSError):
+            if transient_io(exc):
+                raise ProbeUnavailable("Cannot read the Orca executor binding") from None
+            raise ExecutorError("Cannot verify the Orca executor binding") from None
         return None
     if (isinstance(record, dict) and record.get("thread_id") == path.stem
             and isinstance(record.get("repo"), str) and re.fullmatch(ISSUE_REPOSITORY, record["repo"])
@@ -182,9 +201,9 @@ def executor_paths() -> list[Path]:
     return sorted(_executor_directory().glob("*.json"))
 
 
-def _executor_records() -> Iterator[dict]:
+def _executor_records(*, probe: bool = False) -> Iterator[dict]:
     for path in executor_paths():
-        if record := _executor_record(path):
+        if record := _executor_record(path, probe=probe):
             yield record
 
 
@@ -238,17 +257,17 @@ def _identifier(value) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value))
 
 
-def _conflicting_chat(binding: dict, thread_id: str) -> bool:
+def _conflicting_chat(binding: dict, thread_id: str, *, probe: bool = False) -> bool:
     return any(other["thread_id"] != thread_id and all(
         other.get(key) == binding[key] for key in ("host", "runtime_id", "session_id")
-    ) for other in _executor_records())
+    ) for other in _executor_records(probe=probe))
 
 
-def conflicting_worker(binding: dict) -> bool:
+def conflicting_worker(binding: dict, *, probe: bool = False) -> bool:
     return any(other["thread_id"] != binding["thread_id"] and other.get("host") == binding["host"]
                and (other.get("session_id") == binding["session_id"]
                     or binding["chat_id"] is not None and other.get("chat_id") == binding["chat_id"])
-               for other in _executor_records())
+               for other in _executor_records(probe=probe))
 
 
 def executor_worktree(cwd: Path, *, shared_main: bool = False, timeout: float = _CLI_TIMEOUT) -> dict:
@@ -256,7 +275,11 @@ def executor_worktree(cwd: Path, *, shared_main: bool = False, timeout: float = 
     try:
         path = str(cwd.resolve(strict=True))
         result, runtime = _metadata("worktree", "show", "--worktree", f"path:{path}", timeout=timeout)
-    except (OSError, ValueError, RecursionError):
+    except ProbeUnavailable:
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
+        if isinstance(exc, OSError) and transient_io(exc):
+            raise ProbeUnavailable("Cannot read the local Orca worktree") from None
         raise ExecutorError("Cannot verify a unique local Orca worktree") from None
     tree = result.get("worktree")
     if (not isinstance(tree, dict) or "server" in tree or tree.get("hostId") != "local"
@@ -367,7 +390,8 @@ def valid_executor_fields(row: dict) -> bool:
             and isinstance(row["released"], bool) and isinstance(row["pending"], bool))
 
 
-def executor_status(repo: str, number: int, thread_id: str, *, deadline: float | None = None) -> ExecutorStatus:
+def executor_status(repo: str, number: int, thread_id: str, *, deadline: float | None = None,
+                    probe: bool = False) -> ExecutorStatus:
     """Only the pinned local executor can establish that a released ticket has finished."""
     def unknown(reason: str) -> ExecutorStatus:
         return ExecutorStatus(thread_id, "unknown", "Orca executor", "", None, f"Orca executor unknown: {reason}")
@@ -379,7 +403,7 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
         path = executor_path(thread_id)
     except ValueError:
         return unknown("invalid executor ID")
-    row = _executor_record(path)
+    row = _executor_record(path, probe=probe)
     if not row or (row["repo"], row["ticket"]) != (repo, number):
         return unknown("missing or mismatched local binding")
     if not valid_executor_fields(row):
@@ -392,10 +416,12 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
     try:
         if row["host"] != local_host():
             return unknown("binding belongs to another host")
-        if _conflicting_chat(row, thread_id):
+        if _conflicting_chat(row, thread_id, probe=probe):
             return unknown("conflicting chat bindings")
         remaining = end - time.monotonic()
         if remaining <= 0:
+            if probe and worker:
+                raise ProbeUnavailable("Orca Worker status check timed out")
             return unknown("status deadline exceeded")
         if worker:
             from dkitchen import orca_worker
@@ -406,7 +432,7 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
                 runtime = _worktree_runtime(row, timeout=remaining)
             if missing or runtime != row["runtime_id"] or "previous_dispatches" in row:
                 from dkitchen.ding import dispatch_record, same_executor
-                if conflicting_worker(row):
+                if conflicting_worker(row, probe=probe):
                     return unknown("conflicting Worker bindings")
                 intent = dispatch_record(repo, number)
                 if not intent or intent["phase"] != "claimed" or not same_executor(intent, row):
@@ -417,18 +443,20 @@ def executor_status(repo: str, number: int, thread_id: str, *, deadline: float |
             status = orca_worker.status(proof, deadline=end, runtime_id=runtime)
             if missing:
                 worker_worktree_missing(proof)
-            return status if _executor_record(path) == row else unknown("binding changed during status check")
+            return status if _executor_record(path, probe=probe) == row else unknown("binding changed during status check")
         if "instance_id" in row:
             _check_worktree(row, timeout=remaining)
         place = _chat_place(row, end)
-    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+    except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
         if worker:
+            if probe and (isinstance(exc, ProbeUnavailable) or isinstance(exc, OSError) and transient_io(exc)):
+                raise ProbeUnavailable("Cannot read the Orca Worker identity") from None
             reason = "cannot verify local Worker, worktree or completion"
             if row["mode"] == "structured" and not row["pending"] and not row["released"]:
                 reason += f". To check for a follow-up, run ding recover {number}"
             return unknown(reason)
         return unknown("local chat unavailable or runtime changed")
-    if _executor_record(path) != row:
+    if _executor_record(path, probe=probe) != row:
         return unknown("binding changed during status check")
     state = place["state"]
     name, reply = place.get("title"), place.get("lastAssistantMessage")
@@ -508,11 +536,11 @@ def current_worker() -> dict | None:
 
 def verified_claim(thread_id: str) -> tuple[dict, ExecutorStatus]:
     path = executor_path(thread_id)
-    row = _executor_record(path)
+    row = _executor_record(path, probe=True)
     if (row and _identifier(row.get("instance_id")) and row.get("released") is False
             and row.get("pending") is False):
-        status = executor_status(row["repo"], row["ticket"], thread_id)
-        if status.state != "unknown" and _executor_record(path) == row:
+        status = executor_status(row["repo"], row["ticket"], thread_id, probe=True)
+        if status.state != "unknown" and _executor_record(path, probe=True) == row:
             return row, status
     raise ExecutorError("Orca executor is read-only: missing, changed, pending or released binding")
 

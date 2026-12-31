@@ -1196,9 +1196,13 @@ def _missed_wake(run: dict, events: list[dict]) -> MissedWake | None:
             or binding["pending"] or binding["released"] or binding["thread_id"] != run["thread_id"]
             or not orca._request_id(client) or wake.get("client_message_id") != client
             or exited.keys() - common - {"exit_code", "message"}
-            or wake.keys() - common - {"outcome", "wait_state", "refusal_code"}):
+            or wake.keys() - common - {"outcome", "wait_state", "refusal_code", "probe_exhausted"}):
         return None
     reason = wake.get("wait_state")
+    if "probe_exhausted" in wake and (wake["probe_exhausted"] is not True or
+                                      (reason, wake.get("refusal_code")) not in (
+                                          ("refused", "recipient_busy"), ("not_sent", None))):
+        return None
     if "refusal_code" in wake and (reason != "refused" or wake["refusal_code"] not in orca.HandoffRefused.CODES):
         return None
     if "wait_state" not in wake and "orca_binding" not in wake and wake.get("error") in _LEGACY_UNSENT:
@@ -2408,7 +2412,7 @@ def dispatch_record(repo: str, number: int) -> dict | None:
             or not isinstance(row.get("phase"), str)):
         raise ValueError("Invalid Orca dispatch record")
     if row["phase"] == "claimed" and "dispatch_id" in row:
-        address = orca._executor_record(orca.executor_path(row.get("thread_id") or ""))
+        address = orca._executor_record(orca.executor_path(row.get("thread_id") or ""), probe=True)
         if address and "previous_dispatches" in address:
             return _dispatch_with_current_route(row, address)
     return row
@@ -2824,6 +2828,8 @@ def executor_delivery(binding: dict, message: str, persist, client_id: str, *, w
             accepted = send(binding, message, client_id)
         else:
             accepted = orca.send_executor(binding, message)
+    except orca_mail.WakeUnverified as exc:
+        return exc.notification()
     except orca.HandoffRefused as exc:
         return {"outcome": "failed", "wait_state": "refused", "refusal_code": exc.code, "error": str(exc)}
     except orca.HandoffNotSent as exc:
@@ -3220,6 +3226,8 @@ def wake_socket(thread_id: str, explicit: str | None, hint: str | None) -> str:
 
 
 def run_task(args, command: list[str]) -> int:
+    from dkitchen import orca_mail
+
     binding = getattr(args, "orca_binding", None)
     if is_orca_executor(args.thread_id) and not binding:
         raise ValueError("Missing verified Orca executor for this job")
@@ -3276,7 +3284,8 @@ def run_task(args, command: list[str]) -> int:
                 notification["orca_binding"] = binding
                 if "dispatch_id" in binding:
                     notification["wait_state"] = "not_sent"
-                if executor_route(args.thread_id) != binding:
+                    orca_mail.probe_wake(binding)
+                elif executor_route(args.thread_id) != binding:
                     raise ValueError("Orca executor changed during job")
                 notification.update(outcome="unknown", wait_state="unknown")
 
@@ -3289,6 +3298,8 @@ def run_task(args, command: list[str]) -> int:
             else:
                 path = wake_socket(args.thread_id, args.socket, getattr(args, "launch_socket", None))
                 notification.update(deliver_message(args.thread_id, args.message, path, client_id))
+        except orca_mail.WakeUnverified as exc:
+            notification.update(exc.notification())
         except (OSError, ValueError, KeyboardInterrupt) as exc:
             notification["error"] = str(exc) or type(exc).__name__
         notification["timestamp_ns"] = time.time_ns()
@@ -3297,6 +3308,13 @@ def run_task(args, command: list[str]) -> int:
         except OSError as exc:
             print(f"ding: notification record failed ({record}): {exc}", file=sys.stderr)
             return code
+        finally:
+            if notification.get("probe_exhausted") is True:
+                from dkitchen import watch
+                try:
+                    watch.record_wake_alert(binding["repo"], binding["ticket"], run_id, code)
+                except OSError as exc:
+                    print(f"ding: could not record Worker wake alert for {run_id}: {exc}", file=sys.stderr)
         warning = "; do not blindly resend" if notification["outcome"] in {"queued", "unknown"} else ""
         detail = f"; {notification['error']}" if notification["error"] else ""
         print(f"ding: {notification['outcome']}{warning}{detail}; id: {client_id}; record: {record}", file=sys.stderr)

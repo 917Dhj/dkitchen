@@ -291,3 +291,63 @@ def test_foreground_job_cannot_wait_for_its_own_turn_to_end(mail, monkeypatch, s
     monkeypatch.setattr(orca_bridge, "send", refuse)
     with pytest.raises(orca.HandoffRefused):
         orca_mail.send_wake(binding, message, client)
+
+
+@pytest.mark.parametrize("failures", [1, 3, 4])
+def test_busy_wake_retries_only_the_identity_probe(mail, busy, monkeypatch, failures):
+    binding, message, client, _, calls = mail
+    attempts, sleeps = busy
+    attempts.append(orca.HandoffRefused("recipient_busy", hold="busy"))
+    probes = []
+
+    def route(thread):
+        probes.append(thread)
+        assert calls.count("refused") == 1 and "send" not in calls
+        if len(probes) <= failures:
+            raise TimeoutError("temporary read timeout")
+        return binding.copy()
+
+    monkeypatch.setattr(ding, "executor_route", route)
+    if failures == 4:
+        with pytest.raises(orca_mail.WakeUnverified) as error:
+            orca_mail.send_wake(binding, message, client)
+        assert error.value.refused and "send" not in calls
+    else:
+        assert orca_mail.send_wake(binding, message, client)["message_id"] == "msg_1"
+        assert calls.count("send") == 1
+    assert probes == [binding["thread_id"]] * min(4, failures + 1)
+    assert sleeps == [2, 1, 2, 4][:len(probes)]
+
+
+@pytest.mark.parametrize("stop", ["changed", "denied", "revoked", "send_timeout", "reset"])
+def test_busy_wake_rechecks_do_not_authorize_a_different_or_uncertain_send(mail, busy, monkeypatch, stop):
+    binding, message, client, _, calls = mail
+    attempts, _ = busy
+    attempts.append(orca.HandoffRefused("recipient_busy", hold="busy"))
+    if stop == "send_timeout":
+        attempts.append(TimeoutError("send outcome unknown"))
+    if stop == "reset":
+        attempts.append(orca.HandoffRefused("recipient_busy", hold="busy"))
+    probes = []
+
+    def route(thread):
+        probes.append(thread)
+        if len(probes) == 1 or (stop == "reset" and len(probes) % 4):
+            raise orca.ProbeUnavailable("transient")
+        if stop == "denied":
+            raise PermissionError(13, "access denied")
+        return dict(binding, dispatch_id="new") if stop == "changed" else binding.copy()
+
+    monkeypatch.setattr(ding, "executor_route", route)
+    if stop == "reset":
+        assert orca_mail.send_wake(binding, message, client)["message_id"] == "msg_1"
+        assert len(probes) == 8 and calls.count("send") == 1
+        return
+    with pytest.raises(orca.ExecutorError) as error:
+        orca_mail.send_here(binding, message, client, wake=True,
+                            permitted=lambda: not (stop == "revoked" and probes))
+    if stop == "send_timeout":
+        assert type(error.value) is orca.ExecutorError and error.value.request_id == client
+    else:
+        assert isinstance(error.value, orca.HandoffRefused)
+    assert len(probes) <= 2 and "send" not in calls
