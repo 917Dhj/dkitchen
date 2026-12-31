@@ -46,7 +46,11 @@ class AppServerUnavailable(ValueError):
     pass
 
 
-class AppServerUnauthorized(AppServerUnavailable):
+class AppServerAccessDenied(AppServerUnavailable):
+    """A WebSocket upgrade was refused with HTTP 401 or 403."""
+
+
+class AppServerUnauthorized(AppServerAccessDenied):
     pass
 
 
@@ -233,19 +237,22 @@ def app_server(path: str, *, deadline: float | None = None):
                 raise TimeoutError("Timed out confirming message execution.")
             sock.settimeout(timeout)
             sock.connect(path)
-            ws = websocket.create_connection(
-                "ws://localhost/", socket=sock, timeout=timeout, suppress_origin=True,
-            )
+            try:
+                ws = websocket.create_connection(
+                    "ws://localhost/", socket=sock, timeout=timeout, suppress_origin=True,
+                )
+            except websocket.WebSocketBadStatusException as exc:
+                if exc.status_code == 401:
+                    raise AppServerUnauthorized(f"{path}: WebSocket handshake returned 401 Unauthorized") from exc
+                if exc.status_code == 403:
+                    raise AppServerAccessDenied(f"{path}: WebSocket handshake returned 403 Forbidden") from exc
+                raise
             # recv() strictly decodes text as UTF-8; keep frame validation for close reasons.
             ws.cont_frame.skip_utf8_validation = True
             try:
                 yield initialize(ws, deadline=deadline)
             finally:
                 ws.close()
-    except websocket.WebSocketBadStatusException as exc:
-        if exc.status_code == 401:
-            raise AppServerUnauthorized(f"{path}: WebSocket handshake returned 401 Unauthorized") from exc
-        raise AppServerUnavailable(str(exc)) from exc
     except websocket.WebSocketException as exc:
         raise AppServerUnavailable(str(exc)) from exc
 
@@ -576,12 +583,22 @@ class MissedWake:
 
 
 @dataclass(frozen=True)
+class CodexProbeFailure:
+    endpoint: str
+    detail: str
+    access_denied: bool = False
+
+    def __str__(self) -> str:
+        return f"{self.endpoint}: {self.detail}"
+
+
+@dataclass(frozen=True)
 class TicketOwnerStatus:
     owners: list[str]
     working: list[dict]
     idle_codex: list[dict]
     codex_unreachable: bool
-    probe_errors: tuple[str, ...] = ()
+    probe_errors: tuple[CodexProbeFailure, ...] = ()
     missing_codex: tuple[str, ...] = ()
     orca_owners: tuple[orca.ExecutorStatus, ...] = ()
     missed_wakes: tuple[MissedWake, ...] = ()
@@ -655,15 +672,17 @@ def inspect_ticket_owners(repo: str, number: int, path: str | None, *,
     working: list[dict] = []
     idle_codex: list[dict] = []
     codex_unreachable = False
-    probe_errors: list[str] = []
+    probe_errors: list[CodexProbeFailure] = []
     missing_codex: list[str] = []
     chats, missed = _inspect_executors(repo, number, marked, tuple(owners))
     working.extend({"id": orca.CHAT_PREFIX + chat.thread_id, "name": chat.name}
                    for chat in chats if chat.state == "working")
     if codex:
         codex_set = set(codex)
-        # Prefer the most active/loaded state seen across reachable sockets: active (2) > idle (1) > notLoaded (0).
-        rank = {"active": 2, "idle": 1}
+        # Orca handback needs every observed state to be idle or notLoaded. Native archival
+        # still prefers a loaded daemon over a peer with an unrecognized state.
+        rank = {"active": 3, "idle": 1, "notLoaded": 0}
+        unknown_rank = 2 if chats else 0
         by_id: dict[str, tuple[int, str, dict]] = {}
         probed = 0
         try:
@@ -681,21 +700,22 @@ def inspect_ticket_owners(repo: str, number: int, path: str | None, *,
                     probed += 1
                 except (ValueError, OSError) as exc:
                     reason = " ".join(str(exc).split()) or type(exc).__name__
-                    probe_errors.append(f"{sock}: {reason}")
+                    probe_errors.append(CodexProbeFailure(sock, reason.removeprefix(f"{sock}: "),
+                                                          access_denied=isinstance(exc, AppServerAccessDenied)))
                     continue
                 for thread in threads:
                     tid = thread["id"]
                     if tid not in codex_set:
                         continue
                     status_type = thread.get("status", {}).get("type", "")
-                    score = rank.get(status_type, 0)
+                    score = rank.get(status_type, unknown_rank)
                     prev = by_id.get(tid)
                     if prev is None or score > prev[0]:
                         by_id[tid] = (score, sock, thread)
             if probed == 0:
                 codex_unreachable = True
                 missing_codex = list(codex)
-                detail = "; ".join(probe_errors) if probe_errors else "no App Server socket"
+                detail = "; ".join(map(str, probe_errors)) if probe_errors else "no App Server socket"
                 print(f"ding: could not check the ticket's Codex owners ({', '.join(codex)}): {detail}; "
                       "if one of them still works the ticket, stop", file=sys.stderr)
             else:
@@ -716,7 +736,7 @@ def inspect_ticket_owners(repo: str, number: int, path: str | None, *,
                         })
                 if probe_errors and missing_codex:
                     codex_unreachable = True
-                    detail = "; ".join(probe_errors)
+                    detail = "; ".join(map(str, probe_errors))
                     print(f"ding: could not check the ticket's Codex owners ({', '.join(missing_codex)}): {detail}; "
                           "if one of them still works the ticket, stop", file=sys.stderr)
     for owner in owners:
