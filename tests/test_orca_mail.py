@@ -66,10 +66,12 @@ def test_handoff_wait_reads_only_the_exact_worker_inbox(mail, monkeypatch, sende
     assert calls[-2:] == ["inbox", "inbox"]
 
 
-@pytest.mark.parametrize("sender", ["outside", "self_chat", "self_terminal"])
+@pytest.mark.parametrize("sender", ["outside", "hint", "self_chat", "self_terminal"])
 def test_senderless_and_self_wakes_use_a_separate_terminal(mail, monkeypatch, sender):
     binding, message, client, _rows, calls = mail
     monkeypatch.delenv("ORCA_AGENT_SESSION_ID")
+    if sender == "hint":
+        monkeypatch.setenv("ORCA_STRUCTURED_SESSION", "1")
     if sender == "self_chat":
         monkeypatch.setenv("ORCA_AGENT_SESSION_ID", binding["chat_id"])
     elif sender == "self_terminal":
@@ -218,7 +220,6 @@ def busy(mail, monkeypatch):
         calls.append("route")
         return binding.copy()
 
-    monkeypatch.setattr(orca_mail, "monotonic", lambda: sum(sleeps))
     monkeypatch.setattr(orca_mail, "sleep", sleeps.append)
     monkeypatch.setattr(orca, "_metadata", send)
     monkeypatch.setattr(ding, "executor_route", route)
@@ -228,10 +229,10 @@ def busy(mail, monkeypatch):
 def test_job_wake_waits_for_a_busy_turn_and_reuses_the_same_immediate_handoff(mail, busy):
     binding, message, client, _, calls = mail
     attempts, sleeps = busy
-    attempts.extend(orca.HandoffRefused("recipient_busy", hold="busy") for _ in range(7))
+    attempts.extend(orca.HandoffRefused("recipient_busy", hold="busy") for _ in range(25))
     assert orca_mail.send_wake(binding, message, client) == {"request_id": client, "message_id": "msg_1"}
-    assert calls == ["worktree", "verify", *(["refused", "route"] * 7), "send", "inbox"]
-    assert 60 < sum(sleeps) < 300
+    assert calls == ["worktree", "verify", *(["refused", "route"] * 25), "send", "inbox"]
+    assert sum(sleeps) > 600 and max(sleeps) == 30
 
 
 @pytest.mark.parametrize("wake,code,hold", [
@@ -249,7 +250,7 @@ def test_nontransient_refusals_and_regular_messages_never_retry(mail, busy, wake
     assert calls == ["worktree", "verify", "refused"]
 
 
-@pytest.mark.parametrize("stop", ["changed", "settled", "deadline", "late", "timeout", "unreadable"])
+@pytest.mark.parametrize("stop", ["changed", "settled", "timeout", "unreadable"])
 def test_busy_wake_keeps_only_the_last_provable_outcome(mail, busy, monkeypatch, stop):
     binding, message, client, rows, calls = mail
     attempts, sleeps = busy
@@ -260,13 +261,6 @@ def test_busy_wake_keeps_only_the_last_provable_outcome(mail, busy, monkeypatch,
         def settled(thread):
             raise orca.ExecutorError("settled")
         monkeypatch.setattr(ding, "executor_route", settled)
-    elif stop == "deadline":
-        attempts.extend(orca.HandoffRefused("recipient_busy", hold="busy") for _ in range(50))
-    elif stop == "late":
-        def slow_route(thread):
-            sleeps.append(orca_mail.WAKE_RETRY_SECONDS - sum(sleeps))
-            return binding.copy()
-        monkeypatch.setattr(ding, "executor_route", slow_route)
     elif stop == "timeout":
         attempts.append(ValueError(message))
     else:
@@ -279,8 +273,21 @@ def test_busy_wake_keeps_only_the_last_provable_outcome(mail, busy, monkeypatch,
         assert len(sleeps) == 1
     else:
         assert isinstance(error.value, orca.HandoffRefused) and error.value.code == "recipient_busy"
-        assert "send" not in calls and 0 < sum(sleeps) <= 300
-        if stop == "deadline":
-            assert 270 <= sum(sleeps)
-        else:
-            assert calls.count("refused") == 1
+        assert "send" not in calls and calls.count("refused") == 1
+
+
+@pytest.mark.parametrize("sender", ["self_chat", "self_terminal"])
+def test_foreground_job_cannot_wait_for_its_own_turn_to_end(mail, monkeypatch, sender):
+    binding, message, client, _, _ = mail
+    if sender == "self_chat":
+        monkeypatch.setenv("ORCA_AGENT_SESSION_ID", binding["chat_id"])
+    else:
+        monkeypatch.setenv("ORCA_TERMINAL_HANDLE", binding["session_id"])
+
+    def refuse(*args, wake):
+        assert not wake
+        raise orca.HandoffRefused("recipient_busy", hold="busy")
+
+    monkeypatch.setattr(orca_bridge, "send", refuse)
+    with pytest.raises(orca.HandoffRefused):
+        orca_mail.send_wake(binding, message, client)

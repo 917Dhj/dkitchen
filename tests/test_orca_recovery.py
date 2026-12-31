@@ -864,7 +864,7 @@ def test_only_consistent_job_reads_reconcile_a_delivery(recovered_worker, case, 
     assert ding.main(["release", "42"]) == (1 if case == "conflicting_read" else 0)
 
 
-def missed_wake(f, code=0, *, refused=True):
+def missed_wake(f, code=0, *, refused=True, error=None):
     """The original job format pinned the Worker on task_exit before checking the wake route."""
     record = f.cwd / f"{uuid4()}.jsonl"
     binding = json.loads(f.address.read_bytes())
@@ -877,17 +877,20 @@ def missed_wake(f, code=0, *, refused=True):
             wake.update(orca_binding=binding, wait_state="refused",
                         error="Orca refused the handoff. Nothing was delivered.")
         else:
-            wake["error"] = "Orca worker moved, changed or is unavailable"
+            wake["error"] = error or "Orca worker moved, changed or is unavailable"
         ding.append_jsonl(record, wake)
     return record
 
 
-@pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}, {}], indirect=True)
 def test_release_lists_exited_jobs_with_missed_wakes_after_worker_done(recovered_worker, capsys):
     f = recovered_worker
     codes = [0, 255, 0, 0, 0]
     records = [missed_wake(f, code, refused=i < 4) for i, code in enumerate(codes)]
     original = [record.read_bytes() for record in records]
+    if f.new is not f.old:
+        assert ding.main(["release", "42"]) == 1
+        assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
     settle_worker(f)
     assert ding.main(["release", "42"]) == 1
     f.messages.append(worker_done(f, successor=True))
@@ -904,10 +907,45 @@ def test_release_lists_exited_jobs_with_missed_wakes_after_worker_done(recovered
     assert ding.main(["close", "42", "--dry-run"]) == 1
 
 
+@pytest.mark.parametrize("recovered_worker", [{"restart": False}, {}], indirect=True)
+def test_legacy_wake_stopped_before_submission(recovered_worker, capsys):
+    f = recovered_worker
+    if f.old is f.new:
+        missed_wake(f, refused=False, error="Failed Orca Worker is read-only. Check ding status before handback")
+        fail_worker(f)
+        assert ding.main(["release", "42", "--failed"]) == 0
+    else:
+        missed_wake(f, refused=False, error="Orca executor changed during job")
+        assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+        settle_worker(f)
+        f.messages.append(worker_done(f, successor=True))
+        assert ding.main(["release", "42"]) == 0
+    assert "wake not_sent" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", ["task_id", "runtime_id", "session_id", "instance_id", "run_id", "unknown"])
+def test_recovery_requires_matching_previous_wake_evidence(recovered_worker, case):
+    f = recovered_worker
+    record = missed_wake(f)
+    exited, wake = map(json.loads, record.read_bytes().splitlines())
+    if case == "unknown":
+        wake.update(outcome="unknown", wait_state="unknown", error="Unconfirmed")
+    else:
+        for event in (exited, wake):
+            event["orca_binding"][case] = "unrelated"
+    record.write_text("".join(json.dumps(event) + "\n" for event in (exited, wake)))
+    assert ding.main(["recover", "42", "--dispatch", "ctx_new"]) == 0
+    settle_worker(f)
+    f.messages.append(worker_done(f, successor=True))
+    original = f.address.read_bytes()
+    assert ding.main(["release", "42"]) == 1
+    assert f.address.read_bytes() == original
+
+
 @pytest.mark.parametrize("recovered_worker", [{"restart": False}], indirect=True)
 @pytest.mark.parametrize("case", [
     "unknown", "other_ticket", "old_dispatch", "wrong_recipient", "wrong_client", "unproven",
-    "after_send", "duplicate", "conflict", "trailing_request", "no_exit", "running", "failed_worker",
+    "after_send", "duplicate", "conflict", "trailing_request", "no_exit", "running", "failed_unknown",
     "unsupported_code", "contradiction", "effects", "native_success", "other_success", "truncated",
 ])
 def test_one_unverified_job_blocks_handback_despite_other_missed_wakes(recovered_worker, case):
@@ -924,7 +962,7 @@ def test_one_unverified_job_blocks_handback_despite_other_missed_wakes(recovered
     record = missed_wake(f, refused=case != "unproven")
     exited, wake = map(json.loads, record.read_bytes().splitlines())
     events = [exited, wake]
-    if case == "unknown":
+    if case in ("unknown", "failed_unknown"):
         wake.update(outcome="unknown", wait_state="unknown", error="Unconfirmed")
     elif case in {"other_ticket", "old_dispatch"}:
         for event in events:
@@ -962,7 +1000,7 @@ def test_one_unverified_job_blocks_handback_despite_other_missed_wakes(recovered
     if case == "truncated":
         with record.open("a") as out:
             out.write('{"event":')
-    if case == "failed_worker":
+    if case == "failed_unknown":
         fail_worker(f)
         assert ding.main(["release", "42", "--failed"]) == 1
     else:
@@ -973,8 +1011,10 @@ def test_one_unverified_job_blocks_handback_despite_other_missed_wakes(recovered
 
 
 @pytest.mark.parametrize("recovered_worker", [{"restart": False}, {"main": True}], indirect=True)
-def test_failed_worker_requires_explicit_handback(recovered_worker, capsys):
+@pytest.mark.parametrize("missed", [False, True])
+def test_failed_worker_requires_explicit_handback(recovered_worker, capsys, missed):
     f = recovered_worker
+    record = missed_wake(f, 12) if missed else None
     fail_worker(f)
     if f.old is not f.new:
         f.messages.append(worker_done(f, successor=False))
@@ -991,6 +1031,9 @@ def test_failed_worker_requires_explicit_handback(recovered_worker, capsys):
     assert ding.main(["close", "42", "--dry-run"]) == 1
     assert ding.main(["send", f.thread, "--from", "Verifier", "resume"]) == 1
     assert ding.main(["release", "42", "--failed"]) == 0
+    if record is not None:
+        output = capsys.readouterr().out
+        assert str(record) in output and "exit 12" in output
     saved = f.address.read_bytes()
     assert json.loads(saved)["failed_receipt"] == "done_" + f.new["dispatch"]["id"]
     assert ding.main(["release", "42", "--failed"]) == 0

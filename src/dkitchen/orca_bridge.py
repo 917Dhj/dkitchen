@@ -1,18 +1,21 @@
 """Give a caller outside Orca a one-shot, model-free terminal to own its Run."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shlex
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from dkitchen import ding, orca, orca_mail
 from dkitchen.config import state_root
 
 
-def _receive(path: Path, seconds: int) -> dict:
+def _receive(path: Path, seconds: int, *, follow_busy: bool = False) -> dict:
+    attempt = 0
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
@@ -24,6 +27,16 @@ def _receive(path: Path, seconds: int) -> dict:
             break
         if not isinstance(data, dict):
             raise orca.ExecutorError("Invalid Orca coordinator receipt")
+        if follow_busy and set(data) == {"busy"}:
+            # Only fresh progress buys another interval. A crashed terminal leaves a stale counter.
+            current = data["busy"]
+            if type(current) is not int or current < 1 or current < attempt:
+                raise orca.ExecutorError("Invalid Orca wake progress")
+            if current > attempt:
+                attempt = current
+                deadline = time.monotonic() + seconds
+            time.sleep(0.1)
+            continue
         return data
     raise orca.ExecutorError("Orca coordinator timed out. Inspect the existing dispatch before proceeding")
 
@@ -94,16 +107,16 @@ def _request(binding: dict, text: str, client_id: str | None, *, wake: bool) -> 
             raise orca.HandoffNotSent("Cannot prepare the Orca wake terminal") from None
         raise
 
-    # A wake may retry inside this single terminal after the initial 20s admission window.
-    ding.save_dispatch(root / "permit.json", {
-        "binding": binding, "handle": handle, "text": text,
-        "client_id": client_id, "expires": time.monotonic() + 20, "wake": wake,
-    })
-    try:
-        timeout = 60 + (orca_mail.WAKE_RETRY_SECONDS if wake else 0)
-        receipt = _receive(root / "receipt.json", timeout if client_id else 160)
-    finally:
-        ding.save_dispatch(root / "permit.json", {"expired": True})
+    # Keep the original admission deadline. A separate lock dies with the waiting process.
+    with ding.writer(root / "sender.lock") if wake else nullcontext():
+        ding.save_dispatch(root / "permit.json", {
+            "binding": binding, "handle": handle, "text": text,
+            "client_id": client_id, "expires": time.monotonic() + 20, "wake": wake,
+        })
+        try:
+            receipt = _receive(root / "receipt.json", 60 if client_id else 160, follow_busy=wake)
+        finally:
+            ding.save_dispatch(root / "permit.json", {"expired": True})
     if client_id and set(receipt) == {"refused"} and receipt["refused"] in orca.HandoffRefused.CODES:
         raise orca.HandoffRefused(receipt["refused"])
     if wake and client_id and set(receipt) == {"not_sent"} and receipt["not_sent"] is True:
@@ -137,6 +150,15 @@ def _wait(runtime: str, pins: dict) -> dict:
     return {"outcome": "unconfirmed"}
 
 
+def _wake_permitted(root: Path, permit: dict) -> bool:
+    with (root / "sender.lock").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _receive(root / "permit.json", 1) == permit
+    return False
+
+
 def _run(directory: str) -> None:
     from dkitchen.orca_worker import LaunchError, receipt, start_here
 
@@ -164,9 +186,16 @@ def _run(directory: str) -> None:
         if "run" not in current or current["run"] is not None or time.monotonic() >= permit["expires"]:
             raise orca.ExecutorError("Expected a fresh coordinator")
         if permit["client_id"]:
+            attempt = 0
+
             def permitted() -> bool:
-                return (time.monotonic() < permit["expires"] + orca_mail.WAKE_RETRY_SECONDS
-                        and _receive(root / "permit.json", 1) == permit)
+                nonlocal attempt
+                if attempt:
+                    ding.save_dispatch(root / "receipt.json", {"busy": attempt})
+                elif time.monotonic() >= permit["expires"]:
+                    return False
+                attempt += 1
+                return _wake_permitted(root, permit)
 
             wake_preflight = False
             result = orca_mail.send_here(binding, permit["text"], permit["client_id"],
