@@ -2,6 +2,8 @@ import os
 
 import pytest
 
+pytest_plugins = ["orca_fixtures"]
+
 
 @pytest.fixture(autouse=True)
 def outside_claude_code(monkeypatch):

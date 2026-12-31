@@ -645,9 +645,12 @@ def _orca_close_blocker(repo: str, number: int, status: ding.TicketOwnerStatus) 
             return f"Orca executor {chat.thread_id}: {chat.blocker}"
     if status.working:
         return "executor still working: " + ", ".join(_format_owner(owner) for owner in status.working)
-    if (status.codex_unreachable or status.probe_errors or status.missing_codex
+    if (status.codex_unreachable or status.missing_codex
+            or any(not getattr(error, "access_denied", False) for error in status.probe_errors)
             or any(owner.get("status") not in {"idle", "notLoaded"} for owner in status.idle_codex)):
         return "could not verify all Codex owners"
+    for error in status.probe_errors:
+        print(f"ding: all Codex owners found idle or notLoaded elsewhere. Skipped {error}", file=sys.stderr)
 
     # The watch poll treats an unavailable tmux as empty. Closing needs a fresh, successful check.
     try:
@@ -746,7 +749,7 @@ def close(args, settings: Config) -> int:
     unverified_reason: str | None = None
     if owner_status.codex_unreachable:
         if owner_status.probe_errors:
-            failed = "; ".join(owner_status.probe_errors)
+            failed = "; ".join(map(str, owner_status.probe_errors))
             unverified_reason = f"could not verify Codex owners (failed sockets: {failed})"
         else:
             unverified_reason = "could not check Codex owners (App Server unreachable)"
