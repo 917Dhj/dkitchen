@@ -71,10 +71,11 @@ def _metadata(*command: str, runtime_id: str | None = None, timeout: float = _CL
                     from dkitchen.orca_worker import LaunchError
                     raise LaunchError(failure["result"]) from None
                 error = failure["error"]
-                if (command[1] == "send" and failure["ok"] is False and failure["_meta"]["runtimeId"] == runtime_id
-                        and error["code"] in ("recipient_busy", "recipient_unreachable")
+                if (command[1] == "send" and failure["ok"] is False and runtime_id
+                        and failure["_meta"]["runtimeId"] == runtime_id and "result" not in failure
+                        and error["code"] in HandoffRefused.CODES
                         and error["data"]["effectsApplied"] is False):
-                    raise HandoffRefused("Orca refused the handoff. Nothing was delivered.") from None
+                    raise HandoffRefused(error["code"], hold=error["data"].get("hold")) from None
             except (KeyError, TypeError, json.JSONDecodeError, RecursionError):
                 pass
         raise ValueError("Local Orca command failed") from None
@@ -126,8 +127,20 @@ class ExecutorError(ValueError):
         self.message_id = message_id
 
 
+class HandoffNotSent(ExecutorError):
+    """A preflight check failed before submitting the handoff."""
+
+
 class HandoffRefused(ExecutorError):
     """The original runtime confirmed the handoff had no effects."""
+
+    CODES = ("recipient_busy", "recipient_unreachable")
+
+    def __init__(self, code: str, *, hold: str | None = None):
+        self.code = code if code in self.CODES else "refused"
+        # A prompt, failed turn or detached chat also reports recipient_busy.
+        self.transient = self.code == "recipient_busy" and hold == "busy"
+        super().__init__(f"Orca refused the handoff ({self.code}). Nothing was delivered.")
 
 
 def _executor_directory() -> Path:

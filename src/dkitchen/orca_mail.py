@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
+from time import monotonic, sleep
 
 from dkitchen import orca
 
 _SUBJECT = "dkitchen"
+WAKE_RETRY_SECONDS = 300
 
 
 def _check(binding: dict, client_id: str) -> None:
@@ -18,7 +21,7 @@ def _check(binding: dict, client_id: str) -> None:
 def _sender(binding: dict) -> bool:
     chat, terminal = os.environ.get("ORCA_AGENT_SESSION_ID"), os.environ.get("ORCA_TERMINAL_HANDLE")
     return bool(chat or terminal) and not (
-        (chat and chat == binding.get("chat_id")) or terminal == binding["session_id"]
+        (chat and chat == binding.get("chat_id")) or terminal == binding.get("session_id")
     )
 
 
@@ -40,18 +43,52 @@ def _handoff(binding: dict, client_id: str) -> dict | None:
     return message
 
 
-def send_here(binding: dict, message: str, client_id: str) -> dict:
-    _check(binding, client_id)
-    if not _sender(binding) or binding.get("released") or binding.get("pending"):
-        raise orca.ExecutorError("Orca handoff requires a separate sender and a live worker")
-    orca.verify_executor(binding)
-    # Queueing can start a new Dispatch if the original settles between verify and send.
+def _preflight(binding: dict, client_id: str, *, here: bool) -> None:
     try:
-        orca._metadata(
-            "orchestration", "send", "--to", "dispatch:" + binding["dispatch_id"], "--type", "handoff",
-            "--delivery", "immediate", "--thread-id", client_id, "--subject", _SUBJECT,
-            "--body-file", "-", "--full", runtime_id=binding["runtime_id"], input_text=message,
-        )
+        _check(binding, client_id)
+        if binding.get("released") or binding.get("pending") or (here and not _sender(binding)):
+            raise orca.ExecutorError("Orca handoff requires a separate sender and a live worker")
+        orca.verify_executor(binding)
+    except orca.ExecutorError as exc:
+        raise orca.HandoffNotSent(str(exc)) from None
+    except (OSError, ValueError, RecursionError):
+        raise orca.HandoffNotSent("Cannot verify the Orca handoff target") from None
+
+
+def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitted: Callable[[], bool] | None) -> None:
+    from dkitchen import ding
+
+    # Queueing can start a new Dispatch if the original settles between verify and send.
+    deadline = monotonic() + WAKE_RETRY_SECONDS
+    delay = 2
+    while True:
+        try:
+            orca._metadata(
+                "orchestration", "send", "--to", "dispatch:" + binding["dispatch_id"], "--type", "handoff",
+                "--delivery", "immediate", "--thread-id", client_id, "--subject", _SUBJECT,
+                "--body-file", "-", "--full", runtime_id=binding["runtime_id"], input_text=message,
+            )
+            return
+        except orca.HandoffRefused as exc:
+            if not wake or not exc.transient or monotonic() + delay >= deadline:
+                raise
+            try:
+                sleep(delay)
+                same = _sender(binding) and ding.executor_route(binding["thread_id"]) == binding
+                if permitted is not None:
+                    same = same and permitted()
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                same = False
+            if not same or monotonic() >= deadline:
+                raise
+            delay = min(30, delay * 2)
+
+
+def send_here(binding: dict, message: str, client_id: str, *, wake: bool = False,
+              permitted: Callable[[], bool] | None = None) -> dict:
+    _preflight(binding, client_id, here=True)
+    try:
+        _submit(binding, message, client_id, wake=wake, permitted=permitted)
         row = _handoff(binding, client_id)
         if row and row.get("body") == message:
             return {"request_id": client_id, "message_id": row["id"]}
@@ -63,21 +100,23 @@ def send_here(binding: dict, message: str, client_id: str) -> dict:
                              request_id=client_id) from None
 
 
-def send(binding: dict, message: str, client_id: str) -> dict:
-    _check(binding, client_id)
+def send_wake(binding: dict, message: str, client_id: str) -> dict:
+    """Only job exits may wait for a busy turn on the original Dispatch."""
+    return send(binding, message, client_id, wake=True)
+
+
+def send(binding: dict, message: str, client_id: str, *, wake: bool = False) -> dict:
     if _sender(binding):
-        return send_here(binding, message, client_id)
+        return send_here(binding, message, client_id, wake=wake)
     from dkitchen import orca_bridge
 
-    if binding.get("released") or binding.get("pending"):
-        raise orca.ExecutorError("This Orca worker is pending or released")
-    orca.verify_executor(binding)
+    _preflight(binding, client_id, here=False)
     try:
-        receipt = orca_bridge.send(binding, message, client_id)
+        receipt = orca_bridge.send(binding, message, client_id, wake=wake)
         if (isinstance(receipt, dict) and receipt.get("request_id") == client_id
                 and orca._identifier(receipt.get("message_id"))):
             return {"request_id": client_id, "message_id": receipt["message_id"]}
-    except orca.HandoffRefused:
+    except (orca.HandoffRefused, orca.HandoffNotSent):
         raise
     except (OSError, ValueError, RecursionError):
         pass

@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from dkitchen import ding, orca
+from dkitchen import ding, orca, orca_mail
 from dkitchen.config import state_root
 
 
@@ -20,6 +20,8 @@ def _receive(path: Path, seconds: int) -> dict:
         except FileNotFoundError:
             time.sleep(0.1)
             continue
+        if time.monotonic() >= deadline:
+            break
         if not isinstance(data, dict):
             raise orca.ExecutorError("Invalid Orca coordinator receipt")
         return data
@@ -34,21 +36,43 @@ def start(binding: dict, spec: str) -> dict:
     return _handoff({k: binding[k] for k in keys}, spec, None)
 
 
-def send(binding: dict, message: str, client_id: str) -> dict:
+def send(binding: dict, message: str, client_id: str, *, wake: bool = False) -> dict:
     """A separate one-shot terminal only sends to the pinned Dispatch."""
-    return _handoff(binding, message, orca.executor_path(client_id).stem)
+    return _handoff(binding, message, orca.executor_path(client_id).stem, wake=wake)
 
 
-def _handoff(binding: dict, text: str, client_id: str | None) -> dict:
+def _handoff(binding: dict, text: str, client_id: str | None, *, wake: bool = False) -> dict:
     try:
-        return _request(binding, text, client_id)
+        return _request(binding, text, client_id, wake=wake)
     except orca.ExecutorError:
         raise
     except (OSError, ValueError, KeyError, TypeError):
         raise orca.ExecutorError("Orca coordinator outcome unknown") from None
 
 
-def _request(binding: dict, text: str, client_id: str | None) -> dict:
+def _ready_terminal(binding: dict, root: Path, cwd: str, thread: str) -> str:
+    # Use this installation and the caller's local claim records inside the isolated child.
+    command = shlex.join([
+        "exec", sys.executable, "-IB", "-c",
+        ("import os, sys; sys.path.insert(0, sys.argv[1]); os.environ['XDG_STATE_HOME'] = sys.argv[2]; "
+         "from dkitchen.orca_bridge import _run; _run(sys.argv[3])"),
+        str(Path(__file__).resolve().parents[1]), str(state_root().parent.resolve()), str(root),
+    ])
+    result, _ = orca._metadata(
+        "terminal", "create", "--worktree", f"path:{cwd}", "--title", f"ding-{thread}",
+        "--command", command, runtime_id=binding["runtime_id"], timeout=40,
+    )
+    terminal = result.get("terminal")
+    if (not isinstance(terminal, dict) or terminal.get("executionHostId") != "local"
+            or terminal.get("worktreeId") != binding["worktree_id"] or not orca._identifier(terminal.get("handle"))):
+        raise orca.ExecutorError("Unexpected Orca coordinator terminal")
+    ready = _receive(root / "ready.json", 20)
+    if ready != {"handle": terminal["handle"], "cwd": cwd}:
+        raise orca.ExecutorError("Orca coordinator identity does not match the created terminal")
+    return terminal["handle"]
+
+
+def _request(binding: dict, text: str, client_id: str | None, *, wake: bool) -> dict:
     thread = orca.executor_path(binding["thread_id"]).stem
     cwd = binding["worktree_id"].partition("::")[2]
     if not cwd.startswith("/") or binding.get("cwd", cwd) != cwd:
@@ -62,38 +86,32 @@ def _request(binding: dict, text: str, client_id: str | None) -> dict:
     except FileExistsError:
         raise orca.ExecutorError("This Orca coordinator already has a launch intent") from None
 
-    # Import this installation, even if the checkout contains a package with our name.
-    command = shlex.join([
-        "exec", sys.executable, "-IB", "-c",
-        "import sys; sys.path.insert(0, sys.argv[1]); from dkitchen.orca_bridge import _run; _run(sys.argv[2])",
-        str(Path(__file__).resolve().parents[1]), str(root),
-    ])
-    result, _ = orca._metadata(
-        "terminal", "create", "--worktree", f"path:{cwd}", "--title", f"ding-{thread}",
-        "--command", command, runtime_id=binding["runtime_id"], timeout=40,
-    )
-    terminal = result.get("terminal")
-    if (not isinstance(terminal, dict) or terminal.get("executionHostId") != "local"
-            or terminal.get("worktreeId") != binding["worktree_id"] or not orca._identifier(terminal.get("handle"))):
-        raise orca.ExecutorError("Unexpected Orca coordinator terminal")
-    ready = _receive(root / "ready.json", 20)
-    if ready != {"handle": terminal["handle"], "cwd": cwd}:
-        raise orca.ExecutorError("Orca coordinator identity does not match the created terminal")
+    # Only a fresh intent before the first permit write proves no handoff was possible.
+    try:
+        handle = _ready_terminal(binding, root, cwd, thread)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        if wake and client_id:
+            raise orca.HandoffNotSent("Cannot prepare the Orca wake terminal") from None
+        raise
 
+    # A wake may retry inside this single terminal after the initial 20s admission window.
     ding.save_dispatch(root / "permit.json", {
-        "binding": binding, "handle": terminal["handle"], "text": text,
-        "client_id": client_id, "expires": time.monotonic() + 20,
+        "binding": binding, "handle": handle, "text": text,
+        "client_id": client_id, "expires": time.monotonic() + 20, "wake": wake,
     })
     try:
-        receipt = _receive(root / "receipt.json", 60 if client_id else 160)
+        timeout = 60 + (orca_mail.WAKE_RETRY_SECONDS if wake else 0)
+        receipt = _receive(root / "receipt.json", timeout if client_id else 160)
     finally:
         ding.save_dispatch(root / "permit.json", {"expired": True})
-    if client_id and receipt == {"refused": True}:
-        raise orca.HandoffRefused("Orca refused the handoff. Nothing was delivered.")
+    if client_id and set(receipt) == {"refused"} and receipt["refused"] in orca.HandoffRefused.CODES:
+        raise orca.HandoffRefused(receipt["refused"])
+    if wake and client_id and set(receipt) == {"not_sent"} and receipt["not_sent"] is True:
+        raise orca.HandoffNotSent("Orca bridge could not verify the handoff target")
     if not client_id and isinstance(receipt.get("unconfirmed"), dict):
         from dkitchen.orca_worker import LaunchError
         raise LaunchError(receipt["unconfirmed"])
-    if not isinstance(receipt.get("result"), dict):
+    if set(receipt) != {"result"} or not isinstance(receipt["result"], dict):
         raise orca.ExecutorError("Orca coordinator could not confirm the request")
     return receipt["result"]
 
@@ -131,9 +149,14 @@ def _run(directory: str) -> None:
     ding.save_dispatch(root / "ready.json", {"handle": handle, "cwd": str(Path.cwd())})
     if not handle:
         return
+    wake_preflight = False
     try:
         permit = _receive(root / "permit.json", 65)
         binding = permit["binding"]
+        if permit.get("wake") is True:
+            if permit["client_id"] != root.name or binding["thread_id"] != root.parent.name:
+                raise orca.ExecutorError("Wrong wake permit")
+            wake_preflight = True
         if permit["handle"] != handle or orca._check_worktree(binding) != Path.cwd():
             raise orca.ExecutorError("Wrong coordinator")
         runtime = binding["runtime_id"]
@@ -141,9 +164,13 @@ def _run(directory: str) -> None:
         if "run" not in current or current["run"] is not None or time.monotonic() >= permit["expires"]:
             raise orca.ExecutorError("Expected a fresh coordinator")
         if permit["client_id"]:
-            from dkitchen.orca_mail import send_here
+            def permitted() -> bool:
+                return (time.monotonic() < permit["expires"] + orca_mail.WAKE_RETRY_SECONDS
+                        and _receive(root / "permit.json", 1) == permit)
 
-            result = send_here(binding, permit["text"], permit["client_id"])
+            wake_preflight = False
+            result = orca_mail.send_here(binding, permit["text"], permit["client_id"],
+                                         wake=permit.get("wake") is True, permitted=permitted)
             ding.save_dispatch(root / "receipt.json", {"result": result})
             return
         launch = start_here(binding, permit["text"])
@@ -159,11 +186,14 @@ def _run(directory: str) -> None:
             "mutation": {"requestId": pins.get("request_id")},
         }})
         return
-    except orca.HandoffRefused:
-        ding.save_dispatch(root / "receipt.json", {"refused": True})
+    except orca.HandoffRefused as exc:
+        ding.save_dispatch(root / "receipt.json", {"refused": exc.code})
+        return
+    except orca.HandoffNotSent:
+        ding.save_dispatch(root / "receipt.json", {"not_sent": True})
         return
     except (ValueError, OSError, KeyError, TypeError):
-        ding.save_dispatch(root / "receipt.json", {"result": None})
+        ding.save_dispatch(root / "receipt.json", {"not_sent": True} if wake_preflight else {"result": None})
         return
     ding.save_dispatch(root / "receipt.json", {"result": launch})
     try:

@@ -254,7 +254,7 @@ ding relay 42 --queue --message 'Check the latest decision on the ticket.'
 
 `status` reports `transport`, `type` and any `blocker`. An open Dispatch or a Worker still finishing its last turn is `working`. A verified successful Dispatch and one matching `worker_done` in the latest 1,000 Run messages are required for `done`. A settled failure with the same checks and a matching failed report is `failed`. Missing, conflicting or stale evidence gives `unknown`. `read` prints the verified completion report. Set `repo` for `board --no-issue-lookup`.
 
-`send`, `relay --queue`, rulings, review verdicts and job notifications target the claimed Dispatch. Only [explicit recovery](#recover-a-dispatch-or-hand-it-back) can change the target. Here `--queue` disables relay's supersede and steer behavior. The Orca handoff requests immediate delivery so a settled Worker cannot spawn a follow-up. A busy or unavailable Worker may refuse it. A caller outside Orca or a Worker notifying itself uses a separate one-shot terminal. Omit `--steer`, `--supersede`, `--interrupt` and relay's `--to`. `rename` is unavailable.
+`send`, `relay --queue`, rulings, review verdicts and job notifications target the claimed Dispatch. Only [explicit recovery](#recover-a-dispatch-or-hand-it-back) can change the target. Here `--queue` disables relay's supersede and steer behavior. The Orca handoff requests immediate delivery so a settled Worker cannot spawn a follow-up. A busy or unavailable Worker may refuse it. Only a [job exit wake](#when-a-wake-up-does-not-arrive) can retry a confirmed busy refusal. A caller outside Orca or a Worker notifying itself uses a separate one-shot terminal. Omit `--steer`, `--supersede`, `--interrupt` and relay's `--to`. `rename` is unavailable.
 
 ### Recover a dispatch or hand it back
 
@@ -275,7 +275,7 @@ Confirmation updates the local address and keeps the original launch receipt and
 - If a claim was interrupted, check the owner marker. The same Worker can repeat `ding claim` to verify a posted claim without posting twice. A missing marker needs manual reconciliation.
 - If a handoff lacks confirmation, check [`ding delivery`](#check-a-message-with-ding-delivery) with the client message ID. Never repeat a job to recover a notification.
 - If status shows `failed`, decide whether to continue in the same Worker Chat before handing back. For a follow-up, preview and confirm the chain first. To acknowledge the final failure, run `ding release 42 --failed`. This requires a matching failed Dispatch, settled Worker, projection and unique failed `worker_done`, plus the usual job and delivery checks. It records the receipt ID locally and leaves the ticket open. The status stays `failed`. No successful reply is available through `ding read`, and the original dispatch record still prevents a second launch on that ticket.
-- After success, the operator runs `ding release 42` on the dispatch host. Handback requires verified idle completion, no outstanding jobs and confirmed notifications. Check pending IDs with `ding delivery`. Release makes the binding read-only. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
+- After success, the operator runs `ding release 42` on the dispatch host. Handback requires verified idle completion and no outstanding jobs or uncertain deliveries. When the same Worker has a verified successful `worker_done`, release lists any exited jobs whose wakes Orca refused or ding could prove it never submitted. Check each listed exit code, including nonzero exits. The job records still show the missed wakes. Check pending IDs with `ding delivery`. Release makes the binding read-only. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
 - To keep future dispatches native, set `via = "native"` under `[executor]` or pass `--via native` for one ticket. Keep using the original host and state for existing Workers and older Codex Chat bindings through handback.
 
 ### If the linked worktree was removed too early
@@ -464,7 +464,7 @@ For native Codex, three options change how a busy receiver gets a new decision.
 
 A queued message only runs after a normal turn end. If the receiver is waiting for user input, it runs once that turn completes; if the turn is interrupted or paused for budget, the message stays in the queue.
 
-**Before resending,** check the send log and the receiver's history. Each `send` gets a new message ID, so a blind resend can make the receiver do the work twice. `ding` itself never retries a delivery.
+**Before resending,** check the send log and the receiver's history. Each `send` gets a new message ID, so a blind resend can make the receiver do the work twice. `ding send` makes one attempt.
 
 Every send is written to `~/.local/state/ding/sent.jsonl` before delivery, with its ID, time, sender, target, and full text. The result is appended when known. Issue targets are logged as `OWNER/REPO#42`.
 
@@ -479,7 +479,7 @@ ding delivery "$message_id" --record "$exit_record"
 
 For an Orca Bot, the command uses the kitchen recorded in the host’s send log, even if the working directory has changed. A message starts as `queued`, becomes `claimed` when the Bot takes its batch and becomes `acknowledged` when the Bot confirms handling it. `handed_over` means a native holder received the message at handoff. `needs_review` flags an external action, an interrupted transfer or a previous holder's open claim. Check the evidence with the holder before acting. A missing inbox entry gives `unknown`.
 
-For a Worker, `ding delivery` checks the recorded Run and recipient for a matching handoff. A successful check means Orca marked the handoff read. Check `ding status` for assignment completion. Existing standalone Chat receipts still use the original Orca request. For a job, pass its exit record to reconcile the notification. A query never sends a message or reruns a job.
+For a Worker, `ding delivery` checks the recorded Run and recipient for a matching handoff. A successful check means Orca marked the handoff read. Check `ding status` for assignment completion. Existing standalone Chat receipts still use the original Orca request. For a job, pass its exit record to reconcile the notification. A `refused` result means Orca confirmed no delivery. A `not_sent` result means the wake stopped before submission. A query never sends a message or reruns a job.
 
 - `timed_out` means the turn may still be queued or running. Repeat the same query later.
 - Only `state: done` with `outcome: success` confirms a successful turn. Check the ticket for the actual result of the assignment.
@@ -1259,7 +1259,11 @@ A `runs.jsonl` line looks like this:
 
 ## When a wake-up does not arrive
 
-A job attempts one notification after it exits. Check for these cases if the wake-up is missing.
+Keep the Worker Dispatch open until the job finishes. When Orca confirms that a busy turn prevented delivery and nothing was sent, ding retries the wake for up to five minutes. Each attempt targets the original Dispatch with the same message ID. A changed assignment, unavailable recipient or uncertain result stops retries. The job itself runs once.
+
+If the wake is missing, check the job record and run `ding delivery ID --record PATH` for the original notification. An unknown delivery or a job still running blocks handback. If the Worker has already finished successfully, follow the [handback instructions](#recover-a-dispatch-or-hand-it-back).
+
+Check these cases when reading the board.
 
 - the wrapper itself was killed with `kill -9`, or the machine rebooted (`board` shows `lost`);
 - the job is stuck and never exits (`board` still shows `running`);
