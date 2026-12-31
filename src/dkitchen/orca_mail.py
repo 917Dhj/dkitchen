@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from time import monotonic, sleep
+from time import sleep
 
 from dkitchen import orca
 
 _SUBJECT = "dkitchen"
-WAKE_RETRY_SECONDS = 300
 
 
 def _check(binding: dict, client_id: str) -> None:
@@ -18,11 +17,13 @@ def _check(binding: dict, client_id: str) -> None:
         raise orca.ExecutorError("Invalid local Orca worker address")
 
 
-def _sender(binding: dict) -> bool:
+def _self(binding: dict) -> bool:
     chat, terminal = os.environ.get("ORCA_AGENT_SESSION_ID"), os.environ.get("ORCA_TERMINAL_HANDLE")
-    return bool(chat or terminal) and not (
-        (chat and chat == binding.get("chat_id")) or terminal == binding.get("session_id")
-    )
+    return bool((chat and chat == binding.get("chat_id")) or (terminal and terminal == binding.get("session_id")))
+
+
+def _sender(binding: dict) -> bool:
+    return bool(os.environ.get("ORCA_AGENT_SESSION_ID") or os.environ.get("ORCA_TERMINAL_HANDLE")) and not _self(binding)
 
 
 def _handoff(binding: dict, client_id: str) -> dict | None:
@@ -59,7 +60,6 @@ def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitte
     from dkitchen import ding
 
     # Queueing can start a new Dispatch if the original settles between verify and send.
-    deadline = monotonic() + WAKE_RETRY_SECONDS
     delay = 2
     while True:
         try:
@@ -70,7 +70,7 @@ def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitte
             )
             return
         except orca.HandoffRefused as exc:
-            if not wake or not exc.transient or monotonic() + delay >= deadline:
+            if not wake or not exc.transient:
                 raise
             try:
                 sleep(delay)
@@ -79,7 +79,7 @@ def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitte
                     same = same and permitted()
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 same = False
-            if not same or monotonic() >= deadline:
+            if not same:
                 raise
             delay = min(30, delay * 2)
 
@@ -87,6 +87,8 @@ def _submit(binding: dict, message: str, client_id: str, *, wake: bool, permitte
 def send_here(binding: dict, message: str, client_id: str, *, wake: bool = False,
               permitted: Callable[[], bool] | None = None) -> dict:
     _preflight(binding, client_id, here=True)
+    if wake and permitted is not None and not permitted():
+        raise orca.HandoffNotSent("Orca wake sender is no longer waiting")
     try:
         _submit(binding, message, client_id, wake=wake, permitted=permitted)
         row = _handoff(binding, client_id)
@@ -102,7 +104,8 @@ def send_here(binding: dict, message: str, client_id: str, *, wake: bool = False
 
 def send_wake(binding: dict, message: str, client_id: str) -> dict:
     """Only job exits may wait for a busy turn on the original Dispatch."""
-    return send(binding, message, client_id, wake=True)
+    # A foreground ding run cannot wait for its own turn to end. Detached launches clear the caller.
+    return send(binding, message, client_id, wake=not _self(binding))
 
 
 def send(binding: dict, message: str, client_id: str, *, wake: bool = False) -> dict:

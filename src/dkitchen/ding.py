@@ -563,12 +563,16 @@ class MissedWake:
 
     def covered_by(self, repo: str, number: int, checks: list[orca.ExecutorStatus]) -> bool:
         thread = self.binding["thread_id"]
-        if not any(chat.thread_id == thread and chat.state == "done" and
-                   chat.blocker in (None, orca.HANDBACK_REQUIRED) for chat in checks):
+        # release_executor still requires explicit --failed for a verified failure.
+        if not any(chat.thread_id == thread and chat.blocker in (None, orca.HANDBACK_REQUIRED)
+                   and (chat.state == "done" or (chat.state == "failed" and chat.failed_receipt))
+                   for chat in checks):
             return False
         current = orca._executor_record(orca.executor_path(thread))
-        return (self.binding["repo"] == repo and self.binding["ticket"] == number
-                and current is not None and same_executor(current, self.binding))
+        if not current or (self.binding["repo"], self.binding["ticket"]) != (repo, number):
+            return False
+        original = _worker_route_at(current, self.binding["dispatch_id"])
+        return original is not None and same_executor(original, self.binding)
 
 
 @dataclass(frozen=True)
@@ -1171,6 +1175,8 @@ class RunResult:
 
 # Older writers added the notification binding only after executor_route succeeded.
 _LEGACY_UNSENT = (
+    "Orca executor changed during job",
+    "Failed Orca Worker is read-only. Check ding status before handback",
     "Orca worker moved, changed or is unavailable",
     "Orca executor is read-only: missing, changed, pending or released binding",
     "An Orca Worker without its worktree is read-only",
@@ -2855,6 +2861,27 @@ def confirm_dispatch(binding: dict, receipt: dict) -> None:
                                                         wait_state="done", wait_outcome="success", error=None))
 
 
+def _worker_route_at(current: dict, dispatch_id: str) -> dict | None:
+    """Reconstruct the exact binding prefix at a Dispatch in the verified recovery chain."""
+    if not dispatch_id or not current.get("dispatch_id"):
+        return None
+    if current["dispatch_id"] == dispatch_id:
+        return current
+    history = current.get("previous_dispatches", [])
+    for index, route in enumerate(history):
+        if route["dispatch_id"] != dispatch_id:
+            continue
+        previous = dict(current, **route)
+        previous.pop("worktree_missing", None)
+        if index:
+            previous["previous_dispatches"] = history[:index]
+        else:
+            for key in orca.RECOVERY_FIELDS:
+                del previous[key]
+        return previous
+    return None
+
+
 def worker_receipt_address(binding: dict) -> dict:
     thread = binding.get("thread_id")
     current = orca._executor_record(orca.executor_path(thread)) if thread else None
@@ -2870,21 +2897,8 @@ def worker_receipt_address(binding: dict) -> dict:
     if current != verified:
         raise ValueError("Orca Worker changed during delivery lookup")
     runtime = status.receipt_runtime or current["runtime_id"]
-    if current == binding:
+    if _worker_route_at(current, binding.get("dispatch_id")) == binding:
         return dict(binding, runtime_id=runtime)
-    history = current.get("previous_dispatches", [])
-    for index, route in enumerate(history):
-        if route["dispatch_id"] != binding.get("dispatch_id"):
-            continue
-        previous = dict(current, **route)
-        previous.pop("worktree_missing", None)
-        if index:
-            previous["previous_dispatches"] = history[:index]
-        else:
-            for key in orca.RECOVERY_FIELDS:
-                del previous[key]
-        if previous == binding:
-            return dict(binding, runtime_id=runtime)
     raise ValueError("Orca receipt does not match a verified previous Dispatch")
 
 
@@ -3554,8 +3568,8 @@ def launch_task(args, command: list[str], *, watch_key: list[str | None] | None 
     # tmux treats a trailing semicolon as a command separator even in argv values.
     arguments = [value[:-1] + r"\;" if value.endswith(";") else value for value in arguments]
     if binding and "dispatch_id" in binding:
-        print("ding: keep this Worker dispatch open for the exit wake. If the Worker is busy, ding retries "
-              "for up to 5 minutes. Check the job record if no wake arrives.", file=sys.stderr)
+        print("ding: keep this Worker dispatch open for the exit wake. End the turn while waiting. "
+              "ding retries while Orca confirms a busy turn prevented delivery.", file=sys.stderr)
     try:
         result = subprocess.run(arguments, capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired as exc:

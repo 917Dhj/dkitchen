@@ -275,7 +275,9 @@ Confirmation updates the local address and keeps the original launch receipt and
 - If a claim was interrupted, check the owner marker. The same Worker can repeat `ding claim` to verify a posted claim without posting twice. A missing marker needs manual reconciliation.
 - If a handoff lacks confirmation, check [`ding delivery`](#check-a-message-with-ding-delivery) with the client message ID. Never repeat a job to recover a notification.
 - If status shows `failed`, decide whether to continue in the same Worker Chat before handing back. For a follow-up, preview and confirm the chain first. To acknowledge the final failure, run `ding release 42 --failed`. This requires a matching failed Dispatch, settled Worker, projection and unique failed `worker_done`, plus the usual job and delivery checks. It records the receipt ID locally and leaves the ticket open. The status stays `failed`. No successful reply is available through `ding read`, and the original dispatch record still prevents a second launch on that ticket.
-- After success, the operator runs `ding release 42` on the dispatch host. Handback requires verified idle completion and no outstanding jobs or uncertain deliveries. When the same Worker has a verified successful `worker_done`, release lists any exited jobs whose wakes Orca refused or ding could prove it never submitted. Check each listed exit code, including nonzero exits. The job records still show the missed wakes. Check pending IDs with `ding delivery`. Release makes the binding read-only. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
+- After success, run `ding release 42` on the dispatch host. Preview closure with `ding close 42 --dry-run`. Both operations preserve the session and worktree.
+
+Both forms of release require a verified final `worker_done` and no running jobs or uncertain deliveries. Check pending IDs with `ding delivery`. If Orca refused a wake or ding can prove it never submitted one, release lists the exited job and its exit code. This includes earlier Dispatches in the same verified `ding recover` history. Review any nonzero exits. Release makes the binding read-only and preserves the original job records.
 - To keep future dispatches native, set `via = "native"` under `[executor]` or pass `--via native` for one ticket. Keep using the original host and state for existing Workers and older Codex Chat bindings through handback.
 
 ### If the linked worktree was removed too early
@@ -606,7 +608,7 @@ ding run '#42' --message 'Training finished; see exit.jsonl' --record "$PWD/exit
 Keep the job in the foreground of `run`. When it exits, `run`:
 
 1. writes a `task_exit` event to the record, with the exit code;
-2. delivers the message to the target exactly as `send` does;
+2. notifies the target, with [busy-turn retries](#when-a-wake-up-does-not-arrive) for Orca Worker jobs.
 3. writes a `notification` event with the delivery result;
 4. exits with the job's own exit code, whether or not the notification worked.
 
@@ -1259,9 +1261,11 @@ A `runs.jsonl` line looks like this:
 
 ## When a wake-up does not arrive
 
-Keep the Worker Dispatch open until the job finishes. When Orca confirms that a busy turn prevented delivery and nothing was sent, ding retries the wake for up to five minutes. Each attempt targets the original Dispatch with the same message ID. A changed assignment, unavailable recipient or uncertain result stops retries. The job itself runs once.
+Keep the Worker Dispatch open until the job finishes. End the turn while waiting. When Orca confirms that a busy turn prevented delivery and nothing was sent, ding retries the wake until the turn ends. The delay grows to 30 seconds between attempts. Each attempt uses the original Dispatch and the same message ID. A changed assignment, unavailable recipient or uncertain result stops retries. The job itself runs once.
 
-If the wake is missing, check the job record and run `ding delivery ID --record PATH` for the original notification. An unknown delivery or a job still running blocks handback. If the Worker has already finished successfully, follow the [handback instructions](#recover-a-dispatch-or-hand-it-back).
+Use `ding launch` for a Worker’s own job. A foreground `ding run` addressed to the calling Worker makes one attempt because the current turn may be waiting for that command to return.
+
+If the wake is missing, check the job record and run `ding delivery ID --record PATH` for the original notification. An unknown delivery or a job still running blocks handback. If the Worker has already finished, follow the [handback instructions](#recover-a-dispatch-or-hand-it-back).
 
 Check these cases when reading the board.
 
